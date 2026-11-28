@@ -451,6 +451,113 @@ def build_parser() -> argparse.ArgumentParser:
     admission.add_argument("--request", default="/run/yoke/usbip-admission.json")
     admission.add_argument("--status", default="/run/yoke-admission/status.json")
     admission.add_argument("--nft", default="nft", help="nft executable")
+    rename = sub.add_parser(
+        "rename",
+        help="rename an endpoint's identity/address locally or over SSH (ADR 0018)",
+    )
+    rename.add_argument(
+        "--ssh",
+        default=None,
+        metavar="TARGET",
+        help="run remotely over OpenSSH (e.g. operator@10.20.30.2)",
+    )
+    rename.add_argument(
+        "--ssh-option",
+        action="append",
+        default=[],
+        metavar="OPT",
+        help="extra OpenSSH -o option (repeatable)",
+    )
+    rename.add_argument(
+        "--config",
+        type=Path,
+        default=Path("/etc/yoke/agent.toml"),
+        help="agent TOML config path (default: /etc/yoke/agent.toml)",
+    )
+    rename.add_argument("--node-id", default=None, help="new YWP/1 node_id")
+    rename.add_argument("--name", default=None, help="new human display name")
+    rename.add_argument(
+        "--interface",
+        dest="new_interface",
+        default=None,
+        help="new control-VLAN IPv4 address for interface",
+    )
+    rename.add_argument(
+        "--host",
+        default=None,
+        help="new [driver] host address (for usbip producers)",
+    )
+    rename.add_argument(
+        "--clear-pairing",
+        action="store_true",
+        help="clear saved consumer pairing in state.json",
+    )
+    rename.add_argument(
+        "--no-restart",
+        action="store_true",
+        help="update files without stopping or starting the systemd service",
+    )
+    rename.add_argument(
+        "--root",
+        type=Path,
+        default=Path("/opt/yoke"),
+        help="remote install root (default: /opt/yoke)",
+    )
+    rename.add_argument(
+        "--service",
+        default="yoked.service",
+        help="systemd service name (default: yoked.service)",
+    )
+    rename.add_argument(
+        "--systemctl",
+        default="/usr/bin/systemctl",
+        help="systemctl executable for local restarts",
+    )
+    rename.add_argument(
+        "--no-sudo",
+        action="store_true",
+        help="do not prefix remote command with sudo (e.g. when connecting as root)",
+    )
+    rename.add_argument("--dry-run", action="store_true", help="validate only")
+    rename.add_argument("--json", action="store_true", help="emit a JSON result")
+    upgrade = sub.add_parser(
+        "upgrade",
+        help="transfer, stage, and activate a Linux release over OpenSSH (ADR 0018)",
+    )
+    upgrade.add_argument("target", help="OpenSSH target (e.g. operator@10.20.30.2)")
+    upgrade.add_argument(
+        "--artifact", type=Path, required=True, help="release .tar built by yoke.update"
+    )
+    upgrade.add_argument(
+        "--sha256", required=True, help="independently approved 64-hex SHA-256 digest"
+    )
+    upgrade.add_argument(
+        "--root",
+        type=Path,
+        default=Path("/opt/yoke"),
+        help="remote install root (default: /opt/yoke)",
+    )
+    upgrade.add_argument(
+        "--service",
+        default="yoked.service",
+        help="systemd service name (default: yoked.service)",
+    )
+    upgrade.add_argument(
+        "--ssh-option",
+        action="append",
+        default=[],
+        metavar="OPT",
+        help="extra OpenSSH -o option (repeatable)",
+    )
+    upgrade.add_argument(
+        "--no-sudo",
+        action="store_true",
+        help="do not prefix remote updater commands with sudo",
+    )
+    upgrade.add_argument(
+        "--dry-run", action="store_true", help="verify and check status only"
+    )
+    upgrade.add_argument("--json", action="store_true", help="emit a JSON result")
     simulate = sub.add_parser(
         "simulate", help="run deterministic offline failure scenarios"
     )
@@ -538,6 +645,75 @@ def main(argv: list[str] | None = None) -> int:
             runner=SubprocessRunner(),
             nft=str(args.nft),
         )
+    if command == "rename":
+        from yoke import rename as rename_mod
+        from yoke.update import SubprocessRunner as UpdateRunner
+
+        try:
+            spec = rename_mod.RenameSpec(
+                node_id=args.node_id,
+                name=args.name,
+                interface=args.new_interface,
+                host=args.host,
+                clear_pairing=bool(args.clear_pairing),
+            )
+            if args.ssh is not None:
+                code, payload = rename_mod.remote_rename(
+                    str(args.ssh),
+                    spec,
+                    config_path=args.config,
+                    root=args.root,
+                    service=str(args.service),
+                    restart=not bool(args.no_restart),
+                    dry_run=bool(args.dry_run),
+                    use_sudo=not bool(args.no_sudo),
+                    ssh_options=list(args.ssh_option),
+                )
+            else:
+                svc = (
+                    None
+                    if args.no_restart
+                    else rename_mod.SystemdRenameService(
+                        UpdateRunner(),
+                        unit=str(args.service),
+                        systemctl=str(args.systemctl),
+                    )
+                )
+                code, payload = rename_mod.rename_local(
+                    args.config,
+                    spec,
+                    service=svc,
+                    restart=not bool(args.no_restart),
+                    dry_run=bool(args.dry_run),
+                )
+        except rename_mod.RenameError as exc:
+            return _command_error(args, 2, str(exc))
+        if args.json:
+            _out(_json(payload))
+        else:
+            _out(rename_mod.format_rename_text(payload))
+        return code
+    if command == "upgrade":
+        from yoke import rename as rename_mod
+
+        try:
+            code, payload = rename_mod.remote_upgrade(
+                str(args.target),
+                args.artifact,
+                str(args.sha256),
+                root=args.root,
+                service=str(args.service),
+                dry_run=bool(args.dry_run),
+                use_sudo=not bool(args.no_sudo),
+                ssh_options=list(args.ssh_option),
+            )
+        except rename_mod.RenameError as exc:
+            return _command_error(args, 2, str(exc))
+        if args.json:
+            _out(_json(payload))
+        else:
+            _out(rename_mod.format_upgrade_text(payload))
+        return code
     if command == "simulate":
         from yoke import simulation
 

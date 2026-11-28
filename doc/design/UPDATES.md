@@ -99,6 +99,40 @@ sudo /usr/bin/python3 /opt/yoke/updater.py activate 2026.11.02-r1 --dry-run
 sudo /usr/bin/python3 /opt/yoke/updater.py activate 2026.11.02-r1
 ```
 
+Or run the same OpenSSH/SFTP verification, upload, stage, activation, and
+cleanup sequence from an operator machine with `yoke upgrade`:
+
+```sh
+yoke upgrade operator@device \
+  --artifact .scratch/update-build/yoke-2026.11.02-r1.tar \
+  --sha256 APPROVED_SHA256 --dry-run
+yoke upgrade operator@device \
+  --artifact .scratch/update-build/yoke-2026.11.02-r1.tar \
+  --sha256 APPROVED_SHA256
+```
+
+## Renaming an endpoint
+
+To change a Linux endpoint's `node_id`, display `name`, `interface`, or
+producer `[driver] host` without editing `/etc/yoke/agent.toml` by hand, run
+`yoke rename` locally (as root) or over OpenSSH (`--ssh`). It validates the
+rewritten configuration and driver contract before writing, preserves file
+ownership and permissions on `/etc/yoke/agent.toml` and
+`/var/lib/yoke/state.json`, keeps sequence reservations monotonic, restarts
+`yoked.service`, and rolls back automatically if the restarted service fails
+health checks. Like updates, renames use host OpenSSH administration, never
+YWP/1 multicast, and `/opt/yoke/updater.py` still never writes to `/etc/yoke`
+or `/var/lib/yoke`.
+
+```sh
+yoke rename --ssh operator@device \
+  --node-id usb-desk --name "Desk USB" \
+  --interface 10.20.30.2 --host 10.20.30.2 --dry-run
+yoke rename --ssh operator@device \
+  --node-id usb-desk --name "Desk USB" \
+  --interface 10.20.30.2 --host 10.20.30.2
+```
+
 Staging verifies first, reserves a fresh release directory, checks the
 installed CLI with `--help`, and publishes a completion marker atomically.
 The virtual environment is created at its permanent path so its absolute
