@@ -339,6 +339,41 @@ def test_rename_local_producer_updates_host_and_starts_stopped_service(
     assert svc.calls == ["is_active", "start", "healthy"]
 
 
+def test_rename_local_supports_symlinked_etc_yoke_parent_dir(tmp_path: Path) -> None:
+    """ZERO 3E Buildroot appliances mount /etc/yoke as a symlink to /data/etc/yoke."""
+    data_etc = tmp_path / "data" / "etc" / "yoke"
+    var_dir = tmp_path / "var"
+    data_etc.mkdir(parents=True)
+    var_dir.mkdir(parents=True)
+    etc_link = tmp_path / "etc-yoke"
+    etc_link.symlink_to(data_etc)
+
+    psk = _write_psk(data_etc / "psk")
+    state_path = var_dir / "state.json"
+    cfg_real = data_etc / "agent.toml"
+    cfg_real.write_text(
+        CONSUMER_TOML.format(psk=psk, state=state_path), encoding="utf-8"
+    )
+    cfg_real.chmod(0o640)
+    statefile.save(
+        state_path,
+        PersistedState(
+            seq=1_700_000_000_000, pairing=Pairing("old-device", (1, "op-a"))
+        ),
+    )
+
+    code, result = rename_local(
+        etc_link / "agent.toml",
+        RenameSpec(node_id="appliance-renamed", name="Appliance Renamed"),
+        restart=False,
+    )
+    assert code == 0
+    assert result["after"]["node_id"] == "appliance-renamed"
+    assert tomllib.loads(cfg_real.read_text(encoding="utf-8"))["node_id"] == (
+        "appliance-renamed"
+    )
+
+
 def test_rename_local_clear_pairing_with_and_without_node_id_change(
     tmp_path: Path,
 ) -> None:

@@ -2,7 +2,7 @@
 
 ## 2026-11-28: Endpoint rename, over-SSH upgrade, and upcoming LAN HTTP flash/admin
 
-### Shipped on `main` (`95d93e3`)
+### Shipped on `main` (rebased onto `a896daa`)
 
 - Built-in Linux endpoint rename (`yoke rename`, local and `--ssh TARGET`) and
   over-SSH release upgrade wrapper (`yoke upgrade TARGET --artifact ... --sha256 ...`)
@@ -10,56 +10,65 @@
   `tests/test_rename.py`, and documented in `doc/design/UPDATES.md` and
   `doc/design/DEPLOYMENT.md`.
 - Keeps `/opt/yoke/updater.py` untouched and isolated from `/etc/yoke` and
-  `/var/lib/yoke`, preserves ownership/permissions on `agent.toml`,
-  `state.json`, and `state.json.lock`, keeps `state.seq` monotonic, validates
-  via `yoke.config.load()` + `build_driver()`, supports `--clear-pairing`,
-  `--dry-run`, `--no-restart`, and rolls back automatically on service start or
-  health failure (exit `3` rolled back, `4` recovery required).
-- Offline release bundle recipe (reproducible from any checkout with Python 3.12+
-  and `hatchling`):
-  ```sh
-  .scratch/venv/bin/python -m pip wheel --no-deps --no-build-isolation \
-    --wheel-dir .scratch/update-build .
-  PYTHONPATH=src .scratch/venv/bin/python -m yoke.update bundle \
-    --wheel .scratch/update-build/yoke-0.1.0-py3-none-any.whl \
-    --release <release-id> --output .scratch/update-build/yoke-<release-id>.tar
-  ```
+  `/var/lib/yoke`, supports symlinked `/etc/yoke -> /data/etc/yoke` directories
+  used by the Buildroot ZERO 3E A/B appliance (`firmware/zero3e/`), preserves
+  ownership/permissions on `agent.toml`, `state.json`, and `state.json.lock`,
+  keeps `state.seq` monotonic, validates via `yoke.config.load()` +
+  `build_driver()`, supports `--clear-pairing`, `--dry-run`, `--no-restart`,
+  and rolls back automatically on service start or health failure (exit `3`
+  rolled back, `4` recovery required).
+- **Important deployment distinction:**
+  - **Buildroot Radxa ZERO 3E A/B RAUC appliances (`firmware/zero3e/`):**
+    `/opt/yoke` is on a read-only SquashFS rootfs; persistent config/state live
+    on `/data` (`/etc/yoke -> /data/etc/yoke`, `/var/lib/yoke` mounted from
+    `/data`). Whole-firmware upgrades use signed `.raucb` bundles via
+    `./firmware/zero3e/ota-push.sh <ip>` (or `rauc install` + `reboot`), and
+    on-box provisioning uses `yoke-zero3e-provision` or `yoke rename`.
+  - **Mutable Linux installs (ADR 0018):** use `/opt/yoke/updater.py` with
+    offline `.tar` wheel bundles (`yoke upgrade` / `yoke.update bundle`).
 
 ### Next: LAN HTTP flashing and renaming without SSH (owner direction, 2026-11-28)
 
 - **Owner decision:** Linux USB dongle boxes must support flashing and renaming
   over the LAN **without requiring SSH** ("these are usb dongles, we don't need
-  this level of security"), superseding ADR 0018's SSH-only restriction.
+  this level of security"), superseding ADR 0018's SSH-only restriction and
+  `firmware/zero3e/ota-push.sh`'s SSH requirement.
 - **Pending confirmation (ask owner before implementing):** whether the new
   Linux LAN HTTP admin/update service (`yoke-admin.service`, e.g. TCP `9755`,
   stdlib-only) should:
   1. **Recommended (Option 2):** authenticate mutating writes (`PUT /v1/release`,
-     `PUT /v1/config`) with HMAC-SHA256 using the **existing Yoke site PSK**
-     (`/etc/yoke/psk`) plus an explicit `open_mode = true` / `--open` lab
-     fallback, while leaving `GET /v1/status` read-only. Zero extra SSH keys or
-     TLS certs to manage (the endpoints and CLI already carry the site PSK),
-     while preventing rogue LAN/SSRF writes from injecting code into a USB
-     dongle plugged into a workstation.
+     `PUT /v1/firmware`, `PUT /v1/config`) with HMAC-SHA256 using the **existing
+     Yoke site PSK** (`/etc/yoke/psk`) plus an explicit `open_mode = true` /
+     `--open` lab fallback, while leaving `GET /v1/status` read-only. Zero extra
+     SSH keys or TLS certs to manage (the endpoints and CLI already carry the
+     site PSK), while preventing rogue LAN/SSRF writes from injecting code into
+     a USB dongle plugged into a workstation.
   2. **Alternative (Option 1):** plain unauthenticated LAN HTTP on the trusted
      AV/IoT LAN.
 - **Planned scope once confirmed:**
   1. Write a new ADR amending ADR 0018 to authorize the Linux LAN HTTP admin
      and release-update transport.
   2. Add a stdlib-only `yoke-admin` daemon (`yoke-admin.service`, root-owned
-     systemd unit in `examples/` and `packaging/zero3e/install.sh`) exposing:
-     - `GET /v1/status` (current release, `updater.py status`, identity/config summary)
-     - `PUT /v1/release` (bounded stream upload + `X-Release-SHA256`, verifies
-       via `yoke.update.verify_bundle`, runs `/opt/yoke/updater.py stage` +
-       `activate` with automatic rollback)
-     - `PUT /v1/config` (validates and applies `RenameSpec` via `rename_local`
-       with automatic rollback)
+     systemd unit in `examples/` and baked into
+     `firmware/zero3e/board/yoke-zero3e/rootfs_overlay/` + enabled in
+     `post-build.sh`) exposing:
+     - `GET /v1/status` (firmware version / current release, RAUC or
+       `updater.py` status, identity/config summary)
+     - `PUT /v1/firmware` (on RAUC ZERO 3E appliances: bounded stream upload of
+       signed `.raucb` + `rauc install` + reboot, keeping U-Boot + watchdog
+       rollback; on mutable Linux hosts, `PUT /v1/release` invokes
+       `/opt/yoke/updater.py stage` + `activate`)
+     - `PUT /v1/config` (validates and applies `RenameSpec` via `rename_local`,
+       and optional hostname update in `/data/etc/hostname`, with automatic
+       service rollback)
   3. Add direct LAN HTTP transport to `yoke upgrade` and `yoke rename` (using
      `--psk-file`, defaulting to `/etc/yoke/psk`, or `--open`), while keeping
      `--ssh` / local modes working.
-  4. **One-time bootstrap note:** existing Linux boxes currently running only
-     `yoked.service` listen only on SSH TCP 22, so installing `yoke-admin.service`
-     the first time still requires one-time SSH (or SD card) provisioning; all
-     subsequent upgrades and renames run over LAN HTTP with no SSH.
+  4. **One-time bootstrap note:** existing ZERO 3E appliances currently running
+     `8f59714` listen only on SSH TCP 22 (`root@<box-ip>`), so getting
+     `yoke-admin.service` onto them the first time requires one-time SSH
+     (`./firmware/zero3e/ota-push.sh <ip>`) or microSD flash; all subsequent
+     upgrades and renames run over LAN HTTP with no SSH.
 
 ---
 

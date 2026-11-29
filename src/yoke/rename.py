@@ -200,7 +200,11 @@ def _read_regular(path: Path, *, max_bytes: int) -> _FileSnapshot:
 
 
 def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # Allow a symlinked config directory (e.g. /etc/yoke -> /data/etc/yoke on
+    # read-only A/B appliances); the target regular file itself is still checked
+    # with O_NOFOLLOW.
+    resolved = path.resolve(strict=True)
+    fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
