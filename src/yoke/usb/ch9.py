@@ -200,12 +200,14 @@ def urb_interval(speed: Speed, transfer_type: int, b_interval: int) -> int:
     """The positive ``urb->interval`` Linux ``usb_fill_int_urb`` would use.
 
     USB/IP forwards this value and the device-side ``usb_submit_urb`` rejects
-    a non-positive interrupt interval, which makes the stock stub drop the
-    connection. High speed uses microframes (2**(bInterval-1)); full and low
-    speed use frames. Bulk and control return 0.
+    a non-positive interrupt or isochronous interval, which makes the stock
+    stub drop the connection. USB 2.0 §9.6.6 encodes isochronous bInterval as
+    ``2**(bInterval - 1)`` at both full speed (frames) and high speed
+    (microframes); high-speed interrupt uses the same encoding, while full
+    and low speed interrupt use frames directly. Bulk and control return 0.
     """
     if transfer_type not in (XFER_INT, XFER_ISOC):
         return 0
-    if speed >= Speed.HIGH:
+    if speed >= Speed.HIGH or transfer_type == XFER_ISOC:
         return 1 << (min(max(b_interval, 1), 16) - 1)
     return max(b_interval, 1)

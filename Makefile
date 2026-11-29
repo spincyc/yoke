@@ -140,16 +140,20 @@ NATIVE_CFLAGS ?= -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow -Wstrict-prototy
 NATIVE_INC := -Inative/yusb/include -Inative/yusb/linux -Inative/yusb/sim -Inative/third_party/lz4
 NATIVE_CORE := $(wildcard native/yusb/src/*.c) native/third_party/lz4/lz4.c
 NATIVE_LINUX := $(filter-out %/sys_linux.c,$(wildcard native/yusb/linux/*.c))
+NATIVE_TLSD := native/yusb/linux/tls.c $(wildcard native/yusb/tlsd/*.c)
 NATIVE_HEADERS := $(wildcard native/yusb/*/*.h) native/third_party/lz4/lz4.h
 
 native-usb: $(NATIVE_OUT)/yoke-gadget-worker $(NATIVE_OUT)/yoke-gadget-worker-sim \
-	$(NATIVE_OUT)/yusb-export-sim
+	$(NATIVE_OUT)/yoke-usbip-tlsd $(NATIVE_OUT)/yusb-export-sim
 $(NATIVE_OUT)/yoke-gadget-worker: $(NATIVE_CORE) $(NATIVE_LINUX) native/yusb/linux/sys_linux.c $(NATIVE_HEADERS)
 	mkdir -p $(NATIVE_OUT)
-	$(NATIVE_CC) $(NATIVE_CFLAGS) $(NATIVE_INC) $(filter %.c,$^) -o $@ -lpthread
+	$(NATIVE_CC) $(NATIVE_CFLAGS) $(NATIVE_INC) $(filter %.c,$^) -o $@ -lpthread -lssl -lcrypto
 $(NATIVE_OUT)/yoke-gadget-worker-sim: $(NATIVE_CORE) $(NATIVE_LINUX) native/yusb/sim/sys_rpc.c $(NATIVE_HEADERS)
 	mkdir -p $(NATIVE_OUT)
-	$(NATIVE_CC) $(NATIVE_CFLAGS) $(NATIVE_INC) $(filter %.c,$^) -o $@ -lpthread
+	$(NATIVE_CC) $(NATIVE_CFLAGS) $(NATIVE_INC) $(filter %.c,$^) -o $@ -lpthread -lssl -lcrypto
+$(NATIVE_OUT)/yoke-usbip-tlsd: $(NATIVE_CORE) $(NATIVE_TLSD) $(NATIVE_HEADERS)
+	mkdir -p $(NATIVE_OUT)
+	$(NATIVE_CC) $(NATIVE_CFLAGS) $(NATIVE_INC) -Inative/yusb/tlsd $(filter %.c,$^) -o $@ -lpthread -lssl -lcrypto
 $(NATIVE_OUT)/yusb-export-sim: $(NATIVE_CORE) native/yusb/sim/simdev.c native/yusb/sim/export_server.c $(NATIVE_HEADERS)
 	mkdir -p $(NATIVE_OUT)
 	$(NATIVE_CC) $(NATIVE_CFLAGS) $(NATIVE_INC) $(filter %.c,$^) -o $@

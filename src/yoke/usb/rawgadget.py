@@ -47,6 +47,7 @@ from yoke.usb.gadget import (
     GadgetEvent,
     GadgetHaltClearedError,
     GadgetInterruptedError,
+    GadgetIsoMissedError,
     GadgetShutdownError,
     UdcEndpoint,
 )
@@ -259,6 +260,19 @@ def _default_interrupt(thread_ident: int) -> None:
     signal.pthread_kill(thread_ident, signal.SIGUSR1)
 
 
+_ISO_MISSED_ERRNOS = frozenset(
+    {
+        errno.EXDEV,
+        errno.EAGAIN,
+        errno.EOVERFLOW,
+        errno.EPROTO,
+        errno.EILSEQ,
+        errno.ECOMM,
+        errno.ENOSR,
+    }
+)
+
+
 def _error(code: int, what: str) -> GadgetError:
     code = code or errno.EIO
     message = f"raw-gadget {what}: {os.strerror(code)}"
@@ -266,6 +280,8 @@ def _error(code: int, what: str) -> GadgetError:
         return GadgetInterruptedError(code, message)
     if code == errno.EPIPE:
         return GadgetHaltClearedError(code, message)
+    if code in _ISO_MISSED_ERRNOS:
+        return GadgetIsoMissedError(code, message)
     if code in (errno.ESHUTDOWN, errno.ECONNRESET, errno.ENODEV):
         return GadgetShutdownError(code, message)
     return GadgetError(code, message)

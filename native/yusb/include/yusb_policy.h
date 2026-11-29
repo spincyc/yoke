@@ -27,7 +27,9 @@ typedef struct {
     yusb_budget_t budget;
     uint8_t in_depth_bulk;        /* 1..64 */
     uint8_t in_depth_interrupt;   /* 1..64 */
+    uint8_t in_depth_iso;         /* 1..64 */
     uint8_t out_window;           /* 1..64 */
+    uint8_t out_window_iso;       /* 1..64 */
     uint8_t bot_out_window;       /* 1..64; 1 disables write-behind */
     uint8_t bot_in_slots;         /* 1..64: max_transfer buffers per BOT IN pump */
     bool coalesce_in;
@@ -84,6 +86,9 @@ typedef struct {
 } yusb_control_state_t;
 
 void yusb_control_reset(yusb_control_state_t *state);
+/* The active endpoint descriptor for `address`, or NULL if inactive. */
+const yusb_endpoint_t *yusb_control_endpoint(const yusb_control_state_t *state,
+                                             const yusb_presentation_t *p, unsigned address);
 /* Whether `address` belongs to the active configuration's current alternates. */
 bool yusb_control_active(const yusb_control_state_t *state, const yusb_presentation_t *p,
                          unsigned address);

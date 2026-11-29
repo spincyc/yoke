@@ -1,0 +1,14 @@
+[Unit]
+Description=Generate hub-aware USB/IP udev rules and trigger USB coldplug
+ConditionPathExists=/data/etc/yoke/role-device
+Requires=data.mount yoke-data-init.service
+After=data.mount yoke-data-init.service systemd-udevd.service systemd-modules-load.service
+Before=yoke-usbipd.service yoke-usbip-tlsd.service yoked.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/yoke-zero3e-usbip-coldplug
+
+[Install]
+WantedBy=multi-user.target

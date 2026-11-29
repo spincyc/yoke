@@ -16,7 +16,7 @@
 #include <string.h>
 #include "proxy_int.h"
 
-enum { RS_OP, RS_DEVICE, RS_HEADER, RS_PAYLOAD, RS_LATE };
+enum { RS_OP, RS_DEVICE, RS_HEADER, RS_PAYLOAD, RS_ISO_DESC, RS_LATE };
 
 static uint32_t get32(const uint8_t *p)
 {
@@ -30,8 +30,11 @@ void cl_sizes(const yusb_policy_t *pol, unsigned *nurbs, unsigned *ntombs, size_
 {
     unsigned depth = pol->in_depth_bulk;
     unsigned extra[] = {pol->in_depth_interrupt, pol->out_window, pol->bot_out_window,
-                        pol->bot_in_slots};
-    for (unsigned i = 0; i < 4; ++i) if (extra[i] > depth) depth = extra[i];
+                        pol->bot_in_slots,
+                        pol->budget.iso ? pol->in_depth_iso : 0u,
+                        pol->budget.iso ? pol->out_window_iso : 0u};
+    for (unsigned i = 0; i < sizeof(extra) / sizeof(extra[0]); ++i)
+        if (extra[i] > depth) depth = extra[i];
     unsigned pumps = (unsigned)pol->budget.max_in + pol->budget.max_out;
     *nurbs = 2u * (pumps * depth + 16u);
     /* Unlinked URBs whose RET_SUBMIT may still arrive: never more than the
@@ -40,13 +43,15 @@ void cl_sizes(const yusb_policy_t *pol, unsigned *nurbs, unsigned *ntombs, size_
     *stage = rx_stage_size(pol->max_transfer);
 }
 
-/* Transmit segments: a header and a payload per URB and per CMD_UNLINK,
- * plus OP traffic; a YX bulk OUT payload is sent as up to
- * yusb_yx_segments() pieces (RAW bodies straight from the slot buffer),
- * and at most max_out x window of them are in flight. */
+/* Transmit segments: a header and a payload (plus trailing iso descriptor
+ * when budget.iso is enabled) per URB and per CMD_UNLINK, plus OP traffic;
+ * a YX bulk OUT payload is sent as up to yusb_yx_segments() pieces (RAW
+ * bodies straight from the slot buffer), and at most max_out x window of
+ * them are in flight. */
 size_t cl_tx_segments(const yusb_policy_t *pol, unsigned nurbs)
 {
-    size_t cap = 2u * nurbs + 8u;
+    size_t per_urb = pol->budget.iso ? 3u : 2u;
+    size_t cap = per_urb * nurbs + 8u;
     yusb_yx_params_t offer = {YUSB_YX_VERSION, pol->yx_levers, pol->yx_cache_blocks};
     yusb_yx_agree(&offer, &offer, &offer);
     if (yusb_yx_framed(&offer)) {
@@ -131,31 +136,34 @@ static uint16_t alloc_entry(yusb_proxy_t *p)
     return NO_URB;
 }
 
-static void tombstone(yusb_proxy_t *p, uint32_t seqnum, uint8_t dir)
+static void tombstone(yusb_proxy_t *p, uint32_t seqnum, uint8_t dir, uint16_t iso_packets)
 {
     unsigned at = (p->tomb_head + p->tomb_count) % p->ntombs;
     if (p->tomb_count == p->ntombs) p->tomb_head = (p->tomb_head + 1) % p->ntombs;
     else p->tomb_count++;
     p->tombs[at].seqnum = seqnum;
     p->tombs[at].dir = dir;
+    p->tombs[at].iso_packets = iso_packets;
 }
 
 /* Rare path (a straggler): a linear search is fine. 0 marks a used entry. */
-static int tomb_take(yusb_proxy_t *p, uint32_t seqnum)
+static bool tomb_take(yusb_proxy_t *p, uint32_t seqnum, uint8_t *dir, uint16_t *iso_packets)
 {
     for (unsigned k = 0; k < p->tomb_count; ++k) {
         tomb_t *t = &p->tombs[(p->tomb_head + p->tomb_count - 1 - k) % p->ntombs];
         if (t->seqnum == seqnum) {
             t->seqnum = 0;
-            return t->dir;
+            *dir = t->dir;
+            *iso_packets = t->iso_packets;
+            return true;
         }
     }
-    return -1;
+    return false;
 }
 
 uint16_t cl_submit(yusb_proxy_t *p, const cl_req_t *q)
 {
-    if (p->lost || !txq_room(&p->tx, 2)) return NO_URB;
+    if (p->lost || q->iso_packets > 1 || !txq_room(&p->tx, q->iso_packets ? 3 : 2)) return NO_URB;
     uint16_t i = alloc_entry(p);
     if (i == NO_URB) return NO_URB;
     urb_t *u = &p->urbs[i];
@@ -165,6 +173,7 @@ uint16_t cl_submit(yusb_proxy_t *p, const cl_req_t *q)
     u->slot = q->slot;
     u->dir = (uint8_t)q->dir;
     u->bulk = q->bulk;
+    u->iso_packets = q->iso_packets;
     u->length = q->length;
     u->buf = q->buf;
     if (q->timeout_ms) {
@@ -172,15 +181,25 @@ uint16_t cl_submit(yusb_proxy_t *p, const cl_req_t *q)
         px_deadline(p, u->deadline);
     }
     uint32_t flags = q->dir == YUSB_USBIP_DIR_IN ? YUSB_URB_DIR_IN : 0;
-    yusb_usbip_hdr_t h = yusb_cmd_submit(u->seqnum, p->devid, q->dir, q->ep, flags, q->length,
-                                         q->interval, q->setup);
+    yusb_usbip_hdr_t h;
+    if (q->iso_packets) {
+        flags |= YUSB_URB_ISO_ASAP;
+        h = yusb_cmd_submit_iso(u->seqnum, p->devid, q->dir, q->ep, flags, q->length,
+                                q->interval, q->iso_packets);
+        yusb_iso_desc_t d = {0, q->length, 0, 0};
+        yusb_iso_desc_encode(&d, u->iso_desc);
+    } else {
+        h = yusb_cmd_submit(u->seqnum, p->devid, q->dir, q->ep, flags, q->length,
+                            q->interval, q->setup);
+    }
     const uint8_t *payload = q->buf ? q->buf + YUSB_HEADROOM : NULL;
     size_t length = q->length;
     yusb_usbip_encode(&h, u->hdr);
     /* ADR 0028: bulk OUT payloads may travel as a YX block stream; headers
      * and coded bodies go to the room the pump placed after the slot's raw
-     * buffer, RAW bodies are sent from the slot buffer itself. */
-    if (q->dir == YUSB_USBIP_DIR_OUT && p->yx &&
+     * buffer, RAW bodies are sent from the slot buffer itself. Isochronous
+     * URBs are never YX-framed (ADR 0033). */
+    if (!q->iso_packets && q->dir == YUSB_USBIP_DIR_OUT && p->yx &&
         yusb_yx_eligible(q->bulk ? YUSB_XFER_BULK : 0, length)) {
         yusb_iov_t one, *seg = p->yx_seg ? p->yx_seg : &one;
         size_t wire = 0, n = 0, want = yusb_yx_segments(length);
@@ -203,6 +222,7 @@ uint16_t cl_submit(yusb_proxy_t *p, const cl_req_t *q)
     }
     txq_push(&p->tx, u->hdr, sizeof(u->hdr));
     if (q->dir == YUSB_USBIP_DIR_OUT && length) txq_push(&p->tx, payload, length);
+    if (q->iso_packets) txq_push(&p->tx, u->iso_desc, sizeof(u->iso_desc));
     u->tx_end = p->tx.queued;
     return i;
 }
@@ -296,13 +316,18 @@ static int protocol(yusb_proxy_t *p, const char *fmt, ...)
     return YUSB_ERR_PROTOCOL;
 }
 
-static void complete(yusb_proxy_t *p, uint16_t i)
+static void complete_status(yusb_proxy_t *p, uint16_t i, int32_t status, uint32_t actual)
 {
     urb_t *u = &p->urbs[i];
     if (u->state == U_ACKED) p->counters.late_ret_submits++;   /* RET_UNLINK(own status) came first */
-    urb_result_t r = {p->rhdr.status, p->rhdr.actual_length, false, false, false,
+    urb_result_t r = {status, actual, false, false, false,
                       u->buf ? u->buf + YUSB_HEADROOM : NULL};
     resolve(p, i, &r);
+}
+
+static void complete(yusb_proxy_t *p, uint16_t i)
+{
+    complete_status(p, i, p->rhdr.status, p->rhdr.actual_length);
 }
 
 static int on_import(yusb_proxy_t *p)
@@ -375,9 +400,22 @@ static int on_ret_submit(yusb_proxy_t *p)
     const yusb_usbip_hdr_t *h = &p->rhdr;
     uint16_t i = find(p, h->seqnum);
     if (i == NO_URB || p->urbs[i].state == U_UNLINK) {
-        int dir = tomb_take(p, h->seqnum);
-        if (dir < 0) return protocol(p, "RET_SUBMIT for unknown seqnum %u", (unsigned)h->seqnum);
+        uint8_t dir;
+        uint16_t iso;
+        if (!tomb_take(p, h->seqnum, &dir, &iso))
+            return protocol(p, "RET_SUBMIT for unknown seqnum %u", (unsigned)h->seqnum);
         p->counters.late_ret_submits++;
+        if (iso) {
+            if (p->rhdr_yx) return protocol(p, "YX payload for an isochronous URB %u", (unsigned)h->seqnum);
+            if (h->number_of_packets != iso)
+                return protocol(p, "late ISO RET_SUBMIT packet count %u != %u",
+                                (unsigned)h->number_of_packets, (unsigned)iso);
+            size_t skip = (dir == YUSB_USBIP_DIR_IN ? (size_t)h->actual_length : 0u) +
+                          (size_t)iso * YUSB_ISO_DESC_SIZE;
+            rx_discard(&p->rx, skip);
+            p->rstate = RS_LATE;
+            return YUSB_OK;
+        }
         if (dir == YUSB_USBIP_DIR_IN && h->actual_length) {
             if (p->rhdr_yx && h->actual_length > p->policy.ep0_max && h->actual_length > p->policy.max_transfer)
                 return protocol(p, "late YX RET_SUBMIT of %u bytes", (unsigned)h->actual_length);
@@ -391,12 +429,21 @@ static int on_ret_submit(yusb_proxy_t *p)
     urb_t *u = &p->urbs[i];
     if (h->actual_length > u->length)
         return protocol(p, "RET_SUBMIT actual_length exceeds the request");
-    if (p->rhdr_yx && (u->dir != YUSB_USBIP_DIR_IN || !u->bulk || !h->actual_length))
+    if (p->rhdr_yx && (u->dir != YUSB_USBIP_DIR_IN || !u->bulk || u->iso_packets || !h->actual_length))
         return protocol(p, "YX payload for an ineligible URB %u", (unsigned)h->seqnum);
+    if (u->iso_packets && h->number_of_packets != u->iso_packets)
+        return protocol(p, "RET_SUBMIT iso packet count %u != %u",
+                        (unsigned)h->number_of_packets, (unsigned)u->iso_packets);
     if (u->dir == YUSB_USBIP_DIR_IN && h->actual_length) {
         p->receiving = i;     /* stays pending until its payload is in */
         receive(p, u->buf ? u->buf + YUSB_HEADROOM : NULL, h->actual_length);
         p->rstate = RS_PAYLOAD;
+        return YUSB_OK;
+    }
+    if (u->iso_packets) {
+        p->receiving = i;     /* trailing usbip_iso_packet_descriptor(s) */
+        rx_record(&p->rx, (size_t)u->iso_packets * YUSB_ISO_DESC_SIZE);
+        p->rstate = RS_ISO_DESC;
         return YUSB_OK;
     }
     rx_record(&p->rx, YUSB_USBIP_HEADER_SIZE);
@@ -420,7 +467,7 @@ static int on_ret_unlink(yusb_proxy_t *p)
     urb_t *u = &p->urbs[t];
     u->unlink = NO_URB;
     if (h->status == -YUSB_ECONNRESET || h->status == -YUSB_ENOENT) {
-        tombstone(p, u->seqnum, u->dir);
+        tombstone(p, u->seqnum, u->dir, u->iso_packets);
         urb_result_t r = {h->status, 0, true, false, false, NULL};
         resolve(p, t, &r);
     } else {
@@ -462,11 +509,34 @@ int cl_rx_element(void *owner)
     case RS_HEADER: return on_header(p);
     case RS_PAYLOAD: {
         uint16_t i = p->receiving;
-        p->receiving = NO_URB;
         count_yx_in(p);
+        if (i != NO_URB && p->urbs[i].state != U_FREE && p->urbs[i].iso_packets) {
+            rx_record(&p->rx, (size_t)p->urbs[i].iso_packets * YUSB_ISO_DESC_SIZE);
+            p->rstate = RS_ISO_DESC;
+            return YUSB_OK;
+        }
+        p->receiving = NO_URB;
         rx_record(&p->rx, YUSB_USBIP_HEADER_SIZE);
         p->rstate = RS_HEADER;
         if (i != NO_URB && p->urbs[i].state != U_FREE) complete(p, i);
+        return YUSB_OK;
+    }
+    case RS_ISO_DESC: {
+        uint16_t i = p->receiving;
+        p->receiving = NO_URB;
+        if (i == NO_URB || p->urbs[i].state == U_FREE || p->urbs[i].iso_packets != 1)
+            return protocol(p, "unexpected ISO packet descriptor");
+        urb_t *u = &p->urbs[i];
+        yusb_iso_desc_t d;
+        yusb_iso_desc_decode(p->rx.record, &d);
+        if (d.actual_length > u->length ||
+            (u->dir == YUSB_USBIP_DIR_IN && d.actual_length > p->rhdr.actual_length))
+            return protocol(p, "RET_SUBMIT iso descriptor actual_length out of range");
+        int32_t status = p->rhdr.status ? p->rhdr.status : d.status;
+        uint32_t actual = u->dir == YUSB_USBIP_DIR_IN ? d.actual_length : p->rhdr.actual_length;
+        rx_record(&p->rx, YUSB_USBIP_HEADER_SIZE);
+        p->rstate = RS_HEADER;
+        complete_status(p, i, status, actual);
         return YUSB_OK;
     }
     case RS_LATE:
@@ -492,7 +562,7 @@ void cl_poll(yusb_proxy_t *p)
             px_deadline(p, p->now + 1);   /* its payload is arriving: decide after */
         } else if (u->state == U_ACKED) {
             /* The grace for a late RET_SUBMIT expired: abandon it. */
-            tombstone(p, u->seqnum, u->dir);
+            tombstone(p, u->seqnum, u->dir, u->iso_packets);
             urb_result_t r = {u->ack_status, 0, true, false, false, NULL};
             resolve(p, (uint16_t)i, &r);
         } else if (u->state == U_PENDING && u->owner == O_NONE) {

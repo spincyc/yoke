@@ -2,10 +2,9 @@
 
 Normative reference: https://docs.kernel.org/usb/usbip_protocol.html.
 All fields are big endian. The 48-byte ``usbip_header`` is shared by
-CMD_SUBMIT, RET_SUBMIT, CMD_UNLINK and RET_UNLINK. ISO transfers are not
-supported by this implementation (ADR 0021), so iso_packet_descriptor
-arrays are never produced and a peer that sends one for a non-ISO URB is
-a protocol error handled by the connection layer.
+CMD_SUBMIT, RET_SUBMIT, CMD_UNLINK and RET_UNLINK; payload and (for
+isochronous URBs, ADR 0033) trailing 16-byte ``usbip_iso_packet_descriptor``
+entries follow separately.
 """
 
 from __future__ import annotations
@@ -39,6 +38,10 @@ URB_DIR_IN = 0x0200
 
 NON_ISO_PACKETS = 0xFFFFFFFF
 """The documented ``number_of_packets`` for a non-ISO CMD_SUBMIT."""
+ISO_DESC_SIZE = 16
+"""Size of one ``usbip_iso_packet_descriptor`` on the wire (ADR 0033)."""
+MAX_ISO_PACKETS = 1024
+"""``USBIP_MAX_ISO_PACKETS`` in Linux."""
 
 HEADER_SIZE = 48
 OP_HEADER_SIZE = 8
@@ -58,10 +61,13 @@ EINTR = 4
 EIO = 5
 ENOMEM = 12
 EBUSY = 16
+EXDEV = 18
 ENODEV = 19
 EINVAL = 22
 EPIPE = 32
 ETIME = 62
+ENOSR = 63
+ECOMM = 70
 EPROTO = 71
 EOVERFLOW = 75
 EILSEQ = 84
@@ -77,11 +83,13 @@ _SUBMIT = struct.Struct(">IIIIIIiiii8s")
 _RET_SUBMIT = struct.Struct(">IIIIIiiiii8x")
 _UNLINK = struct.Struct(">IIIIII24x")
 _RET_UNLINK = struct.Struct(">IIIIIi24x")
+_ISO_DESC = struct.Struct(">IIIi")
 _DEVICE = struct.Struct(">256s32sIIIHHHBBBBBB")
 _INTERFACE = struct.Struct(">BBBx")
 
 assert _SUBMIT.size == _RET_SUBMIT.size == _UNLINK.size == HEADER_SIZE
 assert _RET_UNLINK.size == HEADER_SIZE and _DEVICE.size == DEVICE_INFO_SIZE
+assert _ISO_DESC.size == ISO_DESC_SIZE
 
 
 class ProtocolError(ValueError):
@@ -283,6 +291,26 @@ class RetUnlink:
         return _RET_UNLINK.pack(RET_UNLINK, self.seqnum, 0, 0, 0, self.status)
 
 
+@dataclass(frozen=True, slots=True)
+class IsoPacketDesc:
+    """One 16-byte big-endian ``usbip_iso_packet_descriptor`` (ADR 0033)."""
+
+    offset: int
+    length: int
+    actual_length: int = 0
+    status: int = 0
+
+    def pack(self) -> bytes:
+        return _ISO_DESC.pack(self.offset, self.length, self.actual_length, self.status)
+
+    @classmethod
+    def unpack(cls, raw: bytes | bytearray | memoryview) -> IsoPacketDesc:
+        if len(raw) != ISO_DESC_SIZE:
+            raise ProtocolError("USB/IP iso packet descriptor must be 16 bytes")
+        offset, length, actual_length, status = _ISO_DESC.unpack(raw)
+        return cls(offset, length, actual_length, status)
+
+
 Message = CmdSubmit | RetSubmit | CmdUnlink | RetUnlink
 
 
@@ -332,9 +360,13 @@ def decode_header(raw: bytes | bytearray | memoryview) -> Message:
     raise ProtocolError(f"unknown USB/IP command {command:#010x}")
 
 
-def submit_flags(direction: int, *, zero_packet: bool = False) -> int:
-    """Transfer flags a Linux client would send for a non-ISO URB."""
+def submit_flags(
+    direction: int, *, zero_packet: bool = False, iso: bool = False
+) -> int:
+    """Transfer flags a Linux client would send for a URB."""
     flags = URB_DIR_IN if direction == DIR_IN else 0
     if zero_packet and direction == DIR_OUT:
         flags |= URB_ZERO_PACKET
+    if iso:
+        flags |= URB_ISO_ASAP
     return flags

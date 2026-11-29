@@ -1,6 +1,9 @@
 config BR2_PACKAGE_YOKE_GADGET_WORKER
 	bool "yoke-gadget-worker"
 	depends on BR2_TOOLCHAIN_HAS_THREADS
+	select BR2_PACKAGE_OPENSSL
 	help
-	  Yoke native C11 USB/IP to Linux Raw Gadget worker (ADR 0027).
-	  Installs /usr/local/libexec/yoke/yoke-gadget-worker.
+	  Yoke native C11 USB/IP to Linux Raw Gadget worker (ADR 0027) and
+	  device-side TLS 1.3 PSK + USB hub multiplexer daemon (ADR 0034).
+	  Installs /usr/local/libexec/yoke/yoke-gadget-worker and
+	  /usr/local/libexec/yoke/yoke-usbip-tlsd.

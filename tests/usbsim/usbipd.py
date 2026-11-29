@@ -90,6 +90,7 @@ class _Connection:
         self.send_lock = threading.Lock()
         self.lock = threading.Lock()
         self.pending: dict[int, Urb] = {}
+        self.pending_iso: dict[int, tuple[usbip.IsoPacketDesc, ...]] = {}
         self.closed = False
 
     def send(self, data: bytes) -> None:
@@ -108,6 +109,7 @@ class _Connection:
             self.closed = True
             pending = list(self.pending.values())
             self.pending.clear()
+            self.pending_iso.clear()
         for urb in pending:
             self.device.cancel(urb)
         abort_stream(self.stream)
@@ -118,12 +120,48 @@ class _Connection:
         self.close()
 
     def complete(
-        self, seqnum: int, direction: int
+        self,
+        seqnum: int,
+        direction: int,
+        iso_descs: tuple[usbip.IsoPacketDesc, ...] = (),
     ) -> Callable[[int, int, bytes], None]:
         def done(status: int, actual: int, data: bytes) -> None:
             with self.lock:
                 if self.pending.pop(seqnum, None) is None:
                     return  # unlinked first: RET_UNLINK replaces RET_SUBMIT
+                self.pending_iso.pop(seqnum, None)
+            if iso_descs:
+                urb_level = status in (
+                    -usbip.ESHUTDOWN,
+                    -usbip.ENODEV,
+                    -usbip.ECONNRESET,
+                    -usbip.ENOENT,
+                )
+                hdr_status = status if urb_level else 0
+                pkt_status = status
+                error_count = len(iso_descs) if status != 0 else 0
+                remaining = actual
+                total_actual = 0
+                packed_descs = []
+                for desc in iso_descs:
+                    take = min(remaining, desc.length)
+                    remaining -= take
+                    total_actual += take
+                    packed_descs.append(
+                        usbip.IsoPacketDesc(
+                            desc.offset, desc.length, take, pkt_status
+                        ).pack()
+                    )
+                payload = data[:total_actual] if direction == usbip.DIR_IN else b""
+                header = usbip.RetSubmit(
+                    seqnum,
+                    hdr_status,
+                    total_actual,
+                    number_of_packets=len(iso_descs),
+                    error_count=error_count,
+                ).pack()
+                self.send(header + payload + b"".join(packed_descs))
+                return
             payload = data[:actual] if direction == usbip.DIR_IN else b""
             self.send(usbip.RetSubmit(seqnum, status, actual).pack() + payload)
 
@@ -179,11 +217,38 @@ class _Connection:
             buf = bytearray(cmd.transfer_buffer_length)
             recv_exact(self.stream, memoryview(buf))
             data = bytes(buf)
-        if cmd.number_of_packets != usbip.NON_ISO_PACKETS:
-            server.stats.notes.append("non-ISO number_of_packets != 0xffffffff")
-        if kind == ch9.XFER_INT and cmd.interval <= 0:
-            self.violation("interrupt URB with non-positive interval")
-            return
+        iso_descs: tuple[usbip.IsoPacketDesc, ...] = ()
+        if kind == ch9.XFER_ISOC:
+            if not 1 <= cmd.number_of_packets <= usbip.MAX_ISO_PACKETS:
+                self.violation(
+                    f"isochronous URB with invalid number_of_packets "
+                    f"{cmd.number_of_packets}"
+                )
+                return
+            if cmd.transfer_flags & usbip.URB_ISO_ASAP == 0:
+                self.violation("isochronous URB without URB_ISO_ASAP")
+                return
+            if cmd.interval <= 0:
+                self.violation("isochronous URB with non-positive interval")
+                return
+            raw_descs = bytearray(cmd.number_of_packets * usbip.ISO_DESC_SIZE)
+            recv_exact(self.stream, memoryview(raw_descs))
+            parsed_descs: list[usbip.IsoPacketDesc] = []
+            for offset in range(0, len(raw_descs), usbip.ISO_DESC_SIZE):
+                desc = usbip.IsoPacketDesc.unpack(
+                    raw_descs[offset : offset + usbip.ISO_DESC_SIZE]
+                )
+                if desc.offset + desc.length > cmd.transfer_buffer_length:
+                    self.violation("isochronous packet descriptor out of bounds")
+                    return
+                parsed_descs.append(desc)
+            iso_descs = tuple(parsed_descs)
+        else:
+            if cmd.number_of_packets != usbip.NON_ISO_PACKETS:
+                server.stats.notes.append("non-ISO number_of_packets != 0xffffffff")
+            if kind == ch9.XFER_INT and cmd.interval <= 0:
+                self.violation("interrupt URB with non-positive interval")
+                return
         if cmd.direction == usbip.DIR_IN and cmd.transfer_flags & usbip.URB_DIR_IN == 0:
             server.stats.notes.append("IN URB without URB_DIR_IN")
         if server.service_delay:
@@ -193,7 +258,9 @@ class _Connection:
             return
         with self.lock:
             self.pending[cmd.seqnum] = Urb(address, 0, lambda *_: None)
-        done = self.complete(cmd.seqnum, cmd.direction)
+            if iso_descs:
+                self.pending_iso[cmd.seqnum] = iso_descs
+        done = self.complete(cmd.seqnum, cmd.direction, iso_descs)
         if cmd.direction == usbip.DIR_IN:
             urb = self.device.submit_in(address, cmd.transfer_buffer_length, done)
         else:
@@ -264,6 +331,7 @@ class _Connection:
             return  # a stuck stub: CMD_UNLINK is never answered
         with self.lock:
             urb = self.pending.pop(cmd.unlink_seqnum, None)
+            iso_descs = self.pending_iso.pop(cmd.unlink_seqnum, ())
         status = 0
         if urb is not None and self.device.cancel(urb):
             self.server.stats.unlinked += 1
@@ -272,7 +340,21 @@ class _Connection:
                 # RET_UNLINK: a URB that completed just after the RET_SUBMIT
                 # pass yields RET_UNLINK(0) followed by its RET_SUBMIT.
                 self.send(usbip.RetUnlink(cmd.seqnum, 0).pack())
-                self.send(usbip.RetSubmit(cmd.unlink_seqnum, 0, 0).pack())
+                if iso_descs:
+                    tail = b"".join(
+                        usbip.IsoPacketDesc(d.offset, d.length, 0, 0).pack()
+                        for d in iso_descs
+                    )
+                    header = usbip.RetSubmit(
+                        cmd.unlink_seqnum,
+                        0,
+                        0,
+                        number_of_packets=len(iso_descs),
+                        error_count=0,
+                    ).pack()
+                    self.send(header + tail)
+                else:
+                    self.send(usbip.RetSubmit(cmd.unlink_seqnum, 0, 0).pack())
                 return
             if mode == "lost-completion":
                 # usb_unlink_urb() lost the race: stub_complete() reports the

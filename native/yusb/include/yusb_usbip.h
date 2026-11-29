@@ -3,8 +3,9 @@
  *
  * Normative: https://docs.kernel.org/usb/usbip_protocol.html. Every field
  * is big endian. The 48-byte usbip_header is shared by CMD_SUBMIT,
- * RET_SUBMIT, CMD_UNLINK and RET_UNLINK; payload follows separately.
- * Isochronous transfers are unsupported (ADR 0021). Pure; no allocation.
+ * RET_SUBMIT, CMD_UNLINK and RET_UNLINK; payload and (for isochronous
+ * URBs, ADR 0033) trailing 16-byte usbip_iso_packet_descriptor entries
+ * follow separately. Pure; no allocation.
  */
 #include "yusb.h"
 
@@ -25,10 +26,13 @@
 
 /* include/uapi/linux/usbip.h transfer flags */
 #define YUSB_URB_SHORT_NOT_OK 0x0001u
+#define YUSB_URB_ISO_ASAP 0x0002u
 #define YUSB_URB_ZERO_PACKET 0x0040u
 #define YUSB_URB_DIR_IN 0x0200u
 
 #define YUSB_NON_ISO_PACKETS 0xffffffffu /* number_of_packets of a non-ISO URB */
+#define YUSB_ISO_DESC_SIZE 16u           /* usbip_iso_packet_descriptor */
+#define YUSB_MAX_ISO_PACKETS 1024u       /* USBIP_MAX_ISO_PACKETS in Linux */
 
 #define YUSB_USBIP_HEADER_SIZE 48u
 #define YUSB_OP_HEADER_SIZE 8u
@@ -49,10 +53,13 @@
 #define YUSB_EIO 5
 #define YUSB_ENOMEM 12
 #define YUSB_EBUSY 16
+#define YUSB_EXDEV 18
 #define YUSB_ENODEV 19
 #define YUSB_EINVAL 22
 #define YUSB_EPIPE 32
 #define YUSB_ETIME 62
+#define YUSB_ENOSR 63
+#define YUSB_ECOMM 70
 #define YUSB_EPROTO 71
 #define YUSB_EOVERFLOW 75
 #define YUSB_EILSEQ 84
@@ -96,9 +103,25 @@ void yusb_usbip_encode(const yusb_usbip_hdr_t *h, uint8_t raw[YUSB_USBIP_HEADER_
 yusb_usbip_hdr_t yusb_cmd_submit(uint32_t seqnum, uint32_t devid, unsigned direction,
                                  unsigned ep, uint32_t flags, uint32_t length,
                                  int32_t interval, const uint8_t setup[8]);
+yusb_usbip_hdr_t yusb_cmd_submit_iso(uint32_t seqnum, uint32_t devid, unsigned direction,
+                                     unsigned ep, uint32_t flags, uint32_t length,
+                                     int32_t interval, uint32_t number_of_packets);
 yusb_usbip_hdr_t yusb_ret_submit(uint32_t seqnum, int32_t status, uint32_t actual);
+yusb_usbip_hdr_t yusb_ret_submit_iso(uint32_t seqnum, int32_t status, uint32_t actual,
+                                     uint32_t number_of_packets, int32_t error_count);
 yusb_usbip_hdr_t yusb_cmd_unlink(uint32_t seqnum, uint32_t devid, uint32_t victim);
 yusb_usbip_hdr_t yusb_ret_unlink(uint32_t seqnum, int32_t status);
+
+/* One 16-byte big-endian usbip_iso_packet_descriptor (ADR 0033). */
+typedef struct {
+    uint32_t offset;
+    uint32_t length;
+    uint32_t actual_length;
+    int32_t status;
+} yusb_iso_desc_t;
+
+void yusb_iso_desc_encode(const yusb_iso_desc_t *d, uint8_t raw[YUSB_ISO_DESC_SIZE]);
+void yusb_iso_desc_decode(const uint8_t raw[YUSB_ISO_DESC_SIZE], yusb_iso_desc_t *out);
 
 /* usbip_usb_device as carried by OP_REP_IMPORT and OP_REP_DEVLIST. */
 typedef struct {

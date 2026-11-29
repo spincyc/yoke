@@ -133,7 +133,7 @@ int yusb_parse_config(const uint8_t *raw, size_t len, yusb_config_t *out, char *
             unsigned pkt = yusb_packet_size(mp);
             unsigned mult = (mp >> 11) & 3u;
             unsigned xfer = body[3] & 3u;
-            if (!pkt)
+            if (!pkt && (xfer != YUSB_XFER_ISOC || mult))
                 return fail(YUSB_ERR_DESCRIPTOR, why, cap, "endpoint 0x%02x has wMaxPacketSize 0",
                             address);
             if (pkt > 1024)
@@ -314,10 +314,19 @@ int yusb_check_supported(const yusb_device_desc_t *device, const yusb_config_t *
             for (unsigned i = 0; i < a->num_endpoints; ++i) {
                 const yusb_endpoint_t *e = yusb_alt_endpoint(c, a, i);
                 unsigned type = yusb_ep_type(e);
-                if (type == YUSB_XFER_ISOC)
-                    return fail(YUSB_ERR_UNSUPPORTED, why, cap,
-                                "isochronous endpoint 0x%02x (interface %u) is unsupported",
-                                e->address, a->number);
+                if (type == YUSB_XFER_ISOC) {
+                    if (!budget->iso)
+                        return fail(YUSB_ERR_UNSUPPORTED, why, cap,
+                                    "isochronous endpoint 0x%02x (interface %u) is unsupported",
+                                    e->address, a->number);
+                    if (speed == YUSB_SPEED_LOW)
+                        return fail(YUSB_ERR_UNSUPPORTED, why, cap,
+                                    "low-speed isochronous endpoints are invalid");
+                    if (speed == YUSB_SPEED_FULL && yusb_packet_size(e->max_packet) > 1023)
+                        return fail(YUSB_ERR_UNSUPPORTED, why, cap,
+                                    "full-speed isochronous endpoint 0x%02x wMaxPacketSize %u exceeds 1023",
+                                    e->address, yusb_packet_size(e->max_packet));
+                }
                 if (type == YUSB_XFER_CONTROL)
                     return fail(YUSB_ERR_UNSUPPORTED, why, cap,
                                 "extra control endpoint 0x%02x is unsupported", e->address);

@@ -40,9 +40,12 @@ yusb_speed_t yusb_speed_from_name(const char *text, size_t len)
 uint32_t yusb_urb_interval(unsigned speed, unsigned transfer_type, unsigned b_interval)
 {
     if (transfer_type != YUSB_XFER_INT && transfer_type != YUSB_XFER_ISOC) return 0;
-    if (speed >= YUSB_SPEED_HIGH) {
+    /* USB 2.0 §9.6.6: isochronous bInterval is 2^(bInterval-1) at both full
+     * speed (frames) and high speed (microframes); high-speed interrupt uses
+     * the same encoding. */
+    if (speed >= YUSB_SPEED_HIGH || transfer_type == YUSB_XFER_ISOC) {
         unsigned exp = b_interval < 1 ? 1 : b_interval > 16 ? 16 : b_interval;
-        return 1u << (exp - 1);   /* microframes: 2**(bInterval-1) */
+        return 1u << (exp - 1);
     }
     return b_interval < 1 ? 1 : b_interval;
 }

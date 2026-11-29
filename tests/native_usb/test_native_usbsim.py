@@ -11,6 +11,7 @@ test. Simulated software evidence only.
 
 from __future__ import annotations
 
+import dataclasses
 import socket
 import struct
 import time
@@ -53,6 +54,7 @@ from tests.usbsim.udc import dwc3_like_endpoints
 from yoke.usb import ch9
 from yoke.usb.ch9 import Setup, Speed
 from yoke.usb.control import Target
+from yoke.usb.descriptors import parse_configuration
 
 DEPTH = 16  # in_depth_bulk default, as ProxyPolicy
 
@@ -395,7 +397,6 @@ def test_delegating_udc_standard_requests_are_handled_by_the_proxy() -> None:
     ("factory", "reason"),
     [
         (HubDevice, "hub"),
-        (IsoAudioDevice, "isochronous"),
         (ManyEndpointsDevice, "UDC budget"),
         (SuperSpeedDevice, "super-speed"),
     ],
@@ -410,6 +411,45 @@ def test_unsupported_devices_are_rejected_before_presentation(
             status.detail.startswith("unsupported device") and reason in status.detail
         )
         assert not rig.kernel.bound
+
+
+def test_iso_audio_full_duplex_and_udc_without_iso_rejection() -> None:
+    device = IsoAudioDevice()
+    # 1. A UDC without ISO capability rejects IsoAudioDevice after binding
+    no_iso = [dataclasses.replace(e, iso=False) for e in dwc3_like_endpoints()]
+    with native(device, udc_endpoints=no_iso, present=False) as rig:
+        rig.connect()
+        status = rig.wait_state("rejected")
+        assert status.detail.startswith("UDC lacks endpoints:")
+        wait_for(lambda: not rig.kernel.bound)
+
+    # 2. A DWC3-like UDC with ISO capability streams full-duplex audio + HID
+    device = IsoAudioDevice(auto_stream=True)
+    with native(device) as rig:
+        rig.host.attach()
+        seen = rig.host.enumerate("linux")
+        cfg = parse_configuration(seen.configurations[0])
+        assert cfg.interfaces[1][1].endpoints[0].address == 0x01
+        assert cfg.interfaces[2][1].endpoints[0].address == 0x82
+        # UAC1 Feature Unit Mute SET_CUR / GET_CUR
+        rig.host.control(Setup(0x21, 0x01, 0x0100, 0x0200, 1), b"\x01")
+        assert rig.host.control(Setup(0xA1, 0x81, 0x0100, 0x0200, 1)) == b"\x01"
+        # Full-duplex ISO OUT + ISO IN + SYNCH_FRAME + concurrent HID
+        rig.host.set_interface(1, 1)
+        rig.host.set_interface(2, 1)
+        pcm_out = bytes((i * 7) & 0xFF for i in range(192))
+        rig.host.transfer_out(0x01, pcm_out)
+        wait_for(lambda: pcm_out in device.out_frames, timeout=5.0)
+        pcm_in = rig.host.transfer_in(0x82, 96)
+        assert len(pcm_in) == 96
+        assert rig.host.control(
+            Setup(0x82, ch9.SYNCH_FRAME, 0, 0x01, 2)
+        ) == struct.pack("<H", device.synch_frame)
+        hid_rep = b"\x01\x00\x00\x00\x00\x00\x00\x00"
+        assert device.emit_hid(hid_rep)
+        assert rig.host.transfer_in(0x83, 8) == hid_rep
+        rig.host.set_interface(2, 0)
+        rig.host.set_interface(1, 0)
 
 
 def test_udc_without_a_required_endpoint_rejects_after_binding() -> None:

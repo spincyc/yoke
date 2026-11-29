@@ -1172,3 +1172,432 @@ def test_admission_rerequests_when_status_missing_or_failed(tmp_path: Path) -> N
     # Subsequent helper run recovers cleanly.
     assert helper(tmp_path) == 0
     assert backend.status() == (None, "; admission 1 consumer address(es)")
+
+
+# -- ADR 0034: loopback-locked local_port, usbipd_port, and hub discovery ----
+
+
+def test_rendered_admission_ruleset_with_local_port_locks_loopback() -> None:
+    assert render_admission_ruleset(
+        3240, ["10.0.0.9", "10.0.0.3"], local_port=3241
+    ) == (
+        "add table inet yoke_usbip\n"
+        "delete table inet yoke_usbip\n"
+        "table inet yoke_usbip {\n"
+        "\tset consumers4 {\n"
+        "\t\ttype ipv4_addr\n"
+        "\t\telements = { 10.0.0.3, 10.0.0.9 }\n"
+        "\t}\n"
+        "\tchain input {\n"
+        "\t\ttype filter hook input priority filter; policy accept;\n"
+        "\t\ttcp dport 3240 ct state established,related accept\n"
+        '\t\ttcp dport 3240 iifname "lo" accept\n'
+        "\t\ttcp dport 3240 ip saddr @consumers4 accept\n"
+        "\t\ttcp dport 3240 drop\n"
+        '\t\ttcp dport 3241 iifname "lo" accept\n'
+        "\t\ttcp dport 3241 drop\n"
+        "\t}\n"
+        "}\n"
+    )
+    with pytest.raises(ValueError, match="local_port"):
+        render_admission_ruleset(3240, [], local_port=3240)
+    for bad in (0, 65536, True):
+        with pytest.raises(DriverError, match="bad port"):
+            render_admission_ruleset(3240, [], local_port=bad)
+
+
+def test_apply_admission_with_local_port_and_cli(tmp_path: Path) -> None:
+    from yoke.cli import main as cli_main
+
+    admission(tmp_path)
+    request = tmp_path / "run-yoke" / "usbip-admission.json"
+    status = tmp_path / "run-admission" / "status.json"
+    request.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "generation": 1,
+                "port": 3240,
+                "allow": ["10.20.30.3"],
+                "peers": {"desk-usb": "10.20.30.3"},
+            }
+        )
+    )
+    runner = FakeRunner([(("nft",), CommandResult(0, "", ""))])
+    assert (
+        apply_admission(
+            request=request,
+            status=status,
+            port=3240,
+            local_port=3241,
+            runner=runner,
+        )
+        == 0
+    )
+    ruleset = (tmp_path / "run-admission" / "status.json.nft").read_text()
+    assert (
+        '\t\ttcp dport 3241 iifname "lo" accept\n\t\ttcp dport 3241 drop\n' in ruleset
+    )
+    assert json.loads(status.read_text())["applied"] is True
+
+    # Invalid request still fails closed AND still locks local_port to loopback.
+    request.write_text("{bad json")
+    runner2 = FakeRunner([(("nft",), CommandResult(0, "", ""))])
+    assert (
+        apply_admission(
+            request=request,
+            status=status,
+            port=3240,
+            local_port=3241,
+            runner=runner2,
+        )
+        == 1
+    )
+    closed_ruleset = (tmp_path / "run-admission" / "status.json.nft").read_text()
+    assert "elements" not in closed_ruleset
+    assert '\t\ttcp dport 3241 iifname "lo" accept\n' in closed_ruleset
+    assert "\t\ttcp dport 3241 drop\n" in closed_ruleset
+
+    with pytest.raises(ValueError, match="local_port"):
+        apply_admission(
+            request=request,
+            status=status,
+            port=3240,
+            local_port=3240,
+            runner=FakeRunner(),
+        )
+
+    # CLI wiring for --local-port.
+    cli_status = tmp_path / "cli-admission" / "status.json"
+    assert (
+        cli_main(
+            [
+                "usbip-admission",
+                "apply",
+                "--port",
+                "3240",
+                "--local-port",
+                "3241",
+                "--request",
+                str(tmp_path / "absent.json"),
+                "--status",
+                str(cli_status),
+                "--nft",
+                "true",
+            ]
+        )
+        == 0
+    )
+    cli_ruleset = cli_status.with_name(cli_status.name + ".nft").read_text()
+    assert '\t\ttcp dport 3241 iifname "lo" accept\n' in cli_ruleset
+    assert "\t\ttcp dport 3241 drop\n" in cli_ruleset
+    assert (
+        cli_main(
+            [
+                "usbip-admission",
+                "apply",
+                "--port",
+                "3240",
+                "--local-port",
+                "3240",
+                "--nft",
+                "true",
+            ]
+        )
+        == 2
+    )
+    assert (
+        cli_main(
+            [
+                "usbip-admission",
+                "apply",
+                "--port",
+                "3240",
+                "--local-port",
+                "0",
+                "--nft",
+                "true",
+            ]
+        )
+        == 2
+    )
+
+
+def test_producer_probes_usbipd_port_while_advertising_external_port() -> None:
+    fake = UsbipTranscript()
+    fake.bindings = {"1-1": 1}
+    driver = UsbipBindDriver(
+        fake,
+        host="10.20.30.2",
+        port=3240,
+        usbipd_port=3241,
+        busids=["1-1"],
+        export_status=fake.status,
+    )
+    assert driver.describe() == {
+        "host": "10.20.30.2",
+        "port": 3240,
+        "busids": ["1-1"],
+    }
+    assert driver.poll().state is NodeState.ACTIVE
+    assert fake.calls == [("usbip", "--tcp-port", "3241", "list", "-r", "127.0.0.1")]
+    for bad in (0, 65536, True):
+        with pytest.raises(DriverError, match="bad port"):
+            UsbipBindDriver(
+                fake,
+                host="10.20.30.2",
+                port=3240,
+                usbipd_port=bad,
+                busids=["1-1"],
+            )
+
+
+def test_factory_usbip_usbipd_port_from_toml_and_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from yoke.config import AgentConfig, ConfigError
+    from yoke.core.types import Kind, NodeConfig, Role
+    from yoke.drivers.factory import build_driver
+
+    def make_cfg(driver: Body) -> AgentConfig:
+        return AgentConfig(
+            node=NodeConfig(node_id="dev-1", role=Role.PRODUCER, kind=Kind.USB),
+            state_file=Path("/nonexistent/state.json"),
+            psk=b"",
+            driver=driver,
+        )
+
+    base: Body = {"type": "usbip", "host": "10.0.0.9", "port": 3240, "busids": ["1-1"]}
+
+    # Environment variable fallback (ZERO 3E drop-in).
+    monkeypatch.setenv("YOKE_USBIPD_LOCAL_PORT", "3241")
+    drv_env = build_driver(make_cfg(base))
+    assert isinstance(drv_env, UsbipBindDriver)
+    assert drv_env.describe() == {"host": "10.0.0.9", "port": 3240, "busids": ["1-1"]}
+    assert drv_env._usbipd_port == 3241
+
+    # Explicit TOML usbipd_port overrides env var.
+    drv_toml = build_driver(make_cfg({**base, "usbipd_port": 3242}))
+    assert isinstance(drv_toml, UsbipBindDriver)
+    assert drv_toml.describe() == {"host": "10.0.0.9", "port": 3240, "busids": ["1-1"]}
+    assert drv_toml._usbipd_port == 3242
+
+    # Empty env var falls back to external port.
+    monkeypatch.setenv("YOKE_USBIPD_LOCAL_PORT", "")
+    drv_default = build_driver(make_cfg(base))
+    assert isinstance(drv_default, UsbipBindDriver)
+    assert drv_default._usbipd_port == 3240
+
+    # Invalid env var rejected.
+    for bad_env in ("0", "65536", "notaport", "-1", "+3241"):
+        monkeypatch.setenv("YOKE_USBIPD_LOCAL_PORT", bad_env)
+        with pytest.raises(ConfigError, match="YOKE_USBIPD_LOCAL_PORT"):
+            build_driver(make_cfg(base))
+
+    # Invalid TOML usbipd_port rejected.
+    monkeypatch.delenv("YOKE_USBIPD_LOCAL_PORT", raising=False)
+    for bad_toml in (0, 65536, True, "3241"):
+        with pytest.raises(ConfigError, match=r"driver\.usbipd_port"):
+            build_driver(make_cfg({**base, "usbipd_port": bad_toml}))
+
+
+def _sysfs_usb(
+    root: Path,
+    busid: str,
+    *,
+    dev_class: str = "00",
+    driver: str | None = None,
+    usbip_status: int | None = None,
+) -> Path:
+    dev = root / busid
+    dev.mkdir(parents=True, exist_ok=True)
+    (dev / "bDeviceClass").write_text(f"{dev_class}\n")
+    if driver is not None:
+        link = dev / "driver"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        target = root / "_drivers" / driver
+        target.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+    if usbip_status is not None:
+        (dev / "usbip_status").write_text(f"{usbip_status}\n")
+    return dev
+
+
+def test_hub_discovery_direct_device_and_empty_hub_idle(tmp_path: Path) -> None:
+    fake = UsbipTranscript()
+    fake.bindings = {"1-1": 1}
+    _sysfs_usb(tmp_path, "1-1", dev_class="00", driver="usbip-host", usbip_status=1)
+    driver = UsbipBindDriver(
+        fake,
+        host="10.20.30.2",
+        port=3240,
+        usbipd_port=3241,
+        busids=["1-1"],
+        sysfs_root=tmp_path,
+        bindings="external",
+    )
+    status = driver.poll()
+    assert status.state is NodeState.ACTIVE
+    assert status.detail == "1 device(s) exported"
+    assert driver.describe() == {"host": "10.20.30.2", "port": 3240, "busids": ["1-1"]}
+
+    # Replace direct device with an empty USB hub (plus interface & sibling 1-10).
+    (tmp_path / "1-1" / "bDeviceClass").write_text("09\n")
+    (tmp_path / "1-1" / "driver").unlink()
+    (tmp_path / "1-1:1.0").mkdir()
+    _sysfs_usb(tmp_path, "1-10", dev_class="00", driver="usbhid")
+    # Nested empty hub should still keep the root hub IDLE.
+    _sysfs_usb(tmp_path, "1-1.1", dev_class="09", driver="hub")
+    idle = driver.poll()
+    assert idle.state is NodeState.IDLE
+    assert "hub at 1-1 has no downstream devices" in idle.detail
+
+
+def test_hub_discovery_empty_hub_checks_admission_first(tmp_path: Path) -> None:
+    fake = UsbipTranscript()
+    sysfs = tmp_path / "sysfs"
+    _sysfs_usb(sysfs, "1-1", dev_class="09", driver="hub")
+    backend = admission(tmp_path)
+    driver = UsbipBindDriver(
+        fake,
+        host="10.20.30.2",
+        port=3240,
+        busids=["1-1"],
+        sysfs_root=sysfs,
+        bindings="external",
+        admission=backend,
+    )
+    # Admission not yet requested -> PENDING, not IDLE.
+    assert driver.poll().state is NodeState.PENDING
+    driver.admit((("desk-usb", "10.20.30.3"),))
+    assert driver.poll().state is NodeState.PENDING
+    assert helper(tmp_path) == 0
+    status = driver.poll()
+    assert status.state is NodeState.IDLE
+    assert "hub at 1-1 has no downstream devices" in status.detail
+    assert "admission 1 consumer address(es)" in status.detail
+
+
+def test_hub_discovery_single_and_nested_children_active(tmp_path: Path) -> None:
+    fake = UsbipTranscript()
+    fake.bindings = {"1-1.2": 1}
+    _sysfs_usb(tmp_path, "1-1", dev_class="09", driver="hub")
+    (tmp_path / "1-1:1.0").mkdir()
+    _sysfs_usb(tmp_path, "1-1.2", dev_class="00", driver="usbip-host", usbip_status=1)
+    (tmp_path / "1-1.2:1.0").mkdir()
+    _sysfs_usb(tmp_path, "1-10", dev_class="00", driver="usbhid")
+
+    clock = FakeClock()
+    driver = UsbipBindDriver(
+        fake,
+        host="10.20.30.2",
+        port=3240,
+        usbipd_port=3241,
+        busids=["1-1"],
+        sysfs_root=tmp_path,
+        bindings="external",
+        clock=clock,
+    )
+    status = driver.poll()
+    assert status.state is NodeState.ACTIVE
+    assert "1 device(s) exported" in status.detail
+    assert "1-1.2" in status.detail
+    assert driver.describe() == {"host": "10.20.30.2", "port": 3240, "busids": ["1-1"]}
+    assert fake.commands("list")[-1] == (
+        "usbip",
+        "--tcp-port",
+        "3241",
+        "list",
+        "-r",
+        "127.0.0.1",
+    )
+
+    # Plug in a nested hub with another leaf device -> both leaves exported.
+    _sysfs_usb(tmp_path, "1-1.1", dev_class="09", driver="hub")
+    (tmp_path / "1-1.1:1.0").mkdir()
+    _sysfs_usb(tmp_path, "1-1.1.3", dev_class="00", driver="usbip-host", usbip_status=1)
+    (tmp_path / "1-1.1.3:1.0").mkdir()
+    fake.bindings["1-1.1.3"] = 1
+    status2 = driver.poll()
+    assert status2.state is NodeState.ACTIVE
+    assert "2 device(s) exported" in status2.detail
+    assert "1-1.1.3" in status2.detail and "1-1.2" in status2.detail
+    assert driver.describe() == {"host": "10.20.30.2", "port": 3240, "busids": ["1-1"]}
+
+
+def test_hub_discovery_unbound_child_is_error(tmp_path: Path) -> None:
+    fake = UsbipTranscript()
+    fake.bindings = {"1-1.1": 1}
+    _sysfs_usb(tmp_path, "1-1", dev_class="09", driver="hub")
+    _sysfs_usb(tmp_path, "1-1.1", dev_class="00", driver="usbip-host", usbip_status=1)
+    _sysfs_usb(tmp_path, "1-1.2", dev_class="00", driver="usbhid")
+
+    driver = UsbipBindDriver(
+        fake,
+        host="10.20.30.2",
+        port=3240,
+        busids=["1-1"],
+        sysfs_root=tmp_path,
+        bindings="external",
+    )
+    status = driver.poll()
+    assert status.state is NodeState.ERROR
+    assert "1-1.2" in status.detail
+    assert "1-1.1" not in status.detail
+    assert "yoke-usbip-bind@BUSID.service" in status.detail
+
+
+def test_hub_discovery_agent_bind_and_replug_after_empty(tmp_path: Path) -> None:
+    class SysfsUsbipTranscript(UsbipTranscript):
+        def run(self, argv: Sequence[str], *, timeout: float) -> CommandResult:
+            res = super().run(argv, timeout=timeout)
+            if argv[1:3] == ["bind", "-b"] and res.returncode == 0:
+                _sysfs_usb(
+                    tmp_path,
+                    argv[3],
+                    dev_class="00",
+                    driver="usbip-host",
+                    usbip_status=1,
+                )
+            elif argv[1:3] == ["unbind", "-b"] and res.returncode == 0:
+                _sysfs_usb(tmp_path, argv[3], dev_class="00", driver="usbhid")
+            return res
+
+    fake = SysfsUsbipTranscript()
+    fake.bindings = {"1-1.2": 0}
+    _sysfs_usb(tmp_path, "1-1", dev_class="09", driver="hub")
+    _sysfs_usb(tmp_path, "1-1.2", dev_class="00", driver="usbhid")
+
+    clock = FakeClock()
+    driver = UsbipBindDriver(
+        fake,
+        host="10.20.30.2",
+        port=3240,
+        busids=["1-1"],
+        sysfs_root=tmp_path,
+        bindings="agent",
+        clock=clock,
+    )
+    driver.bind()
+    # Must bind only the leaf, never the hub itself.
+    assert fake.commands("bind") == [("usbip", "bind", "-b", "1-1.2")]
+    assert driver.poll().state is NodeState.ACTIVE
+
+    # Unplug leaf -> hub becomes IDLE and resets cached daemon probe state.
+    import shutil
+
+    shutil.rmtree(tmp_path / "1-1.2")
+    assert driver.poll().state is NodeState.IDLE
+
+    # Replug leaf while usbipd fails to advertise it -> must re-probe immediately.
+    _sysfs_usb(tmp_path, "1-1.2", dev_class="00", driver="usbip-host", usbip_status=1)
+    fake.hidden_exports.add("1-1.2")
+    probes_before = len(fake.commands("list"))
+    status = driver.poll()
+    assert len(fake.commands("list")) == probes_before + 1
+    assert status.state is NodeState.ERROR
+    assert "not advertising" in status.detail
+
+    driver.unbind()
+    assert fake.commands("unbind") == [("usbip", "unbind", "-b", "1-1.2")]

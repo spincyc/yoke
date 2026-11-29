@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tests.usbsim import build
-from yoke.usb import ch9
+from yoke.usb import ch9, usbip
 from yoke.usb.ch9 import Setup, Speed, urb_interval
 from yoke.usb.descriptors import (
     DescriptorError,
@@ -72,12 +72,35 @@ def test_parse_configuration_structure() -> None:
         build.configuration(
             build.interface(0, endpoints=1, cls=0xFF) + build.endpoint(0x81, 2, 0),
             interfaces=1,
-        ),  # wMaxPacketSize 0 (crashes UDC drivers per raw_gadget.c)
+        ),  # bulk wMaxPacketSize 0 (crashes UDC drivers per raw_gadget.c)
+        build.configuration(
+            build.interface(0, endpoints=1, cls=0xFF) + build.endpoint(0x81, 3, 0, 1),
+            interfaces=1,
+        ),  # interrupt wMaxPacketSize 0
+        build.configuration(
+            build.interface(0, endpoints=1, cls=0x01)
+            + build.endpoint(0x81, 1, 0x0800, 1),
+            interfaces=1,
+        ),  # ISO wMaxPacketSize 0 with non-zero multiplier
     ],
 )
 def test_malformed_configurations_are_rejected(raw: bytes) -> None:
     with pytest.raises(DescriptorError):
         parse_configuration(raw)
+
+
+def test_zero_bandwidth_iso_endpoint_parses() -> None:
+    body = (
+        build.interface(0, alternate=0, endpoints=1, cls=0x01, subclass=0x02)
+        + bytes([9, 5, 0x01, 0x09, 0, 0, 1, 0, 0])
+        + build.interface(0, alternate=1, endpoints=1, cls=0x01, subclass=0x02)
+        + bytes([9, 5, 0x01, 0x09, 192, 0, 1, 0, 0])
+    )
+    config = parse_configuration(build.configuration(body, interfaces=1))
+    ep0 = config.interfaces[0][0].endpoints[0]
+    ep1 = config.interfaces[0][1].endpoints[0]
+    assert ep0.packet_size == 0 and ep0.transfer_size == 0 and len(ep0.raw) == 9
+    assert ep1.packet_size == 192 and ep1.transfer_size == 192 and len(ep1.raw) == 9
 
 
 DUPLICATE_ENDPOINTS = {
@@ -137,12 +160,24 @@ def test_alternate_settings_of_one_interface_may_reuse_addresses() -> None:
         (Speed.SUPER, DEVICE, SIMPLE, "super-speed"),
         (Speed.HIGH, build.device(vendor=1, product=1, device_class=9), SIMPLE, "hub"),
         (
-            Speed.FULL,
+            Speed.LOW,
             DEVICE,
             build.interface(0, endpoints=0, cls=1)
             + build.interface(0, alternate=1, endpoints=1, cls=1)
-            + build.endpoint(0x01, 1, 192, 1),
-            "isochronous",
+            + build.endpoint(0x01, 1, 64, 1),
+            "low-speed isochronous endpoints are invalid",
+        ),
+        (
+            Speed.FULL,
+            DEVICE,
+            build.interface(0, endpoints=1, cls=1) + build.endpoint(0x01, 1, 1024, 1),
+            "full-speed isochronous endpoint 0x01 wMaxPacketSize 1024 exceeds 1023",
+        ),
+        (
+            Speed.FULL,
+            DEVICE,
+            build.interface(0, endpoints=1, cls=1) + build.endpoint(0x01, 1, 0x0840, 1),
+            "high-bandwidth bits",
         ),
         (
             Speed.LOW,
@@ -165,6 +200,27 @@ def test_unsupported_topologies_have_clear_reasons(
     configs = [parse_configuration(build.configuration(body, interfaces=1))]
     with pytest.raises(UnsupportedError, match=match):
         check_supported(parse_device(device), configs, speed, UdcBudget())
+
+
+def test_iso_budget_flag_and_high_speed_bounds() -> None:
+    fs_body = (
+        build.interface(0, endpoints=0, cls=1)
+        + build.interface(0, alternate=1, endpoints=1, cls=1)
+        + build.endpoint(0x01, 1, 1023, 1)
+    )
+    fs_configs = [parse_configuration(build.configuration(fs_body, interfaces=1))]
+    check_supported(parse_device(DEVICE), fs_configs, Speed.FULL, UdcBudget())
+    with pytest.raises(UnsupportedError) as raised:
+        check_supported(
+            parse_device(DEVICE), fs_configs, Speed.FULL, UdcBudget(iso=False)
+        )
+    assert str(raised.value) == "isochronous endpoint 0x01 (interface 0) is unsupported"
+
+    hs_body = build.interface(0, endpoints=1, cls=1) + build.endpoint(
+        0x81, 1, 1024 | (2 << 11), 1
+    )
+    hs_configs = [parse_configuration(build.configuration(hs_body, interfaces=1))]
+    check_supported(parse_device(DEVICE), hs_configs, Speed.HIGH, UdcBudget())
 
 
 def test_endpoint_number_limit_comes_from_budget() -> None:
@@ -194,7 +250,27 @@ def test_urb_intervals_follow_usb_fill_int_urb() -> None:
     assert urb_interval(Speed.HIGH, ch9.XFER_INT, 0) == 1
     assert urb_interval(Speed.FULL, ch9.XFER_INT, 10) == 10  # frames
     assert urb_interval(Speed.LOW, ch9.XFER_INT, 0) == 1
+    assert urb_interval(Speed.FULL, ch9.XFER_ISOC, 1) == 1
+    assert urb_interval(Speed.FULL, ch9.XFER_ISOC, 4) == 8  # USB 2.0 §9.6.6
+    assert urb_interval(Speed.FULL, ch9.XFER_ISOC, 0) == 1
+    assert urb_interval(Speed.FULL, ch9.XFER_ISOC, 20) == 1 << 15
+    assert urb_interval(Speed.HIGH, ch9.XFER_ISOC, 1) == 1
+    assert urb_interval(Speed.HIGH, ch9.XFER_ISOC, 4) == 8
     assert urb_interval(Speed.HIGH, ch9.XFER_BULK, 4) == 0
+
+
+def test_iso_packet_desc_and_submit_flags() -> None:
+    desc = usbip.IsoPacketDesc(offset=0, length=192, actual_length=96, status=-18)
+    raw = desc.pack()
+    assert len(raw) == usbip.ISO_DESC_SIZE == 16
+    assert usbip.IsoPacketDesc.unpack(raw) == desc
+    with pytest.raises(usbip.ProtocolError):
+        usbip.IsoPacketDesc.unpack(raw[:-1])
+    assert usbip.submit_flags(usbip.DIR_IN, iso=True) == (
+        usbip.URB_DIR_IN | usbip.URB_ISO_ASAP
+    )
+    assert usbip.submit_flags(usbip.DIR_OUT, iso=True) == usbip.URB_ISO_ASAP
+    assert usbip.submit_flags(usbip.DIR_OUT, iso=False) == 0
 
 
 class FakeRemote:
@@ -302,8 +378,79 @@ def test_cbw_parsing_and_chunking() -> None:
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"power_ma": 600}, {"ep0_size": 9}, {"out_window": 0}, {"max_transfer": 1000}],
+    [
+        {"power_ma": 600},
+        {"ep0_size": 9},
+        {"in_depth_iso": 0},
+        {"in_depth_iso": 65},
+        {"out_window": 0},
+        {"out_window_iso": 0},
+        {"out_window_iso": 65},
+        {"max_transfer": 1000},
+    ],
 )
 def test_policy_validation(kwargs: dict[str, int]) -> None:
     with pytest.raises(ValueError):
         ProxyPolicy(**kwargs)  # type: ignore[arg-type]
+
+
+def test_iso_control_routing_synch_frame_and_endpoint_halt() -> None:
+    body = (
+        build.interface(0, alternate=0, endpoints=0, cls=1, subclass=2)
+        + build.interface(0, alternate=1, endpoints=1, cls=1, subclass=2)
+        + build.endpoint(0x01, ch9.XFER_ISOC | 0x08, 192, 1)
+        + build.interface(1, alternate=0, endpoints=1, cls=0xFF)
+        + build.endpoint(0x82, ch9.XFER_BULK, 64)
+    )
+    config = build.configuration(body, interfaces=2)
+    remote = FakeRemote()
+    remote.answers[(0x80, 0x0200, 0)] = config
+    shown = build_presentation(remote, Speed.FULL, power_ma=500)
+    policy = ProxyPolicy()
+    no_iso = ProxyPolicy(budget=UdcBudget(iso=False))
+    state = ControlState(configuration=1, alternates={0: 1, 1: 0})
+
+    # ENDPOINT_HALT STALLs on active ISO endpoints, works on bulk.
+    assert decide(
+        Setup(0x02, ch9.CLEAR_FEATURE, 0, 0x01, 0), shown, state, policy
+    ) == Stall("isochronous endpoints do not support ENDPOINT_HALT")
+    assert decide(
+        Setup(0x02, ch9.SET_FEATURE, 0, 0x01, 0), shown, state, policy
+    ) == Stall("isochronous endpoints do not support ENDPOINT_HALT")
+    assert decide(
+        Setup(0x02, ch9.CLEAR_FEATURE, 0, 0x82, 0), shown, state, policy
+    ) == EndpointHalt(0x82, False)
+    assert decide(
+        Setup(0x82, ch9.GET_STATUS, 0, 0x01, 2), shown, state, policy
+    ) == Reply(b"\0\0")
+
+    # SYNCH_FRAME forwards on active ISO endpoints when budget.iso is True.
+    synch = Setup(0x82, ch9.SYNCH_FRAME, 0, 0x01, 2)
+    assert decide(synch, shown, state, policy) == Forward()
+    assert decide(synch, shown, state, no_iso) == Stall(
+        "isochronous and SET_DESCRIPTOR are unsupported"
+    )
+    # Wrong endpoint type, wrong direction/value/length, or inactive alt STALLs.
+    for bad in (
+        Setup(0x82, ch9.SYNCH_FRAME, 0, 0x82, 2),  # bulk endpoint
+        Setup(0x02, ch9.SYNCH_FRAME, 0, 0x01, 2),  # OUT direction
+        Setup(0x82, ch9.SYNCH_FRAME, 1, 0x01, 2),  # non-zero wValue
+        Setup(0x82, ch9.SYNCH_FRAME, 0, 0x01, 4),  # wLength != 2
+        Setup(0x80, ch9.SYNCH_FRAME, 0, 0x01, 2),  # device recipient
+    ):
+        assert decide(bad, shown, state, policy) == Stall(
+            "SYNCH_FRAME requires an active isochronous endpoint"
+        )
+    state.alternates[0] = 0  # zero-bandwidth alt 0: 0x01 inactive
+    assert decide(synch, shown, state, policy) == Stall(
+        "SYNCH_FRAME requires an active isochronous endpoint"
+    )
+
+    # SET_DESCRIPTOR always STALLs with its dedicated message.
+    set_desc = Setup(0x00, ch9.SET_DESCRIPTOR, 0x0100, 0, 18)
+    assert decide(set_desc, shown, state, policy) == Stall(
+        "SET_DESCRIPTOR is unsupported"
+    )
+    assert decide(set_desc, shown, state, no_iso) == Stall(
+        "SET_DESCRIPTOR is unsupported"
+    )

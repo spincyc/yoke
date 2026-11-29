@@ -448,6 +448,12 @@ def build_parser() -> argparse.ArgumentParser:
     admission.add_argument(
         "--port", type=int, required=True, help="usbipd TCP port to filter"
     )
+    admission.add_argument(
+        "--local-port",
+        type=int,
+        default=None,
+        help="optional loopback-only plaintext usbipd TCP port (ADR 0034)",
+    )
     admission.add_argument("--request", default="/run/yoke/usbip-admission.json")
     admission.add_argument("--status", default="/run/yoke-admission/status.json")
     admission.add_argument("--nft", default="nft", help="nft executable")
@@ -922,12 +928,19 @@ def main(argv: list[str] | None = None) -> int:
 
         if not 1 <= args.port <= 65535:
             return _command_error(args, 2, "--port must be 1 through 65535")
+        local_port: int | None = args.local_port
+        if local_port is not None:
+            if not 1 <= local_port <= 65535:
+                return _command_error(args, 2, "--local-port must be 1 through 65535")
+            if local_port == int(args.port):
+                return _command_error(args, 2, "--local-port must differ from --port")
         return apply_admission(
             request=Path(args.request),
             status=Path(args.status),
             port=int(args.port),
             runner=SubprocessRunner(),
             nft=str(args.nft),
+            local_port=local_port,
         )
     if command == "rename":
         from yoke import admin as admin_mod

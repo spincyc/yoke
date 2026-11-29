@@ -9,10 +9,12 @@ behavior (the ⚠ list in doc/design/USB-DATAPATH.md stays open).
 
 from __future__ import annotations
 
+import dataclasses
+import errno
 import struct
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -23,6 +25,7 @@ from tests.usbsim.classes import CdcHost, HidHost, MassStorageHost
 from tests.usbsim.device import DeviceModel, Verdict
 from tests.usbsim.devices import (
     ALL_DEVICES,
+    AUDIO_HID_REPORT_DESCRIPTOR,
     GET_SCRATCH,
     SET_SCRATCH,
     CdcAcm,
@@ -38,14 +41,22 @@ from tests.usbsim.devices import (
     MassStorage,
     StallingDevice,
     SuperSpeedDevice,
+    ZeroBandwidthIsoDevice,
 )
 from tests.usbsim.harness import Rig, Transport, make_rig
 from tests.usbsim.host import HostProtocolError, HostTimeoutError, StallError
+from tests.usbsim.streams import memory_pair
 from tests.usbsim.udc import dwc3_like_endpoints
-from yoke.usb import ch9
+from yoke.usb import ch9, rawgadget, usbip
 from yoke.usb.ch9 import Setup, Speed
-from yoke.usb.client import ImportRejectedError
-from yoke.usb.descriptors import UnsupportedError
+from yoke.usb.client import (
+    ConnectionLostError,
+    ImportRejectedError,
+    UsbipConnection,
+    import_device,
+    recv_exact,
+)
+from yoke.usb.descriptors import UdcBudget, UnsupportedError
 from yoke.usb.policy import ProxyPolicy
 
 PROFILES = ("linux", "windows", "macos")
@@ -518,18 +529,32 @@ def test_delegating_udc_standard_requests_are_handled_by_the_proxy() -> None:
     ("factory", "reason"),
     [
         (HubDevice, "hub"),
-        (IsoAudioDevice, "isochronous"),
         (ManyEndpointsDevice, "UDC budget"),
         (SuperSpeedDevice, "super-speed"),
     ],
 )
 def test_unsupported_devices_are_rejected_before_presentation(
-    factory: type[DeviceModel], reason: str
+    factory: Callable[[], DeviceModel], reason: str
 ) -> None:
     with rig_for(factory(), connect=False) as rig:
         with pytest.raises(UnsupportedError, match=reason):
             rig.connect()
         assert not rig.kernel.bound
+
+
+def test_iso_audio_rejected_when_budget_disables_iso() -> None:
+    policy = ProxyPolicy(budget=UdcBudget(iso=False))
+    with rig_for(IsoAudioDevice(), policy=policy, connect=False) as rig:
+        with pytest.raises(UnsupportedError, match="isochronous"):
+            rig.connect()
+        assert not rig.kernel.bound
+
+
+def test_udc_without_iso_capability_rejects_after_binding() -> None:
+    no_iso = [dataclasses.replace(ep, iso=False) for ep in dwc3_like_endpoints()]
+    with rig_for(IsoAudioDevice(), udc_endpoints=no_iso) as rig:
+        assert rig.proxy is not None and rig.proxy.ended.wait(2)
+        assert rig.proxy.rejected == "UDC lacks endpoints: 0x01, 0x82"
 
 
 def test_udc_without_a_required_endpoint_rejects_after_binding() -> None:
@@ -623,3 +648,435 @@ def test_teardown_is_confirmed_and_closes_the_gadget() -> None:
     assert rig.proxy.state == "stopped" and not rig.kernel.bound
     assert threading.active_count() < 50
     rig.close()
+
+
+# --- Isochronous USB Audio (ADR 0033) ----------------------------------------
+
+
+def test_zero_bandwidth_iso_alt_skips_ep_enable_and_streams_on_alt1() -> None:
+    device = ZeroBandwidthIsoDevice()
+    with rig_for(device) as rig:
+        rig.host.attach()
+        rig.host.enumerate("linux")
+        # Alt 0 declares wMaxPacketSize=0 ISO endpoints: ep_enable was skipped.
+        with pytest.raises(LookupError):
+            rig.host.transfer_out(0x01, bytes(16))
+        with pytest.raises(LookupError):
+            rig.host.transfer_in(0x82, 16)
+
+        rig.host.set_interface(0, 1)
+        out_frame = bytes((i * 3) & 0xFF for i in range(192))
+        rig.host.transfer_out(0x01, out_frame)
+        wait_for(lambda: device.out_frames == [out_frame])
+
+        in_frame = bytes((i * 5) & 0xFF for i in range(96))
+        device.emit_audio(in_frame)
+        assert rig.host.transfer_in(0x82, 96) == in_frame
+
+        rig.host.set_interface(0, 0)
+        with pytest.raises(LookupError):
+            rig.host.transfer_out(0x01, bytes(16))
+        assert rig.usbipd.violations == [] and rig.host.violations == []
+        assert rig.proxy is not None and rig.proxy.error is None
+
+
+def test_iso_audio_full_duplex_uac_synch_frame_and_hid() -> None:
+    device = IsoAudioDevice()
+    with rig_for(device, udc_handles_standard=False) as rig:
+        rig.host.attach()
+        rig.host.enumerate("linux")
+        host = rig.host
+        assert rig.proxy is not None
+
+        # HID report descriptor & interrupt report on interface 3.
+        hid_desc = host.control(
+            Setup(
+                0x81,
+                ch9.GET_DESCRIPTOR,
+                (ch9.DT_HID_REPORT << 8),
+                IsoAudioDevice.HID_IF,
+                len(AUDIO_HID_REPORT_DESCRIPTOR),
+            )
+        )
+        assert hid_desc == AUDIO_HID_REPORT_DESCRIPTOR
+        hid_report = bytes([0x04, 0, 0, 0, 0, 0, 0, 0])
+        device.emit_hid(hid_report)
+        assert host.transfer_in(IsoAudioDevice.HID_IN, 8) == hid_report
+
+        # UAC1 SET_CUR / GET_CUR / GET_MIN / GET_MAX / GET_RES.
+        host.control(Setup(0x21, 0x01, 0x0100, 0x0200, 1), b"\x01")
+        assert host.control(Setup(0xA1, 0x81, 0x0100, 0x0200, 1)) == b"\x01"
+        host.control(Setup(0x21, 0x01, 0x0200, 0x0200, 2), struct.pack("<h", -2048))
+        assert host.control(Setup(0xA1, 0x81, 0x0200, 0x0200, 2)) == struct.pack(
+            "<h", -2048
+        )
+        host.control(
+            Setup(0x22, 0x01, 0x0100, IsoAudioDevice.AUDIO_OUT, 3),
+            (44100).to_bytes(3, "little"),
+        )
+        assert host.control(Setup(0xA2, 0x81, 0x0100, IsoAudioDevice.AUDIO_OUT, 3)) == (
+            44100
+        ).to_bytes(3, "little")
+
+        # SYNCH_FRAME STALLs while streaming interfaces are on alt 0.
+        with pytest.raises(StallError):
+            host.control(Setup(0x82, ch9.SYNCH_FRAME, 0, IsoAudioDevice.AUDIO_OUT, 2))
+        with pytest.raises(StallError):
+            host.control(Setup(0x00, ch9.SET_DESCRIPTOR, 0x0100, 0, 18), bytes(18))
+
+        # Activate full-duplex streaming (alt 1 on both AS interfaces).
+        host.set_interface(IsoAudioDevice.AUDIO_OUT_IF, 1)
+        host.set_interface(IsoAudioDevice.AUDIO_IN_IF, 1)
+        wait_for(
+            lambda: (
+                len(device.pipes[IsoAudioDevice.AUDIO_IN].urbs)
+                == rig.policy.in_depth_iso
+            )
+        )
+
+        # SYNCH_FRAME forwards on active ISO endpoints; ENDPOINT_HALT STALLs.
+        assert host.control(
+            Setup(0x82, ch9.SYNCH_FRAME, 0, IsoAudioDevice.AUDIO_OUT, 2)
+        ) == struct.pack("<H", device.synch_frame)
+        assert host.control(
+            Setup(0x82, ch9.SYNCH_FRAME, 0, IsoAudioDevice.AUDIO_IN, 2)
+        ) == struct.pack("<H", device.synch_frame)
+        for ep in (IsoAudioDevice.AUDIO_OUT, IsoAudioDevice.AUDIO_IN):
+            with pytest.raises(StallError):
+                host.control(Setup(0x02, ch9.CLEAR_FEATURE, 0, ep, 0))
+            with pytest.raises(StallError):
+                host.control(Setup(0x02, ch9.SET_FEATURE, 0, ep, 0))
+
+        # Bidirectional ISO OUT + ISO IN + concurrent HID, 1:1 non-coalesced frames.
+        out_frames = [bytes((f + i) & 0xFF for i in range(192)) for f in range(6)]
+        in_frames = [
+            device.next_in_frame(96),
+            device.next_in_frame(48),  # short audio frame
+            device.next_in_frame(96),
+            device.next_in_frame(96),
+        ]
+        for frame in in_frames:
+            device.emit_audio(frame)
+        device.emit_hid(bytes([0x08, 0, 0, 0, 0, 0, 0, 0]))
+
+        for frame in out_frames:
+            host.transfer_out(IsoAudioDevice.AUDIO_OUT, frame)
+        got_in = [host.transfer_in(IsoAudioDevice.AUDIO_IN, 96) for _ in in_frames]
+        assert got_in == in_frames
+        assert host.transfer_in(IsoAudioDevice.HID_IN, 8) == bytes(
+            [0x08, 0, 0, 0, 0, 0, 0, 0]
+        )
+        wait_for(lambda: device.out_frames == out_frames)
+
+        # Toggle alt 1 -> 0 -> 1 and verify streaming resumes cleanly.
+        host.set_interface(IsoAudioDevice.AUDIO_OUT_IF, 0)
+        host.set_interface(IsoAudioDevice.AUDIO_IN_IF, 0)
+        host.set_interface(IsoAudioDevice.AUDIO_OUT_IF, 1)
+        host.set_interface(IsoAudioDevice.AUDIO_IN_IF, 1)
+        resumed_in = device.next_in_frame(96)
+        device.emit_audio(resumed_in)
+        assert host.transfer_in(IsoAudioDevice.AUDIO_IN, 96) == resumed_in
+        resumed_out = bytes([0x5A] * 192)
+        host.transfer_out(IsoAudioDevice.AUDIO_OUT, resumed_out)
+        wait_for(lambda: device.out_frames[-1] == resumed_out)
+
+        assert rig.usbipd.violations == [] and rig.host.violations == []
+        assert rig.proxy.error is None
+
+
+def test_iso_transient_gadget_missed_error_recovers() -> None:
+    """dwc3 missed-interval errnos (-EXDEV, -ENOSR, etc.) drop only that ISO frame."""
+    device = IsoAudioDevice()
+    with rig_for(device, connect=False) as rig:
+        real_ioctl = rig.kernel.ioctl
+        inject_write_errnos = [-errno.EXDEV]
+        inject_read_errnos = [-errno.ENOSR]
+        iso_handles: set[int] = set()
+
+        def wrapped_ioctl(fd: int, request: int, arg: int | bytearray) -> int:
+            if request == rawgadget.USB_RAW_IOCTL_EP_ENABLE and isinstance(
+                arg, bytearray
+            ):
+                handle = real_ioctl(fd, request, arg)
+                if handle >= 0 and (arg[3] & 3) == ch9.XFER_ISOC:
+                    iso_handles.add(handle)
+                return handle
+            if request == rawgadget.USB_RAW_IOCTL_EP_WRITE and isinstance(
+                arg, bytearray
+            ):
+                ep, _flags, _length = rawgadget.unpack_ep_io(arg)
+                if ep in iso_handles and inject_write_errnos:
+                    return inject_write_errnos.pop(0)
+            if request == rawgadget.USB_RAW_IOCTL_EP_READ and isinstance(
+                arg, bytearray
+            ):
+                ep, _flags, _length = rawgadget.unpack_ep_io(arg)
+                if ep in iso_handles and inject_read_errnos:
+                    return inject_read_errnos.pop(0)
+            return real_ioctl(fd, request, arg)
+
+        rig.kernel.ioctl = wrapped_ioctl  # type: ignore[method-assign]
+        rig.connect()
+        rig.host.attach()
+        rig.host.enumerate("linux")
+        assert rig.proxy is not None
+
+        rig.host.set_interface(IsoAudioDevice.AUDIO_OUT_IF, 1)
+        rig.host.set_interface(IsoAudioDevice.AUDIO_IN_IF, 1)
+
+        # First ISO IN ep_write hits -EXDEV and drops frame 1; frame 2 arrives.
+        dropped_in = bytes([0x11] * 96)
+        kept_in = bytes([0x22] * 96)
+        device.emit_audio(dropped_in)
+        device.emit_audio(kept_in)
+        assert rig.host.transfer_in(IsoAudioDevice.AUDIO_IN, 96) == kept_in
+
+        # First ISO OUT ep_read hits -ENOSR and retries; host frame arrives intact.
+        kept_out = bytes([0x33] * 192)
+        rig.host.transfer_out(IsoAudioDevice.AUDIO_OUT, kept_out)
+        wait_for(lambda: device.out_frames == [kept_out])
+
+        assert rig.proxy.counters.transaction_errors == 2
+        assert rig.proxy.counters.local_stalls == 0
+        assert rig.proxy.counters.dropped_out == 0
+        assert rig.proxy.error is None
+
+    # Non-ISO endpoints still treat -EXDEV as a fatal gadget error.
+    bulk = Loopback()
+    with rig_for(bulk, connect=False) as rig:
+        real_ioctl = rig.kernel.ioctl
+        injected = False
+
+        def fail_bulk_write(fd: int, request: int, arg: int | bytearray) -> int:
+            nonlocal injected
+            if request == rawgadget.USB_RAW_IOCTL_EP_WRITE and not injected:
+                injected = True
+                return -errno.EXDEV
+            return real_ioctl(fd, request, arg)
+
+        rig.kernel.ioctl = fail_bulk_write  # type: ignore[method-assign]
+        rig.connect()
+        rig.host.attach()
+        rig.host.enumerate("linux")
+        bulk.emit(b"boom")
+        wait_for(lambda: rig.proxy is not None and rig.proxy.error is not None)
+        assert rig.proxy is not None and "write 0x81" in (rig.proxy.error or "")
+
+
+def test_iso_remote_per_packet_error_recovers_without_halting() -> None:
+    device = IsoAudioDevice()
+    with rig_for(device) as rig:
+        rig.host.attach()
+        rig.host.enumerate("linux")
+        assert rig.proxy is not None
+        rig.host.set_interface(IsoAudioDevice.AUDIO_OUT_IF, 1)
+        rig.host.set_interface(IsoAudioDevice.AUDIO_IN_IF, 1)
+        wait_for(
+            lambda: (
+                len(device.pipes[IsoAudioDevice.AUDIO_IN].urbs)
+                == rig.policy.in_depth_iso
+            )
+        )
+
+        # Remote ISO IN per-packet error drops only that frame; next frame succeeds.
+        device.inject_in_error(-usbip.EXDEV)
+        good_in = bytes([0x77] * 96)
+        device.emit_audio(good_in)
+        assert rig.host.transfer_in(IsoAudioDevice.AUDIO_IN, 96) == good_in
+
+        # Remote ISO OUT per-packet error drops only that frame; next frames succeed.
+        device.inject_out_error(-usbip.EPROTO)
+        rig.host.transfer_out(IsoAudioDevice.AUDIO_OUT, bytes([0xAA] * 192))
+        good_out = bytes([0xBB] * 192)
+        rig.host.transfer_out(IsoAudioDevice.AUDIO_OUT, good_out)
+        wait_for(lambda: device.out_frames == [good_out])
+        # Send one more frame so the pipelined OUT pump drains the prior RET_SUBMIT.
+        tail_out = bytes([0xCC] * 192)
+        rig.host.transfer_out(IsoAudioDevice.AUDIO_OUT, tail_out)
+        wait_for(lambda: device.out_frames == [good_out, tail_out])
+        wait_for(
+            lambda: rig.proxy is not None and rig.proxy.counters.transaction_errors >= 2
+        )
+
+        c = rig.proxy.counters
+        assert c.transaction_errors >= 2
+        assert c.remote_stalls == 0 and c.local_stalls == 0
+        assert c.remote_clears == 0 and c.late_out_stalls == 0 and c.dropped_out == 0
+        assert rig.proxy.error is None and rig.usbipd.violations == []
+
+
+def test_iso_late_unlink_ret_submit_preserves_stream_sync() -> None:
+    # 1. End-to-end via FakeUsbipd(unlink_mode="late-submit") on SET_INTERFACE.
+    device = IsoAudioDevice()
+    with rig_for(device, unlink_mode="late-submit") as rig:
+        rig.host.attach()
+        rig.host.enumerate("linux")
+        assert rig.proxy is not None
+        rig.host.set_interface(IsoAudioDevice.AUDIO_IN_IF, 1)
+        depth = rig.policy.in_depth_iso
+        wait_for(lambda: len(device.pipes[IsoAudioDevice.AUDIO_IN].urbs) == depth)
+        rig.host.set_interface(IsoAudioDevice.AUDIO_IN_IF, 0)
+        wait_for(
+            lambda: rig.proxy is not None and rig.proxy.conn.late_ret_submits >= depth
+        )
+        assert rig.proxy.conn.lost is None and not rig.proxy.ended.is_set()
+        rig.host.set_interface(IsoAudioDevice.AUDIO_IN_IF, 1)
+        frame = device.next_in_frame(96)
+        device.emit_audio(frame)
+        assert rig.host.transfer_in(IsoAudioDevice.AUDIO_IN, 96) == frame
+        assert rig.usbipd.violations == [] and rig.proxy.error is None
+
+    # 2. Direct UsbipConnection tombstoned late ISO RET_SUBMIT (IN + OUT) and
+    #    wire-validation error checks.
+    info = usbip.DeviceInfo(
+        path="/sys/devices/platform/sim/usb1/1-1",
+        busid="1-1",
+        busnum=1,
+        devnum=2,
+        speed=int(Speed.FULL),
+        vendor=0x1209,
+        product=0x000B,
+        bcd_device=0x0100,
+        device_class=0,
+        device_subclass=0,
+        device_protocol=0,
+        configuration_value=1,
+        num_configurations=1,
+        num_interfaces=1,
+    )
+
+    def open_conn() -> tuple[UsbipConnection, Any]:
+        client, server, _ = memory_pair()
+
+        def accept() -> None:
+            buf = bytearray(40)
+            recv_exact(server, memoryview(buf))
+            server.sendall(usbip.encode_rep_import(info))
+
+        t = threading.Thread(target=accept)
+        t.start()
+        imported = import_device(client, "1-1", timeout=2)
+        t.join(2)
+        conn = UsbipConnection(client, imported)
+        conn.start()
+        return conn, server
+
+    def read_cmd(server: Any) -> tuple[usbip.Message, bytes, list[usbip.IsoPacketDesc]]:
+        hdr = bytearray(usbip.HEADER_SIZE)
+        recv_exact(server, memoryview(hdr))
+        msg = usbip.decode_header(hdr)
+        data = b""
+        descs: list[usbip.IsoPacketDesc] = []
+        if isinstance(msg, usbip.CmdSubmit):
+            if msg.direction == usbip.DIR_OUT and msg.transfer_buffer_length:
+                buf = bytearray(msg.transfer_buffer_length)
+                recv_exact(server, memoryview(buf))
+                data = bytes(buf)
+            if msg.number_of_packets != usbip.NON_ISO_PACKETS:
+                raw = bytearray(msg.number_of_packets * usbip.ISO_DESC_SIZE)
+                recv_exact(server, memoryview(raw))
+                for off in range(0, len(raw), usbip.ISO_DESC_SIZE):
+                    descs.append(
+                        usbip.IsoPacketDesc.unpack(raw[off : off + usbip.ISO_DESC_SIZE])
+                    )
+        return msg, data, descs
+
+    conn, server = open_conn()
+    try:
+        iso_in = conn.submit(2, usbip.DIR_IN, 96, interval=1, iso_packets=1)
+        iso_out = conn.submit(
+            1, usbip.DIR_OUT, 16, data=bytes(16), interval=1, iso_packets=1
+        )
+        cmd_in, _, descs_in = read_cmd(server)
+        cmd_out, data_out, descs_out = read_cmd(server)
+        assert isinstance(cmd_in, usbip.CmdSubmit) and cmd_in.number_of_packets == 1
+        assert cmd_in.transfer_flags == (usbip.URB_DIR_IN | usbip.URB_ISO_ASAP)
+        assert descs_in == [usbip.IsoPacketDesc(0, 96, 0, 0)]
+        assert isinstance(cmd_out, usbip.CmdSubmit) and cmd_out.number_of_packets == 1
+        assert cmd_out.transfer_flags == usbip.URB_ISO_ASAP and data_out == bytes(16)
+        assert descs_out == [usbip.IsoPacketDesc(0, 16, 0, 0)]
+
+        # Unlink both with -ECONNRESET -> tombstones store (dir, iso_packets=1).
+        h_in = conn.unlink(iso_in)
+        h_out = conn.unlink(iso_out)
+        u_in, _, _ = read_cmd(server)
+        u_out, _, _ = read_cmd(server)
+        assert isinstance(u_in, usbip.CmdUnlink) and isinstance(u_out, usbip.CmdUnlink)
+        server.sendall(usbip.RetUnlink(u_in.seqnum, -usbip.ECONNRESET).pack())
+        server.sendall(usbip.RetUnlink(u_out.seqnum, -usbip.ECONNRESET).pack())
+        assert h_in.wait(2).status == -usbip.ECONNRESET
+        assert h_out.wait(2).status == -usbip.ECONNRESET
+        assert iso_in.wait(2).unlinked and iso_out.wait(2).unlinked
+
+        # Late tombstoned ISO RET_SUBMITs (IN payload + desc, OUT desc only).
+        server.sendall(
+            usbip.RetSubmit(cmd_in.seqnum, 0, 48, number_of_packets=1).pack()
+            + bytes([0xCC] * 48)
+            + usbip.IsoPacketDesc(0, 96, 48, 0).pack()
+        )
+        server.sendall(
+            usbip.RetSubmit(cmd_out.seqnum, 0, 16, number_of_packets=1).pack()
+            + usbip.IsoPacketDesc(0, 16, 16, 0).pack()
+        )
+
+        # Follow-up active ISO IN URB whose descriptor slices payload to actual.
+        follow = conn.submit(2, usbip.DIR_IN, 96, interval=1, iso_packets=1)
+        cmd_follow, _, _ = read_cmd(server)
+        assert isinstance(cmd_follow, usbip.CmdSubmit)
+        server.sendall(
+            usbip.RetSubmit(cmd_follow.seqnum, 0, 64, number_of_packets=1).pack()
+            + b"A" * 40
+            + b"B" * 24
+            + usbip.IsoPacketDesc(0, 96, 40, 0).pack()
+        )
+        res = follow.wait(2)
+        assert res.status == 0 and res.actual_length == 40 and res.data == b"A" * 40
+        assert conn.late_ret_submits == 2
+    finally:
+        conn.close()
+
+    # Mismatched number_of_packets on active ISO RET_SUBMIT closes connection.
+    conn, server = open_conn()
+    try:
+        urb = conn.submit(2, usbip.DIR_IN, 96, interval=1, iso_packets=1)
+        cmd, _, _ = read_cmd(server)
+        assert isinstance(cmd, usbip.CmdSubmit)
+        server.sendall(usbip.RetSubmit(cmd.seqnum, 0, 0, number_of_packets=2).pack())
+        with pytest.raises(ConnectionLostError, match="RET_SUBMIT iso packet count"):
+            urb.wait(2)
+    finally:
+        conn.close()
+
+    # Descriptor actual_length > header actual_length closes connection.
+    conn, server = open_conn()
+    try:
+        urb = conn.submit(2, usbip.DIR_IN, 96, interval=1, iso_packets=1)
+        cmd, _, _ = read_cmd(server)
+        assert isinstance(cmd, usbip.CmdSubmit)
+        server.sendall(
+            usbip.RetSubmit(cmd.seqnum, 0, 10, number_of_packets=1).pack()
+            + bytes(10)
+            + usbip.IsoPacketDesc(0, 96, 20, 0).pack()
+        )
+        with pytest.raises(
+            ConnectionLostError, match="iso descriptor actual_length out of range"
+        ):
+            urb.wait(2)
+    finally:
+        conn.close()
+
+    # Mismatched number_of_packets on late tombstoned ISO RET_SUBMIT closes connection.
+    conn, server = open_conn()
+    try:
+        urb = conn.submit(2, usbip.DIR_IN, 96, interval=1, iso_packets=1)
+        cmd, _, _ = read_cmd(server)
+        h = conn.unlink(urb)
+        u, _, _ = read_cmd(server)
+        assert isinstance(cmd, usbip.CmdSubmit) and isinstance(u, usbip.CmdUnlink)
+        server.sendall(usbip.RetUnlink(u.seqnum, -usbip.ECONNRESET).pack())
+        assert h.wait(2).status == -usbip.ECONNRESET
+        server.sendall(usbip.RetSubmit(cmd.seqnum, 0, 0, number_of_packets=0).pack())
+        wait_for(lambda: conn.lost is not None)
+        assert "late ISO RET_SUBMIT packet count" in str(conn.lost)
+    finally:
+        conn.close()

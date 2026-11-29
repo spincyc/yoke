@@ -87,8 +87,8 @@ def test_device_install_stages_the_complete_recipe(tmp_path: Path) -> None:
     rules = (tmp_path / "etc/udev/rules.d/70-yoke-usbip-bind.rules").read_text()
     for busid in ("1-1", "1-1.2"):
         assert (
-            f'KERNEL=="{busid}", TAG+="systemd", '
-            'ENV{SYSTEMD_WANTS}+="yoke-usbip-bind@%k.service"'
+            f'KERNEL=="{busid}|{busid}.*", ATTR{{bDeviceClass}}!="09", '
+            'TAG+="systemd", ENV{SYSTEMD_WANTS}+="yoke-usbip-bind@%k.service"'
         ) in rules
     assert "@" + "PORT@" not in "".join(
         p.read_text() for p in (tmp_path / UNITS).rglob("*") if p.is_file()

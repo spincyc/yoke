@@ -64,6 +64,7 @@ typedef enum {
     YUSB_GADGET_HALT_CLEARED = -1002,  /* host cleared the halt of a started request (dwc3 -EPIPE) */
     YUSB_GADGET_SHUTDOWN = -1003,      /* bus reset, disconnect, disable (ESHUTDOWN, ECONNRESET, ENODEV) */
     YUSB_GADGET_ERROR = -1004,         /* anything else */
+    YUSB_GADGET_ISO_MISSED = -1005,    /* missed ISO interval or transient frame error (EXDEV, etc.) */
 } yusb_gadget_result_t;
 
 /* Gadget backend. Asynchronous operations start an operation and return;

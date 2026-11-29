@@ -222,7 +222,8 @@ def c_build(
 ) -> tuple[list[bytes], list[str]]:
     requests: list[bytes] = []
     probe.send(
-        f"build {speed} 500 64 {budget.max_in} {budget.max_out} {budget.max_number} 0"
+        f"build {speed} 500 64 {budget.max_in} {budget.max_out} "
+        f"{budget.max_number} 0 {int(budget.iso)}"
     )
     while True:
         line = probe.line()
@@ -294,7 +295,10 @@ def test_builder_agrees_on_corrupted_and_bounded_answers(probe: Probe) -> None:
         names = sorted(ALL_DEVICES)
         name = names[seed % len(names)]
         budget = UdcBudget(
-            max_in=1 + seed % 7, max_out=1 + seed % 5, max_number=4 + seed % 12
+            max_in=1 + seed % 7,
+            max_out=1 + seed % 5,
+            max_number=4 + seed % 12,
+            iso=(seed % 2 == 0),
         )
         fetch_py = answers(ALL_DEVICES[name](), random.Random(seed))
         fetch_c = answers(ALL_DEVICES[name](), random.Random(seed))
@@ -368,6 +372,12 @@ def test_duplicate_endpoints_are_judged_like_the_reference(
         ("int-high-bw-fs", Speed.FULL, 3, 0x0840, UnsupportedError),
         ("int-high-bw-ls", Speed.LOW, 3, 0x0808, UnsupportedError),
         ("int-high-bw-hs-ok", Speed.HIGH, 3, 0x0840, None),
+        ("iso-zero-bw-fs-ok", Speed.FULL, 1, 0, None),
+        ("iso-zero-bw-mult-err", Speed.HIGH, 1, 0x0800, DescriptorError),
+        ("iso-fs-1023-ok", Speed.FULL, 1, 1023, None),
+        ("iso-fs-1024-err", Speed.FULL, 1, 1024, UnsupportedError),
+        ("iso-ls-err", Speed.LOW, 1, 64, UnsupportedError),
+        ("iso-hs-high-bw-ok", Speed.HIGH, 1, 0x1000 | 1024, None),
     ],
 )
 def test_endpoint_wmaxpacketsize_bounds_match_reference(
@@ -379,7 +389,7 @@ def test_endpoint_wmaxpacketsize_bounds_match_reference(
     error_cls: type[BaseException] | None,
 ) -> None:
     body = descriptors.interface(0, endpoints=1, cls=0xFF) + descriptors.endpoint(
-        0x81, ep_type, max_packet, interval=1 if ep_type == 3 else 0
+        0x81, ep_type, max_packet, interval=1 if ep_type in (1, 3) else 0
     )
     device = descriptors.device(vendor=0x1209, product=0x78, bcd_usb=0x0200)
     config = descriptors.configuration(body, interfaces=1)
@@ -486,9 +496,16 @@ def setups(rng: random.Random, presentation: Presentation) -> Iterator[Setup]:
         yield Setup(direction | kind | recipient, request, value, index, length)
 
 
-@pytest.mark.parametrize("name", ["composite", "keyboard", "mass_storage", "stalling"])
+@pytest.mark.parametrize(
+    "name", ["composite", "keyboard", "mass_storage", "stalling", "iso"]
+)
 def test_decide_matches_the_reference(probe: Probe, name: str) -> None:
-    presentation = built(probe, name)
+    device = DEVICES[name]()
+    budget = UdcBudget()
+    _, python = python_build(answers(device), device.speed, budget)
+    _, c = c_build(probe, answers(device), device.speed, budget)
+    assert isinstance(python, Presentation) and c[0] == "done"
+    presentation = python
     rng = random.Random(name)
     configs = [0] + [c.value for c in presentation.configurations] + [7]
     for setup in setups(rng, presentation):
@@ -500,14 +517,19 @@ def test_decide_matches_the_reference(probe: Probe, name: str) -> None:
             else {}
         )
         cache = rng.random() < 0.9
+        iso_ok = rng.random() < 0.8
         state = ControlState(configuration=configuration, alternates=alternates)
         expected = decide(
-            setup, presentation, state, ProxyPolicy(descriptor_cache=cache)
+            setup,
+            presentation,
+            state,
+            ProxyPolicy(descriptor_cache=cache, budget=UdcBudget(iso=iso_ok)),
         )
         mask = sum(1 << n for n in alternates if n < 32)
         alts = bytes(alternates.get(n, 0) for n in range(32)).hex()
         line = probe.ask(
-            f"decide {configuration} {mask} {alts} 0 {int(cache)} {setup.pack().hex()}"
+            f"decide {configuration} {mask} {alts} 0 {int(cache)} "
+            f"{setup.pack().hex()} {int(iso_ok)}"
         )
         reason = probe.line()
         kind, data, _r, value, iface, alt, addr, halt, fwd_cache = line.split()

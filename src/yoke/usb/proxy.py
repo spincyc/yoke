@@ -55,6 +55,7 @@ from yoke.usb.gadget import (
     GadgetEvent,
     GadgetHaltClearedError,
     GadgetInterruptedError,
+    GadgetIsoMissedError,
     GadgetShutdownError,
     UdcEndpoint,
 )
@@ -307,6 +308,13 @@ class _Pump:
                 if self.stopping:
                     raise _Stop from None
                 self._host_cleared()
+            except GadgetIsoMissedError as exc:
+                if self.stopping:
+                    raise _Stop from exc
+                if self.endpoint.transfer_type == ch9.XFER_ISOC:
+                    raise
+                self.proxy._fault(f"{what} {self.address:#04x}: {exc}")
+                raise _Stop from exc
             except GadgetShutdownError as exc:
                 raise _Stop from exc
             except GadgetError as exc:
@@ -351,7 +359,11 @@ class _InPump(_Pump):
 
     def _write(self, buf: bytearray, length: int, zero: bool) -> None:
         backend = self.proxy.backend
-        self._io(lambda: backend.ep_write(self.handle, buf, length, zero), "write")
+        try:
+            self._io(lambda: backend.ep_write(self.handle, buf, length, zero), "write")
+        except GadgetIsoMissedError:
+            self.proxy.counters.transaction_errors += 1
+            return
         counters = self.proxy.counters
         counters.gadget_writes += 1
         counters.in_bytes += length
@@ -375,12 +387,17 @@ class _InPump(_Pump):
     def _run(self) -> None:
         policy = self.proxy.policy
         conn = self.proxy.conn
+        is_iso = self.endpoint.transfer_type == ch9.XFER_ISOC
         depth = (
             policy.in_depth_interrupt
             if self.endpoint.transfer_type == ch9.XFER_INT
+            else policy.in_depth_iso
+            if is_iso
             else policy.in_depth_bulk
         )
-        scratch = bytearray(HEADROOM + policy.max_transfer)
+        flags = usbip.submit_flags(usbip.DIR_IN, iso=is_iso)
+        iso_packets = 1 if is_iso else 0
+        scratch = bytearray(0) if is_iso else bytearray(HEADROOM + policy.max_transfer)
         while True:
             if self.parked_until is not None:
                 self._unpark()
@@ -395,9 +412,10 @@ class _InPump(_Pump):
                         self.endpoint.number,
                         usbip.DIR_IN,
                         size,
-                        flags=usbip.URB_DIR_IN,
+                        flags=flags,
                         interval=self.interval,
                         callback=self.wake,
+                        iso_packets=iso_packets,
                     )
                 )
             if batch:
@@ -424,6 +442,7 @@ class _InPump(_Pump):
 
     def _deliver(self, done: list[Urb], scratch: bytearray) -> None:
         policy = self.proxy.policy
+        is_iso = self.endpoint.transfer_type == ch9.XFER_ISOC
         index = 0
         while index < len(done):
             urb = done[index]
@@ -438,6 +457,13 @@ class _InPump(_Pump):
                 index += 1
                 continue
             if status == 0:
+                if is_iso:
+                    # Isochronous packets keep 1:1 framing: never coalesce, no ZLP.
+                    assert urb.result.buffer is not None
+                    self.sizes.pop(id(urb), None)
+                    self._write(urb.result.buffer, urb.result.actual_length, False)
+                    index += 1
+                    continue
                 run: list[tuple[int, int]] = []
                 for item in done[index:] if policy.coalesce_in else [urb]:
                     if (
@@ -476,6 +502,11 @@ class _InPump(_Pump):
             self.sizes.pop(id(urb), None)
             if status in GONE:
                 raise ConnectionLostError(f"device gone (status {status})")
+            if is_iso:
+                # Isochronous endpoints never halt (USB 2.0 §5.6.4); drop the frame.
+                self.proxy.counters.transaction_errors += 1
+                index += 1
+                continue
             # STALL (or a transaction error, reported to the computer as STALL).
             counters = self.proxy.counters
             if status == -usbip.EPIPE:
@@ -550,6 +581,10 @@ class _OutPump(_Pump):
             if self.stopping:
                 raise _Stop
             return
+        if self.endpoint.transfer_type == ch9.XFER_ISOC:
+            # Isochronous endpoints never halt (USB 2.0 §5.6.4); drop the frame.
+            self.proxy.counters.transaction_errors += 1
+            return
         counters = self.proxy.counters
         if status == -usbip.EPIPE:
             counters.remote_stalls += 1
@@ -568,6 +603,10 @@ class _OutPump(_Pump):
     def _run(self) -> None:
         policy = self.proxy.policy
         conn = self.proxy.conn
+        is_iso = self.endpoint.transfer_type == ch9.XFER_ISOC
+        window = policy.out_window_iso if is_iso else policy.out_window
+        flags = usbip.submit_flags(usbip.DIR_OUT, iso=is_iso)
+        iso_packets = 1 if is_iso else 0
         buf = bytearray(HEADROOM + max(policy.max_transfer, self.size))
         while True:
             done, failed = self._completed()
@@ -577,7 +616,7 @@ class _OutPump(_Pump):
             with self.cond:
                 if self.stopping:
                     raise _Stop
-                if len(self.inflight) >= policy.out_window:
+                if len(self.inflight) >= window:
                     while not self.stopping and not self.inflight[0].done:
                         self.cond.wait()
                     continue
@@ -585,36 +624,42 @@ class _OutPump(_Pump):
                 self.bot.pop_out() if self.bot is not None else (None, 0)
             )
             size = self.size if planned_size is None else planned_size
-            count = self._read(buf, size)
-            # A plan discarded during the read (reset, clear-halt) is stale.
-            planned = (
-                planned_size is not None
-                and self.bot is not None
-                and self.bot.current(epoch)
-            )
-            with self.cond:
-                late = any(
-                    u.done and u.result and u.result.status for u in self.inflight
-                )
-            if late:
-                # Deferred-stall semantics (out_window > 1): the UDC already
-                # acknowledged this data; the device would have refused it.
-                self.proxy.counters.dropped_out += 1
+            try:
+                count = self._read(buf, size)
+            except GadgetIsoMissedError:
+                self.proxy.counters.transaction_errors += 1
                 continue
-            if self.remote_halted and not self.inflight:
-                self._clear_remote()  # the host has cleared; mirror it first
-            if self.bot is not None and count == 31 and not planned:
-                cbw = parse_cbw(memoryview(buf)[HEADROOM : HEADROOM + count])
-                if cbw is not None:
-                    self._plan(*cbw)
+            if not is_iso:
+                # A plan discarded during the read (reset, clear-halt) is stale.
+                planned = (
+                    planned_size is not None
+                    and self.bot is not None
+                    and self.bot.current(epoch)
+                )
+                with self.cond:
+                    late = any(
+                        u.done and u.result and u.result.status for u in self.inflight
+                    )
+                if late:
+                    # Deferred-stall semantics (out_window > 1): the UDC already
+                    # acknowledged this data; the device would have refused it.
+                    self.proxy.counters.dropped_out += 1
+                    continue
+                if self.remote_halted and not self.inflight:
+                    self._clear_remote()  # the host has cleared; mirror it first
+                if self.bot is not None and count == 31 and not planned:
+                    cbw = parse_cbw(memoryview(buf)[HEADROOM : HEADROOM + count])
+                    if cbw is not None:
+                        self._plan(*cbw)
             urb = conn.submit(
                 self.endpoint.number,
                 usbip.DIR_OUT,
                 count,
                 data=memoryview(buf)[HEADROOM : HEADROOM + count],
-                flags=0,
+                flags=flags,
                 interval=self.interval,
                 callback=self.wake,
+                iso_packets=iso_packets,
             )
             counters = self.proxy.counters
             counters.out_urbs += 1
@@ -1071,6 +1116,13 @@ class Proxy:
         enabled: list[int] = []
         try:
             for endpoint in setting.endpoints:
+                # Zero-bandwidth isochronous alternate settings (USB 2.0 §5.6.3)
+                # reserve no bus bandwidth and must not be enabled on the UDC.
+                if (
+                    endpoint.transfer_type == ch9.XFER_ISOC
+                    and endpoint.packet_size == 0
+                ):
+                    continue
                 handle = self.backend.ep_enable(endpoint.raw)
                 self._handles[endpoint.address] = handle
                 enabled.append(endpoint.address)

@@ -5,7 +5,7 @@
 #   yoke-zero3e-provision computer --node-id ID [--name NAME] [--interface IPV4]
 #       [--busid BUSID] [--psk HEX64 | --psk-file PATH]
 #   yoke-zero3e-provision device --node-id ID --host IPV4 --busid BUSID [--busid ...]
-#       [--port 3240] [--psk HEX64 | --psk-file PATH]
+#       [--name NAME] [--interface IPV4] [--port 3240] [--psk HEX64 | --psk-file PATH]
 #   yoke-zero3e-provision hostname NAME
 #   yoke-zero3e-provision status
 set -eu
@@ -24,7 +24,18 @@ matches() {
 	printf '%s\n' "$1" | grep -Eq "$2"
 }
 
-[ "$(id -u)" -eq 0 ] || fail "must run as root"
+valid_ipv4() {
+	matches "$1" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' &&
+		printf '%s\n' "$1" | awk -F. '{ exit !($1 <= 255 && $2 <= 255 && $3 <= 255 && $4 <= 255) }'
+}
+
+ROOT="${YOKE_PROVISION_ROOT:-}"
+if [ -n "$ROOT" ]; then
+	matches "$ROOT" '^/' || fail "YOKE_PROVISION_ROOT must be an absolute path"
+	ROOT=${ROOT%/}
+else
+	[ "$(id -u)" -eq 0 ] || fail "must run as root"
+fi
 [ $# -ge 1 ] || usage
 
 cmd=$1
@@ -32,24 +43,37 @@ shift
 
 case "$cmd" in
 status)
-	echo "firmware: $(cat /etc/yoke-firmware-version 2>/dev/null || echo unknown)"
+	echo "firmware: $(cat "$ROOT/etc/yoke-firmware-version" 2>/dev/null || echo unknown)"
 	echo "hostname: $(hostname)"
-	if [ -f /data/etc/yoke/role-computer ]; then
+	if [ -f "$ROOT/data/etc/yoke/role-computer" ]; then
 		echo "role: computer"
-	elif [ -f /data/etc/yoke/role-device ]; then
+	elif [ -f "$ROOT/data/etc/yoke/role-device" ]; then
 		echo "role: device"
 	else
 		echo "role: unprovisioned"
 	fi
-	/usr/bin/rauc status 2>/dev/null || true
-	systemctl --no-pager --plain status yoke-admin.service yoked.service yoke-gadget.service yoke-usbipd.service yoke-usbip-admission.path yoke-usbip-admission.service 2>/dev/null || true
+	if [ -z "$ROOT" ]; then
+		/usr/bin/rauc status 2>/dev/null || true
+		systemctl --no-pager --plain status \
+			yoke-admin.service \
+			yoked.service \
+			yoke-gadget.service \
+			yoke-usbip-coldplug.service \
+			yoke-usbipd.service \
+			yoke-usbip-tlsd.service \
+			yoke-usbip-admission.path \
+			yoke-usbip-admission.service 2>/dev/null || true
+	fi
 	exit 0
 	;;
 hostname)
 	[ $# -eq 1 ] || usage
 	matches "$1" '^[a-z0-9][a-z0-9-]{0,62}$' || fail "invalid hostname: $1"
-	printf '%s\n' "$1" >/data/etc/hostname
-	hostname "$1"
+	mkdir -p "$ROOT/data/etc"
+	printf '%s\n' "$1" >"$ROOT/data/etc/hostname"
+	if [ -z "$ROOT" ]; then
+		hostname "$1"
+	fi
 	echo "hostname set to $1 (persisted in /data/etc/hostname)"
 	exit 0
 	;;
@@ -90,6 +114,22 @@ done
 
 matches "$node_id" '^[a-z0-9][a-z0-9-]{0,31}$' || fail "--node-id must match [a-z0-9][a-z0-9-]{0,31}"
 [ -n "$name" ] || name="$node_id"
+nl='
+'
+cr=$(printf '\r')
+case "$name" in
+*"$nl"* | *"$cr"*)
+	fail "--name must be a single line"
+	;;
+esac
+escaped_name=$(printf '%s' "$name" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+
+matches "$port" '^[0-9]{1,5}$' && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] ||
+	fail "--port must be 1 through 65535"
+
+if [ -n "$iface" ]; then
+	valid_ipv4 "$iface" || fail "--interface must be an IPv4 address"
+fi
 
 if [ -n "$psk" ] && [ -n "$psk_file" ]; then
 	fail "pass either --psk or --psk-file, not both"
@@ -100,23 +140,44 @@ if [ -n "$psk_file" ]; then
 fi
 if [ -n "$psk" ]; then
 	matches "$psk" '^[0-9a-fA-F]{64}$' || fail "PSK must be 64 hex characters"
-	umask 0077
-	printf '%s\n' "$psk" >/data/etc/yoke/psk.tmp
-	chown yoke:yoke /data/etc/yoke/psk.tmp
-	chmod 0600 /data/etc/yoke/psk.tmp
-	mv -f /data/etc/yoke/psk.tmp /data/etc/yoke/psk
+fi
+
+if [ "$cmd" = device ]; then
+	valid_ipv4 "$host" || fail "--host must be an IPv4 address"
+	[ -n "$busids" ] || fail "at least one --busid is required (see usbip list -l)"
+	for b in $busids; do
+		matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*$' && [ ${#b} -le 31 ] || fail "invalid --busid: $b"
+	done
+elif [ -n "$busids" ]; then
+	for b in $busids; do
+		matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*$' && [ ${#b} -le 31 ] || fail "invalid --busid: $b"
+	done
+fi
+
+mkdir -p "$ROOT/data/etc/yoke" "$ROOT/data/etc/udev"
+
+if [ -n "$psk" ]; then
+	(
+		umask 0077
+		printf '%s\n' "$psk" >"$ROOT/data/etc/yoke/psk.tmp"
+		if [ -z "$ROOT" ]; then
+			chown yoke:yoke "$ROOT/data/etc/yoke/psk.tmp"
+		fi
+		chmod 0600 "$ROOT/data/etc/yoke/psk.tmp"
+		mv -f "$ROOT/data/etc/yoke/psk.tmp" "$ROOT/data/etc/yoke/psk"
+	)
 fi
 
 case "$cmd" in
 computer)
-	rm -f /data/etc/yoke/role-device
-	touch /data/etc/yoke/role-computer
-	printf '# Managed by yoke-zero3e-provision (computer role)\n' >/data/etc/udev/70-yoke-usbip-bind.rules
+	rm -f "$ROOT/data/etc/yoke/role-device" "$ROOT/run/udev/rules.d/70-yoke-usbip-bind.rules"
+	touch "$ROOT/data/etc/yoke/role-computer"
+	printf '# Managed by yoke-zero3e-provision (computer role)\n' >"$ROOT/data/etc/udev/70-yoke-usbip-bind.rules"
 	{
 		printf 'node_id = "%s"\n' "$node_id"
 		printf 'role = "consumer"\n'
 		printf 'kind = "usb"\n'
-		printf 'name = "%s"\n' "$name"
+		printf 'name = "%s"\n' "$escaped_name"
 		printf 'psk_file = "/etc/yoke/psk"\n'
 		printf 'state_file = "/var/lib/yoke/state.json"\n'
 		if [ -n "$iface" ]; then
@@ -129,34 +190,60 @@ computer)
 			first_busid=$(printf '%s' "$busids" | awk '{print $1}')
 			printf 'busid = "%s"\n' "$first_busid"
 		fi
-	} >/data/etc/yoke/agent.toml.tmp
+	} >"$ROOT/data/etc/yoke/agent.toml.tmp"
 	;;
 device)
-	matches "$host" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || fail "--host must be an IPv4 address"
-	[ -n "$busids" ] || fail "at least one --busid is required (see usbip list -l)"
+	device_iface="${iface:-$host}"
 	rules=""
 	list=""
 	for b in $busids; do
-		matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*$' || fail "invalid --busid: $b"
-		rules="${rules}ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", KERNEL==\"$b\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"yoke-usbip-bind@%k.service\"
+		rules="${rules}ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", KERNEL==\"$b|$b.*\", ATTR{bDeviceClass}!=\"09\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"yoke-usbip-bind@%k.service\"
 "
 		list="${list:+$list, }\"$b\""
 	done
-	rm -f /data/etc/yoke/role-computer
-	touch /data/etc/yoke/role-device
-	awk -v rules="$rules" '{ if ($0 == "@RULES@") printf "%s", rules; else print }' \
-		/usr/share/yoke-zero3e/70-yoke-usbip-bind.rules.in >/data/etc/udev/70-yoke-usbip-bind.rules.tmp
-	chmod 0644 /data/etc/udev/70-yoke-usbip-bind.rules.tmp
-	mv -f /data/etc/udev/70-yoke-usbip-bind.rules.tmp /data/etc/udev/70-yoke-usbip-bind.rules
-	sed -e "s/@NODE_ID@/$node_id/g" -e "s/@HOST@/$host/g" \
-		-e "s/@PORT@/$port/g" -e "s/@BUSIDS@/$list/g" \
-		/usr/share/yoke-zero3e/device-agent.toml.in >/data/etc/yoke/agent.toml.tmp
+	rm -f "$ROOT/data/etc/yoke/role-computer"
+	touch "$ROOT/data/etc/yoke/role-device"
+	template="$ROOT/usr/share/yoke-zero3e/70-yoke-usbip-bind.rules.in"
+	if [ -r "$template" ]; then
+		awk -v rules="$rules" '{ if ($0 == "@RULES@") printf "%s", rules; else print }' \
+			"$template" >"$ROOT/data/etc/udev/70-yoke-usbip-bind.rules.tmp"
+	else
+		{
+			printf '# Managed by yoke-zero3e-provision (device role)\n'
+			printf '%s' "$rules"
+		} >"$ROOT/data/etc/udev/70-yoke-usbip-bind.rules.tmp"
+	fi
+	chmod 0644 "$ROOT/data/etc/udev/70-yoke-usbip-bind.rules.tmp"
+	mv -f "$ROOT/data/etc/udev/70-yoke-usbip-bind.rules.tmp" "$ROOT/data/etc/udev/70-yoke-usbip-bind.rules"
+	{
+		printf 'node_id = "%s"\n' "$node_id"
+		printf 'role = "producer"\n'
+		printf 'kind = "usb"\n'
+		printf 'name = "%s"\n' "$escaped_name"
+		printf 'psk_file = "/etc/yoke/psk"\n'
+		printf 'state_file = "/var/lib/yoke/state.json"\n'
+		printf 'interface = "%s"\n' "$device_iface"
+		printf '\n[driver]\n'
+		printf 'type = "usbip"\n'
+		printf 'host = "%s"\n' "$host"
+		printf 'port = %s\n' "$port"
+		printf 'busids = [%s]\n' "$list"
+		printf 'bindings = "external"\n'
+		printf 'admission = "nftables"\n'
+	} >"$ROOT/data/etc/yoke/agent.toml.tmp"
 	;;
 esac
 
-chown root:yoke /data/etc/yoke/agent.toml.tmp
-chmod 0640 /data/etc/yoke/agent.toml.tmp
-mv -f /data/etc/yoke/agent.toml.tmp /data/etc/yoke/agent.toml
+if [ -z "$ROOT" ]; then
+	chown root:yoke "$ROOT/data/etc/yoke/agent.toml.tmp"
+fi
+chmod 0640 "$ROOT/data/etc/yoke/agent.toml.tmp"
+mv -f "$ROOT/data/etc/yoke/agent.toml.tmp" "$ROOT/data/etc/yoke/agent.toml"
+
+if [ -n "$ROOT" ]; then
+	echo "staged Yoke $cmd box ($node_id) under $ROOT"
+	exit 0
+fi
 
 udevadm control --reload-rules || true
 systemctl daemon-reload
@@ -180,14 +267,14 @@ if [ ! -f /var/lib/yoke/state.json ]; then
 fi
 
 if [ "$cmd" = computer ]; then
-	systemctl stop yoke-usbipd.service yoke-usbip-admission.path 2>/dev/null || true
+	systemctl stop yoke-usbip-tlsd.service yoke-usbipd.service yoke-usbip-coldplug.service yoke-usbip-admission.path 2>/dev/null || true
 	udevadm trigger --subsystem-match=misc || true
 	systemctl restart yoke-gadget.service yoked.service
 else
 	systemctl stop yoke-gadget.service 2>/dev/null || true
 	modprobe usbip-host || true
-	udevadm trigger --subsystem-match=usb --action=add || true
-	systemctl restart yoke-usbip-admission.service yoke-usbip-admission.path yoke-usbipd.service yoked.service
+	systemctl restart yoke-usbip-coldplug.service
+	systemctl restart yoke-usbip-admission.service yoke-usbip-admission.path yoke-usbipd.service yoke-usbip-tlsd.service yoked.service
 fi
 
 echo "provisioned and started Yoke $cmd box ($node_id)"

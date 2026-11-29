@@ -7,6 +7,7 @@ performs no device calls; the agent runner owns driver execution and lifetimes.
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 
 from yoke.config import AgentConfig, ConfigError
@@ -80,6 +81,29 @@ def _build_usbip(cfg: AgentConfig, table: dict[str, object]) -> Driver:
     port = table.get("port")
     if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
         raise ConfigError("driver.port: required for a usbip producer")
+    usbipd_port: int | None = None
+    if "usbipd_port" in table:
+        raw_local = table["usbipd_port"]
+        if (
+            not isinstance(raw_local, int)
+            or isinstance(raw_local, bool)
+            or not 0 < raw_local < 65536
+        ):
+            raise ConfigError("driver.usbipd_port: expected an integer 1..65535")
+        usbipd_port = raw_local
+    else:
+        env_local = os.environ.get("YOKE_USBIPD_LOCAL_PORT")
+        if env_local:
+            if not env_local.isascii() or not env_local.isdigit():
+                raise ConfigError(
+                    "YOKE_USBIPD_LOCAL_PORT: expected an integer 1..65535"
+                )
+            parsed_local = int(env_local)
+            if not 0 < parsed_local < 65536:
+                raise ConfigError(
+                    "YOKE_USBIPD_LOCAL_PORT: expected an integer 1..65535"
+                )
+            usbipd_port = parsed_local
     raw_busids = table.get("busids")
     if not isinstance(raw_busids, list) or not raw_busids:
         raise ConfigError("driver.busids: required for a usbip producer")
@@ -107,6 +131,7 @@ def _build_usbip(cfg: AgentConfig, table: dict[str, object]) -> Driver:
             SubprocessRunner(),
             host=host,
             port=port,
+            usbipd_port=usbipd_port,
             busids=busids,
             bindings=str(bindings),
             admission=NftablesAdmission(

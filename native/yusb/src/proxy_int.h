@@ -22,6 +22,7 @@ enum urb_owner { O_NONE, O_BUILDER, O_EP0, O_RESET, O_PUMP, O_CLEAR };
 typedef struct {
     uint32_t seqnum;
     uint8_t state, owner, pump, dir, bulk;
+    uint16_t iso_packets;     /* 0: non-ISO; 1: single-packet ISO URB (ADR 0033) */
     uint16_t unlink;          /* U_UNLINKING: its CMD_UNLINK entry */
     union {
         struct {              /* a submitted URB */
@@ -38,6 +39,7 @@ typedef struct {
     uint64_t deadline;        /* 0: none */
     uint64_t tx_end;          /* absolute tx offset just past this command */
     uint8_t hdr[YUSB_USBIP_HEADER_SIZE];
+    uint8_t iso_desc[YUSB_ISO_DESC_SIZE];
 } urb_t;
 
 typedef struct {
@@ -52,6 +54,7 @@ typedef struct {
 typedef struct {
     uint32_t seqnum;
     uint8_t dir;
+    uint16_t iso_packets;
 } tomb_t;
 
 /* BOT transfer sizes shared by an interface's pumps (proxy._BotLink). The
@@ -239,6 +242,7 @@ typedef struct {
     const uint8_t *setup;     /* 8 bytes, control only */
     int32_t interval;
     bool bulk;
+    uint16_t iso_packets;
     uint8_t owner, pump;
     uint16_t slot;
     uint64_t timeout_ms;      /* 0: none */

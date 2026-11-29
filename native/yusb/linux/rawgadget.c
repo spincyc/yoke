@@ -57,6 +57,13 @@ int rg_result(long rc)
     switch (-rc) {
     case EINTR: return YUSB_GADGET_INTERRUPTED;
     case EPIPE: return YUSB_GADGET_HALT_CLEARED;
+    case EXDEV:
+    case EAGAIN:
+    case EOVERFLOW:
+    case EPROTO:
+    case EILSEQ:
+    case ECOMM:
+    case ENOSR: return YUSB_GADGET_ISO_MISSED;
     case ESHUTDOWN:
     case ECONNRESET:
     case ENODEV: return YUSB_GADGET_SHUTDOWN;

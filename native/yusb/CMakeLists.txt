@@ -41,14 +41,22 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(yusb PRIVATE -Wall -Wextra -Wshadow -Wstrict-prototypes)
 endif()
 
-# The tier-2 gadget worker (Linux, Raw Gadget). See native/README.md.
+# The tier-2 gadget worker and device-side TLS/hub proxy (Linux, ADRs 0027, 0034, 0035).
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
+    find_package(OpenSSL REQUIRED)
     add_executable(yoke-gadget-worker
         linux/control.c linux/rawgadget.c linux/session.c linux/sys_linux.c
-        linux/worker_main.c)
+        linux/tls.c linux/worker_main.c)
     target_include_directories(yoke-gadget-worker PRIVATE linux)
     set_target_properties(yoke-gadget-worker PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
-    target_link_libraries(yoke-gadget-worker PRIVATE yusb Threads::Threads)
+    target_link_libraries(yoke-gadget-worker PRIVATE yusb Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
     install(TARGETS yoke-gadget-worker RUNTIME DESTINATION libexec/yoke)
+
+    add_executable(yoke-usbip-tlsd
+        linux/tls.c tlsd/hub_mux.c tlsd/tlsd_main.c)
+    target_include_directories(yoke-usbip-tlsd PRIVATE linux tlsd)
+    set_target_properties(yoke-usbip-tlsd PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_link_libraries(yoke-usbip-tlsd PRIVATE yusb Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+    install(TARGETS yoke-usbip-tlsd RUNTIME DESTINATION libexec/yoke)
 endif()

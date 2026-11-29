@@ -12,9 +12,12 @@ void yusb_policy_defaults(yusb_policy_t *p)
     p->budget.max_in = 7;
     p->budget.max_out = 7;
     p->budget.max_number = 15;
+    p->budget.iso = true;
     p->in_depth_bulk = 16;
     p->in_depth_interrupt = 2;
+    p->in_depth_iso = 8;
     p->out_window = 1;
+    p->out_window_iso = 16;
     p->bot_out_window = 1;
     p->bot_in_slots = 8;
     p->coalesce_in = true;
@@ -46,7 +49,9 @@ int yusb_policy_check(const yusb_policy_t *p, char *why, size_t cap)
         return bad(why, cap, "UDC endpoint budget values must be 0..15");
     if (!depth_ok(p->in_depth_bulk)) return bad(why, cap, "in_depth_bulk must be 1..64");
     if (!depth_ok(p->in_depth_interrupt)) return bad(why, cap, "in_depth_interrupt must be 1..64");
+    if (!depth_ok(p->in_depth_iso)) return bad(why, cap, "in_depth_iso must be 1..64");
     if (!depth_ok(p->out_window)) return bad(why, cap, "out_window must be 1..64");
+    if (!depth_ok(p->out_window_iso)) return bad(why, cap, "out_window_iso must be 1..64");
     if (!depth_ok(p->bot_out_window)) return bad(why, cap, "bot_out_window must be 1..64");
     if (!depth_ok(p->bot_in_slots)) return bad(why, cap, "bot_in_slots must be 1..64");
     if (p->max_transfer < 512 || p->max_transfer % 512 || p->max_transfer > (1u << 20))
@@ -72,19 +77,27 @@ static uint32_t halt_bit(unsigned address)
     return 1u << ((address & 0x0fu) + ((address & 0x80u) ? 16u : 0u));
 }
 
-bool yusb_control_active(const yusb_control_state_t *s, const yusb_presentation_t *p,
-                         unsigned address)
+const yusb_endpoint_t *yusb_control_endpoint(const yusb_control_state_t *s,
+                                             const yusb_presentation_t *p, unsigned address)
 {
     const yusb_config_t *c = yusb_presentation_config(p, s->configuration);
-    if (!c) return false;
+    if (!c) return NULL;
     for (unsigned n = 0; n < YUSB_MAX_INTERFACES; ++n) {
         if (!(s->interfaces & (1u << n))) continue;
         const yusb_alt_t *a = yusb_config_alt(c, n, s->alternates[n]);
         if (!a) continue;
-        for (unsigned i = 0; i < a->num_endpoints; ++i)
-            if (yusb_alt_endpoint(c, a, i)->address == address) return true;
+        for (unsigned i = 0; i < a->num_endpoints; ++i) {
+            const yusb_endpoint_t *e = yusb_alt_endpoint(c, a, i);
+            if (e->address == address) return e;
+        }
     }
-    return false;
+    return NULL;
+}
+
+bool yusb_control_active(const yusb_control_state_t *s, const yusb_presentation_t *p,
+                         unsigned address)
+{
+    return yusb_control_endpoint(s, p, address) != NULL;
 }
 
 void yusb_control_remember(yusb_control_state_t *s, const yusb_setup_t *setup,
@@ -242,7 +255,12 @@ void yusb_decide(const yusb_setup_t *setup, const yusb_presentation_t *p,
         if (recipient == YUSB_RECIP_ENDPOINT && setup->value == YUSB_FEATURE_ENDPOINT_HALT) {
             unsigned address = setup->index & 0x8fu;
             if (!(address & 0x0fu)) { d->kind = YUSB_D_ACK; return; }
-            if (yusb_control_active(state, p, address)) {
+            const yusb_endpoint_t *ep = yusb_control_endpoint(state, p, address);
+            if (ep) {
+                if (yusb_ep_type(ep) == YUSB_XFER_ISOC) {
+                    stall(d, "isochronous endpoints do not support ENDPOINT_HALT");
+                    return;
+                }
                 d->kind = YUSB_D_ENDPOINT_HALT;
                 d->address = (uint8_t)address;
                 d->halt = request == YUSB_REQ_SET_FEATURE;
@@ -252,8 +270,23 @@ void yusb_decide(const yusb_setup_t *setup, const yusb_presentation_t *p,
         stall(d, "feature not supported (remote wakeup is not advertised)");
         return;
     }
-    if (request == YUSB_REQ_SYNCH_FRAME || request == YUSB_REQ_SET_DESCRIPTOR)
-        stall(d, "isochronous and SET_DESCRIPTOR are unsupported");
+    if (request == YUSB_REQ_SYNCH_FRAME) {
+        if (!policy->budget.iso) {
+            stall(d, "isochronous and SET_DESCRIPTOR are unsupported");
+            return;
+        }
+        unsigned address = setup->index & 0x8fu;
+        const yusb_endpoint_t *ep = recipient == YUSB_RECIP_ENDPOINT
+            ? yusb_control_endpoint(state, p, address)
+            : NULL;
+        if (is_in && recipient == YUSB_RECIP_ENDPOINT && setup->value == 0 && setup->length == 2 &&
+            ep && yusb_ep_type(ep) == YUSB_XFER_ISOC)
+            return; /* YUSB_D_FORWARD */
+        stall(d, "SYNCH_FRAME requires an active isochronous endpoint");
+        return;
+    }
+    if (request == YUSB_REQ_SET_DESCRIPTOR)
+        stall(d, "SET_DESCRIPTOR is unsupported");
 }
 
 size_t yusb_in_write_plan(const uint32_t *actual, const uint32_t *requested, size_t n,

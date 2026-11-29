@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -70,7 +71,8 @@ struct session {
     pthread_mutex_t lock;
     pthread_cond_t wake;
     yusb_proxy_t *proxy;
-    int sock, rg, abort_fd[2];
+    int sock, rg, abort_fd[2], tx_wake[2];
+    SSL *ssl;                 /* owned exclusively by io_main once set */
     char gadget_name[128];
     bool stopping, tx_closed, in_send, gadget, built, io_done, exit;
     bool stop_tried;          /* session_stop ran (and was unconfirmed) before */
@@ -128,9 +130,18 @@ static void fatal(session_t *s, const char *fmt, ...)
     logf_(s, LOG_WARNING, "session failed: %s", s->fatal);
 }
 
-/* Send what the core queued; the lock is released around sendmsg. */
+/* Send what the core queued; the lock is released around sendmsg.
+ * When TLS is active, io_main owns the SSL object exclusively; other threads
+ * simply wake it through tx_wake. */
 static void flush_locked(session_t *s)
 {
+    if (s->ssl) {
+        yusb_iov_t seg;
+        if (s->proxy && !s->tx_closed && !s->stopping && yusb_proxy_tx_iov(s->proxy, &seg, 1)) {
+            if (write(s->tx_wake[1], "t", 1) < 0) { /* full pipe: io_main already awake */ }
+        }
+        return;
+    }
     while (s->proxy && !s->tx_closed && !s->stopping && !s->in_send) {
         yusb_iov_t seg[TX_SEGMENTS];
         struct iovec iov[TX_SEGMENTS];
@@ -181,7 +192,8 @@ static void after_core(session_t *s)
         flush_locked(s);
         if (!s->proxy) return;
         next = yusb_proxy_poll(s->proxy, wk_now_ms());
-    } while (tx_pending(s));
+    } while (!s->ssl && tx_pending(s));
+    if (s->ssl) flush_locked(s);
     if (!s->service_at) s->service_dirty = true;   /* awake: it must not wait on a stale deadline */
     else if (s->stopping || next < s->service_at) pthread_cond_broadcast(&s->wake);
 }
@@ -561,14 +573,141 @@ static void start_gadget(session_t *s, unsigned speed)
     pthread_mutex_unlock(&s->lock);
 }
 
+/* Single-threaded TLS 1.3 I/O loop: io_main holds exclusive ownership of
+ * s->ssl so SSL_read and SSL_write never run concurrently across threads.
+ * Called and returned with s->lock held. */
+static void tls_io_loop(session_t *s, int fd, SSL *ssl)
+{
+    uint8_t txbatch[16384];
+    while (!s->stopping) {
+        bool want_read = false, want_write = false;
+        /* 1. Drain outbound segments, coalescing small adjacent chunks into
+         * one TLS record (e.g. USB/IP header + payload + iso descriptor). */
+        while (!s->stopping && !s->tx_closed) {
+            yusb_iov_t seg[16];
+            size_t n = yusb_proxy_tx_iov(s->proxy, seg, 16);
+            if (!n) break;
+            const uint8_t *src;
+            size_t len;
+            if (seg[0].len >= sizeof(txbatch)) {
+                src = seg[0].base;
+                len = seg[0].len > (size_t)INT_MAX ? (size_t)INT_MAX : seg[0].len;
+            } else {
+                len = 0;
+                for (size_t i = 0; i < n && len + seg[i].len <= sizeof(txbatch); ++i) {
+                    memcpy(txbatch + len, seg[i].base, seg[i].len);
+                    len += seg[i].len;
+                }
+                src = txbatch;
+            }
+            pthread_mutex_unlock(&s->lock);
+            int w = SSL_write(ssl, src, (int)len);
+            int serr = w > 0 ? SSL_ERROR_NONE : SSL_get_error(ssl, w);
+            int e = errno;
+            pthread_mutex_lock(&s->lock);
+            s->service_dirty = true;
+            if (s->stopping) break;
+            if (w > 0) {
+                yusb_proxy_tx_done(s->proxy, (size_t)w);
+                after_core(s);
+                continue;
+            }
+            if (serr == SSL_ERROR_WANT_WRITE) { want_write = true; break; }
+            if (serr == SSL_ERROR_WANT_READ) { want_read = true; break; }
+            char tmsg[200];
+            if (serr == SSL_ERROR_SYSCALL)
+                snprintf(tmsg, sizeof(tmsg), "TLS write: %s", e ? strerror(e) : "peer closed");
+            else
+                ytls_format_error("TLS write", tmsg, sizeof(tmsg));
+            yusb_proxy_transport_lost(s->proxy, tmsg, wk_now_ms());
+            after_core(s);
+            return;
+        }
+        if (s->stopping) break;
+
+        /* 2. Drain inbound bytes (including any buffered inside OpenSSL). */
+        uint8_t *buf;
+        size_t space = yusb_proxy_rx_space(s->proxy, &buf);
+        if (!space) break;
+        int want = space > (size_t)INT_MAX ? INT_MAX : (int)space;
+        pthread_mutex_unlock(&s->lock);
+        int r = SSL_read(ssl, buf, want);
+        int serr = r > 0 ? SSL_ERROR_NONE : SSL_get_error(ssl, r);
+        int e = errno;
+        pthread_mutex_lock(&s->lock);
+        if (s->stopping) break;
+        if (r > 0) {
+            uint64_t now = wk_now_ms();
+            yusb_proxy_rx_done(s->proxy, (size_t)r, now);
+            after_core(s);
+            if (yusb_proxy_phase(s->proxy) == YUSB_PHASE_READY && !s->gadget) {
+                unsigned speed = yusb_proxy_presentation(s->proxy)->speed;
+                pthread_mutex_unlock(&s->lock);
+                start_gadget(s, speed);
+                pthread_mutex_lock(&s->lock);
+                if (s->fatal[0]) break;
+            }
+            continue;
+        }
+        if (serr == SSL_ERROR_WANT_READ) {
+            want_read = true;
+        } else if (serr == SSL_ERROR_WANT_WRITE) {
+            want_write = true;
+        } else {
+            char tmsg[200];
+            if (serr == SSL_ERROR_ZERO_RETURN)
+                snprintf(tmsg, sizeof(tmsg), "USB/IP peer closed the connection");
+            else if (serr == SSL_ERROR_SYSCALL)
+                snprintf(tmsg, sizeof(tmsg), "TLS read: %s", e ? strerror(e) : "peer closed");
+            else
+                ytls_format_error("TLS read", tmsg, sizeof(tmsg));
+            yusb_proxy_transport_lost(s->proxy, tmsg, wk_now_ms());
+            after_core(s);
+            break;
+        }
+
+        /* 3. If another thread queued TX while we were unlocked in SSL_read,
+         * send immediately instead of blocking in poll(). */
+        if (!want_write && tx_pending(s)) continue;
+
+        short ev = 0;
+        if (want_read) ev |= POLLIN;
+        if (want_write) ev |= POLLOUT;
+        pthread_mutex_unlock(&s->lock);
+        struct pollfd pfd[3] = {{fd, ev, 0}, {s->abort_fd[0], POLLIN, 0}, {s->tx_wake[0], POLLIN, 0}};
+        int ready = poll(pfd, 3, -1);
+        if (ready > 0 && pfd[2].revents) {
+            char drain[64];
+            while (read(s->tx_wake[0], drain, sizeof(drain)) > 0) {}
+        }
+        pthread_mutex_lock(&s->lock);
+        if (s->stopping || (ready > 0 && pfd[1].revents)) break;
+    }
+}
+
 static void *io_main(void *arg)
 {
     session_t *s = arg;
     char err[200];
+    SSL *ssl = NULL;
     thread_enter("yw-io");
     int fd = connect_target(s, err, sizeof(err));
+    if (fd >= 0 && s->cfg.tls_ctx) {
+        ssl = ytls_wrap(s->cfg.tls_ctx, fd, false, err, sizeof(err));
+        if (!ssl || ytls_handshake(ssl, fd, s->abort_fd[0], s->cfg.connect_timeout_ms, err, sizeof(err))) {
+            ytls_close(ssl);
+            ssl = NULL;
+            close(fd);
+            fd = -1;
+        }
+    }
     pthread_mutex_lock(&s->lock);
     if (s->stopping) {
+        if (ssl) {
+            pthread_mutex_unlock(&s->lock);
+            ytls_close(ssl);
+            pthread_mutex_lock(&s->lock);
+        }
         if (fd >= 0) close(fd);
         goto done;
     }
@@ -577,6 +716,7 @@ static void *io_main(void *arg)
         goto done;
     }
     s->sock = fd;
+    s->ssl = ssl;
     yusb_gadget_ops_t ops = {
         .ctx = s, .ep0_write = g_ep0_write, .ep0_read = g_ep0_read, .ep0_stall = g_ep0_stall,
         .ep_enable = g_ep_enable, .ep_disable = g_ep_disable, .ep_set_halt = g_ep_set_halt,
@@ -594,37 +734,48 @@ static void *io_main(void *arg)
     }
     s->service_started = true;
     after_core(s);
-    while (!s->stopping) {
-        uint8_t *buf;
-        size_t n = yusb_proxy_rx_space(s->proxy, &buf);
-        if (!n) break;
-        /* A payload's own buffer: wait for all of it in one call. */
-        int flags = yusb_proxy_rx_direct(s->proxy) ? MSG_WAITALL : 0;
-        pthread_mutex_unlock(&s->lock);
-        struct pollfd pfd[2] = {{fd, POLLIN, 0}, {s->abort_fd[0], POLLIN, 0}};
-        int ready = poll(pfd, 2, -1);
-        ssize_t r = -1;
-        int e = 0;
-        if (ready > 0 && !pfd[1].revents) {
-            r = recv(fd, buf, n, flags);
-            e = errno;
-        }
-        pthread_mutex_lock(&s->lock);
-        if (s->stopping || pfd[1].revents) break;
-        if (ready < 0 || (r < 0 && (e == EINTR || e == EAGAIN))) continue;
-        uint64_t now = wk_now_ms();
-        if (r > 0) yusb_proxy_rx_done(s->proxy, (size_t)r, now);
-        else yusb_proxy_transport_lost(s->proxy, r == 0 ? "USB/IP peer closed the connection" : strerror(e), now);
-        after_core(s);
-        if (yusb_proxy_phase(s->proxy) == YUSB_PHASE_READY && !s->gadget) {
-            unsigned speed = yusb_proxy_presentation(s->proxy)->speed;
+    if (ssl) {
+        tls_io_loop(s, fd, ssl);
+    } else {
+        while (!s->stopping) {
+            uint8_t *buf;
+            size_t n = yusb_proxy_rx_space(s->proxy, &buf);
+            if (!n) break;
+            /* A payload's own buffer: wait for all of it in one call. */
+            int flags = yusb_proxy_rx_direct(s->proxy) ? MSG_WAITALL : 0;
             pthread_mutex_unlock(&s->lock);
-            start_gadget(s, speed);
+            struct pollfd pfd[2] = {{fd, POLLIN, 0}, {s->abort_fd[0], POLLIN, 0}};
+            int ready = poll(pfd, 2, -1);
+            ssize_t r = -1;
+            int e = 0;
+            if (ready > 0 && !pfd[1].revents) {
+                r = recv(fd, buf, n, flags);
+                e = errno;
+            }
             pthread_mutex_lock(&s->lock);
-            if (s->fatal[0]) break;
+            if (s->stopping || pfd[1].revents) break;
+            if (ready < 0 || (r < 0 && (e == EINTR || e == EAGAIN))) continue;
+            uint64_t now = wk_now_ms();
+            if (r > 0) yusb_proxy_rx_done(s->proxy, (size_t)r, now);
+            else yusb_proxy_transport_lost(s->proxy, r == 0 ? "USB/IP peer closed the connection" : strerror(e), now);
+            after_core(s);
+            if (yusb_proxy_phase(s->proxy) == YUSB_PHASE_READY && !s->gadget) {
+                unsigned speed = yusb_proxy_presentation(s->proxy)->speed;
+                pthread_mutex_unlock(&s->lock);
+                start_gadget(s, speed);
+                pthread_mutex_lock(&s->lock);
+                if (s->fatal[0]) break;
+            }
         }
     }
 done:
+    ssl = s->ssl;
+    s->ssl = NULL;
+    if (ssl) {
+        pthread_mutex_unlock(&s->lock);
+        ytls_close(ssl);
+        pthread_mutex_lock(&s->lock);
+    }
     s->io_done = true;
     pthread_cond_broadcast(&s->wake);
     pthread_mutex_unlock(&s->lock);
@@ -642,6 +793,12 @@ session_t *session_start(const wk_config_t *cfg, const yusb_target_t *target, wk
     s->log = log;
     s->sock = s->rg = -1;
     if (pipe2(s->abort_fd, O_CLOEXEC)) {
+        free(s);
+        return NULL;
+    }
+    if (pipe2(s->tx_wake, O_CLOEXEC | O_NONBLOCK)) {
+        close(s->abort_fd[0]);
+        close(s->abort_fd[1]);
         free(s);
         return NULL;
     }
@@ -805,6 +962,8 @@ void session_free(session_t *s)
     yusb_proxy_destroy(s->proxy);
     close(s->abort_fd[0]);
     close(s->abort_fd[1]);
+    close(s->tx_wake[0]);
+    close(s->tx_wake[1]);
     pthread_mutex_destroy(&s->lock);
     pthread_cond_destroy(&s->wake);
     pthread_cond_destroy(&s->ep0.cond);

@@ -39,8 +39,12 @@ define YOKE_APP_INSTALL_TARGET_CMDS
 		chmod 0644 $(TARGET_DIR)/etc/systemd/system/$$u; \
 	done
 	# Persistent udev bind rule lives on /data so busid changes survive upgrades.
+	# Link under /usr/lib/udev/rules.d/ (not /etc/udev/rules.d/) so runtime rules
+	# generated in /run/udev/rules.d/ by yoke-usbip-coldplug.service take precedence.
+	$(INSTALL) -d -m 0755 $(TARGET_DIR)/usr/lib/udev/rules.d
+	rm -f $(TARGET_DIR)/etc/udev/rules.d/70-yoke-usbip-bind.rules
 	ln -sfn /data/etc/udev/70-yoke-usbip-bind.rules \
-		$(TARGET_DIR)/etc/udev/rules.d/70-yoke-usbip-bind.rules
+		$(TARGET_DIR)/usr/lib/udev/rules.d/70-yoke-usbip-bind.rules
 	# Ship reference templates for commissioning on-box.
 	$(INSTALL) -D -m 0644 $(YOKE_APP_REPO)/packaging/zero3e/device/agent.toml.in \
 		$(TARGET_DIR)/usr/share/yoke-zero3e/device-agent.toml.in

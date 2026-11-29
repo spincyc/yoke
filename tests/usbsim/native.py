@@ -76,7 +76,7 @@ def build(kind: str = "sim", *, sanitize: bool = True, cc: str | None = None) ->
     name = "yoke-gadget-worker" + ("-sim" if kind == "sim" else "")
     target = OUT / f"{name}-{digest.hexdigest()[:12]}"
     if not target.exists():
-        subprocess.run(
+        res = subprocess.run(
             [
                 compiler,
                 *flags,
@@ -85,11 +85,68 @@ def build(kind: str = "sim", *, sanitize: bool = True, cc: str | None = None) ->
                 "-o",
                 str(target),
                 "-lpthread",
+                "-lssl",
+                "-lcrypto",
             ],
-            check=True,
+            check=False,
             capture_output=True,
             text=True,
         )
+        if res.returncode != 0:
+            raise AssertionError(f"compiling {target.name} failed:\n{res.stderr}")
+    return target
+
+
+def build_tlsd(*, sanitize: bool = True, cc: str | None = None) -> Path:
+    """``yoke-usbip-tlsd``: TLS 1.3 PSK proxy and USB hub composite mux."""
+    compiler = cc or os.environ.get("CC") or shutil.which("cc") or "cc"
+    files = [
+        *sorted((USB / "src").glob("*.c")),
+        LZ4 / "lz4.c",
+        USB / "linux/tls.c",
+        *sorted((USB / "tlsd").glob("*.c")),
+    ]
+    flags = [*FLAGS, *(worker_sanitizer() if sanitize else ("-O2", "-g"))]
+    includes = [
+        "-I",
+        str(USB / "include"),
+        "-I",
+        str(USB / "linux"),
+        "-I",
+        str(USB / "tlsd"),
+        "-I",
+        str(LZ4),
+    ]
+    digest = hashlib.sha256(" ".join([compiler, *flags]).encode())
+    for path in [*files, *sorted((USB / "include").glob("*.h"))]:
+        digest.update(path.read_bytes())
+    for path in (
+        sorted((USB / "src").glob("*.h"))
+        + sorted((USB / "linux").glob("*.h"))
+        + sorted((USB / "tlsd").glob("*.h"))
+    ):
+        digest.update(path.read_bytes())
+    OUT.mkdir(parents=True, exist_ok=True)
+    target = OUT / f"yoke-usbip-tlsd-{digest.hexdigest()[:12]}"
+    if not target.exists():
+        res = subprocess.run(
+            [
+                compiler,
+                *flags,
+                *includes,
+                *map(str, files),
+                "-o",
+                str(target),
+                "-lpthread",
+                "-lssl",
+                "-lcrypto",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise AssertionError(f"compiling {target.name} failed:\n{res.stderr}")
     return target
 
 

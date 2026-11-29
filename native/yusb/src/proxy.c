@@ -324,6 +324,10 @@ static int enable_interface(yusb_proxy_t *p, const yusb_config_t *c, unsigned nu
     unsigned in_packet = 0;
     for (unsigned i = 0; i < a->num_endpoints; ++i) {
         const yusb_endpoint_t *e = yusb_alt_endpoint(c, a, i);
+        /* Zero-bandwidth isochronous alternate settings (USB 2.0 §5.6.3)
+         * reserve no bus bandwidth and must not be enabled on the UDC. */
+        if (yusb_ep_type(e) == YUSB_XFER_ISOC && yusb_packet_size(e->max_packet) == 0)
+            continue;
         int handle = p->ops.ep_enable(p->ops.ctx, e);
         if (handle < 0) return handle;
         unsigned idx = pump_index(e->address);
@@ -339,7 +343,7 @@ static int enable_interface(yusb_proxy_t *p, const yusb_config_t *c, unsigned nu
     }
     for (unsigned i = 0; i < a->num_endpoints && in_packet; ++i) {
         pump_t *u = &p->pumps[pump_index(yusb_alt_endpoint(c, a, i)->address)];
-        if (!u->in) u->bot_in_packet = in_packet;
+        if (u->used && !u->in) u->bot_in_packet = in_packet;
     }
     return YUSB_OK;
 }

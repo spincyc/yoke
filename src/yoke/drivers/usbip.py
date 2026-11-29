@@ -682,18 +682,32 @@ def _write_atomic(path: Path, data: object, mode: int) -> None:
             Path(temporary).unlink(missing_ok=True)
 
 
-def render_admission_ruleset(port: int, allow: Sequence[str]) -> str:
-    """The one fixed nftables table the root helper loads (ADR 0024).
+def render_admission_ruleset(
+    port: int, allow: Sequence[str], *, local_port: int | None = None
+) -> str:
+    """The one fixed nftables table the root helper loads (ADR 0024, ADR 0034).
 
-    Only new TCP connections to the USB/IP port are filtered. The script
-    recreates the table atomically in one ``nft -f`` transaction. The real
-    kernel effect is ⚠ bench-unverified.
+    Only new TCP connections to the USB/IP port are filtered. When
+    ``local_port`` is provided, non-loopback TCP traffic to that port is
+    dropped so plaintext ``usbipd`` remains strictly loopback-only behind
+    ``yoke-usbip-tlsd``. The script recreates the table atomically in one
+    ``nft -f`` transaction. The real kernel effect is ⚠ bench-unverified.
     """
     port = _port(port)
+    if local_port is not None:
+        local_port = _port(local_port)
+        if local_port == port:
+            raise ValueError("local_port must differ from port")
     addresses = sorted({_admissible_ipv4(a) for a in allow})
     if len(addresses) > MAX_ADMITTED:
         raise ValueError("too many admitted addresses")
     elements = f"\t\telements = {{ {', '.join(addresses)} }}\n" if addresses else ""
+    local_rules = (
+        f'\t\ttcp dport {local_port} iifname "lo" accept\n'
+        f"\t\ttcp dport {local_port} drop\n"
+        if local_port is not None
+        else ""
+    )
     return (
         f"add table inet {ADMISSION_TABLE}\n"
         f"delete table inet {ADMISSION_TABLE}\n"
@@ -708,6 +722,7 @@ def render_admission_ruleset(port: int, allow: Sequence[str]) -> str:
         f'\t\ttcp dport {port} iifname "lo" accept\n'
         f"\t\ttcp dport {port} ip saddr @consumers4 accept\n"
         f"\t\ttcp dport {port} drop\n"
+        f"{local_rules}"
         "\t}\n"
         "}\n"
     )
@@ -764,6 +779,7 @@ def apply_admission(
     runner: CommandRunner,
     nft: str = "nft",
     timeout: float = 10.0,
+    local_port: int | None = None,
 ) -> int:
     """Root helper body: validate, render, load, then report (exit status).
 
@@ -771,6 +787,10 @@ def apply_admission(
     failure is reported, so the producer shows ``error``.
     """
     port = _port(port)
+    if local_port is not None:
+        local_port = _port(local_port)
+        if local_port == port:
+            raise ValueError("local_port must differ from port")
     generation = 0
     allow: list[str] = []
     error: str | None = None
@@ -781,7 +801,7 @@ def apply_admission(
     ruleset = status.with_name(status.name + ".nft")
     try:
         status.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        text = render_admission_ruleset(port, allow)
+        text = render_admission_ruleset(port, allow, local_port=local_port)
         fd, temporary = tempfile.mkstemp(prefix=".ruleset.", dir=status.parent)
         try:
             with os.fdopen(fd, "w") as stream:
@@ -956,6 +976,7 @@ class UsbipBindDriver:
         *,
         host: str,
         port: int = DEFAULT_USBIP_PORT,
+        usbipd_port: int | None = None,
         busids: Sequence[str],
         timeout: float = 10.0,
         export_status: Callable[[str], int] | None = None,
@@ -968,6 +989,9 @@ class UsbipBindDriver:
     ) -> None:
         self._host, self._port, self._busids = _validate_media(
             {"host": host, "port": port, "busids": list(busids)}
+        )
+        self._usbipd_port = (
+            _port(usbipd_port) if usbipd_port is not None else self._port
         )
         if bindings not in ("agent", "external"):
             raise DriverError(f"usbip bindings must be agent or external: {bindings!r}")
@@ -983,6 +1007,7 @@ class UsbipBindDriver:
         self._runner = runner
         self._timeout = _timeout(timeout)
         self._sysfs_root = sysfs_root
+        self._custom_status = export_status is not None
         self._status = export_status or self._sysfs_status
         self._exporting = False
         self._owned_bindings: set[str] = set()
@@ -993,6 +1018,55 @@ class UsbipBindDriver:
         self._probe_ok = False
         self._probed_status: dict[str, int] | None = None
         self._exported: set[str] = set()
+
+    def _read_device_class(self, device: Path) -> str | None:
+        try:
+            return (device / "bDeviceClass").read_text().strip().lower()
+        except OSError:
+            return None
+
+    def _resolve_busids(self) -> tuple[list[str], list[str]]:
+        """Expand configured hub ports into non-hub downstream leaf busids.
+
+        When a custom ``export_status`` callable is injected, sysfs is not
+        inspected so unit tests stay independent of the host's USB tree.
+        """
+        if self._custom_status:
+            return list(self._busids), []
+        leaves: list[str] = []
+        seen: set[str] = set()
+        empty_hubs: list[str] = []
+        for busid in self._busids:
+            if self._read_device_class(self._sysfs_root / busid) == "09":
+                prefix = f"{busid}."
+                children: list[str] = []
+                try:
+                    entries = list(self._sysfs_root.iterdir())
+                except OSError:
+                    entries = []
+                for entry in entries:
+                    name = entry.name
+                    if (
+                        not name.startswith(prefix)
+                        or not _BUSID_RE.fullmatch(name)
+                        or not entry.is_dir()
+                    ):
+                        continue
+                    if self._read_device_class(entry) == "09":
+                        continue
+                    children.append(name)
+                children.sort()
+                if children:
+                    for child in children:
+                        if child not in seen:
+                            seen.add(child)
+                            leaves.append(child)
+                else:
+                    empty_hubs.append(busid)
+            elif busid not in seen:
+                seen.add(busid)
+                leaves.append(busid)
+        return leaves, empty_hubs
 
     def _sysfs_status(self, busid: str) -> int:
         device = self._sysfs_root / busid
@@ -1024,9 +1098,10 @@ class UsbipBindDriver:
         self._exporting = True
         if not self._manage_bindings:
             return
+        leaf_busids, _empty_hubs = self._resolve_busids()
         created: list[str] = []
         try:
-            for busid in self._busids:
+            for busid in leaf_busids:
                 if self._status(busid):
                     continue
                 created.append(busid)
@@ -1075,7 +1150,14 @@ class UsbipBindDriver:
         try:
             output = _run(
                 self._runner,
-                [USBIP, "--tcp-port", str(self._port), "list", "-r", "127.0.0.1"],
+                [
+                    USBIP,
+                    "--tcp-port",
+                    str(self._usbipd_port),
+                    "list",
+                    "-r",
+                    "127.0.0.1",
+                ],
                 self._timeout,
             )
         except DriverError:
@@ -1092,9 +1174,22 @@ class UsbipBindDriver:
             self._probe_interval if self._probe_ok else self._retry_interval
         )
 
+    def _empty_hub_status(self, empty_hubs: list[str]) -> DriverStatus:
+        self._probed_status = None
+        admission_state, note = self._admission.status()
+        if admission_state is not None:
+            return DriverStatus(admission_state, note)
+        hubs = ", ".join(empty_hubs)
+        return DriverStatus(
+            NodeState.IDLE, f"hub at {hubs} has no downstream devices{note}"
+        )
+
     def poll(self) -> DriverStatus:
         try:
-            status = {busid: self._status(busid) for busid in self._busids}
+            leaf_busids, empty_hubs = self._resolve_busids()
+            if not leaf_busids and empty_hubs:
+                return self._empty_hub_status(empty_hubs)
+            status = {busid: self._status(busid) for busid in leaf_busids}
             if (
                 self._manage_bindings
                 and self._exporting
@@ -1103,7 +1198,10 @@ class UsbipBindDriver:
                 # Startup failures and unplug/replug need repair even though
                 # the producer core never emits consumer AttachMedia effects.
                 self.bind()
-                status = {busid: self._status(busid) for busid in self._busids}
+                leaf_busids, empty_hubs = self._resolve_busids()
+                if not leaf_busids and empty_hubs:
+                    return self._empty_hub_status(empty_hubs)
+                status = {busid: self._status(busid) for busid in leaf_busids}
             unbound = [b for b, value in status.items() if not value]
             if unbound:
                 hint = (
@@ -1128,8 +1226,17 @@ class UsbipBindDriver:
             admission_state, note = self._admission.status()
             if admission_state is not None:
                 return DriverStatus(admission_state, note)
+            hub_expanded = leaf_busids != self._busids
+            if hub_expanded:
+                hub_note = (
+                    f" via hub ({', '.join(leaf_busids)})"
+                    if len(leaf_busids) <= 4
+                    else " via hub"
+                )
+            else:
+                hub_note = ""
             return DriverStatus(
-                NodeState.ACTIVE, f"{len(status)} device(s) exported{note}"
+                NodeState.ACTIVE, f"{len(status)} device(s) exported{hub_note}{note}"
             )
         except DriverError as exc:
             return DriverStatus(NodeState.ERROR, str(exc))

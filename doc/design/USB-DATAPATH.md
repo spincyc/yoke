@@ -89,8 +89,9 @@ footprints are in `native/README.md`.
 | SET_CONFIGURATION | Quiesce pumps, forward (stub calls `usb_set_configuration`), enable endpoints, VBUS_DRAW, CONFIGURE, acknowledge |
 | SET_INTERFACE | Quiesce that interface, forward, enable the new alternate setting; a remote refusal restores the old pumps and STALLs |
 | GET_CONFIGURATION / GET_INTERFACE / GET_STATUS | Local; device status reports bus power and no remote wakeup; endpoint status reports a halt the proxy set after a remote STALL, until the host clears it |
-| CLEAR/SET_FEATURE(ENDPOINT_HALT) | Normally answered by the UDC ⚠; if delegated, forwarded |
-| SET_FEATURE(REMOTE_WAKEUP), SYNCH_FRAME, SET_DESCRIPTOR | STALL (not advertised / no isochronous) |
+| CLEAR/SET_FEATURE(ENDPOINT_HALT) | Normally answered by the UDC ⚠; if delegated, forwarded (STALL on isochronous endpoints) |
+| SYNCH_FRAME | Forwarded for active isochronous endpoints when `budget.iso` is enabled (ADR 0033); otherwise STALL |
+| SET_FEATURE(REMOTE_WAKEUP), SET_DESCRIPTOR | STALL (not advertised / unsupported) |
 | Class and vendor requests | Forwarded. IN data or STALL is returned. For OUT requests *with data* the UDC completes the status stage when the data arrives, so a remote STALL reaches the computer as success and is only counted (`late_out_stalls`; see the class table under Limits) |
 | Bulk-Only Mass Storage Reset (0x21/0xFF) | Forwarded; on receipt the interface's planned data-out reads and remaining data-in sizes are dropped (the CSW entry stays), as after a data-out STALL or a host clear-halt |
 
@@ -126,6 +127,16 @@ a bench item).
   - data-out commands size the next OUT reads to the data length.
 
   This keeps BOT fast while every other protocol stays packet-exact.
+- **Isochronous (ADR 0033, Tier 2 ⚠).** Enabled when `budget.iso` is true
+  (default on Linux Raw Gadget; false on Tier-1/1.5 MCUs). Each URB carries one
+  packet (`number_of_packets = 1`, `URB_ISO_ASAP`, trailing 16-byte
+  `usbip_iso_packet_descriptor`), never coalesced and never YX-framed.
+  `in_depth_iso` (default 8) keeps the remote host controller's ISO IN ring fed;
+  `out_window_iso` (default 16) pipelines ISO OUT without blocking reads on a
+  LAN RTT. Isochronous pipes never halt: transient URB errors and DWC3 missed
+  intervals (`-EXDEV`) increment `transaction_errors` and drop only that frame.
+  Zero-bandwidth alt 0 endpoints (`wMaxPacketSize == 0`) are accepted and
+  skipped at `EP_ENABLE`.
 - **Stall (IN).**
   - The pump writes any partial data, unlinks later URBs and halts the
     gadget endpoint.
@@ -170,9 +181,13 @@ a bench item).
 
 Rejected with a clear status:
 - super-speed devices (USB 2 first);
-- hubs;
-- isochronous or extra control endpoints;
-- low-speed bulk;
+- hubs presented directly over USB/IP (device-side hubs plugged into a
+  configured port are expanded and multiplexed into a virtual composite
+  device by `yoke-usbip-tlsd`, ADR 0035);
+- extra control endpoints (and isochronous endpoints when `budget.iso` is false,
+  such as on Tier-1/1.5 MCU boxes, or when the UDC lacks `type_iso`);
+- low-speed bulk or low-speed isochronous endpoints;
+- full-speed isochronous endpoints with `wMaxPacketSize > 1023`;
 - endpoint counts or numbers beyond the UDC budget (configured default 7
   IN and 7 OUT ⚠, refined by EPS_INFO after binding);
 - a computer link slower than the device (for example a high-speed device
@@ -204,11 +219,21 @@ Rejected with a clear status:
     thread, so teardown could never be confirmed.
   - The VM test proves both sides: the production worker stops in about
     0.1 s, and an `fcntl` variant cannot stop.
-- **Device side:** stock `usbip-host` and `usbipd` with the device bound
-  (the existing `usbip` producer driver).
-- **Data-plane admission (lane/ctl, ⚠).** The producer accepts TCP 3240 only
-  from the IPv4 address its consumer's authenticated announcements come
-  from, so the worker:
+- **Device side:** stock `usbip-host` and loopback-only `usbipd` (port 3241)
+  behind `yoke-usbip-tlsd` (port 3240, ADRs 0034 and 0035), which terminates
+  mutual TLS 1.3 PSK encryption and multiplexes USB hubs plugged into the
+  configured port.
+- **Data-plane encryption (ADR 0034):** on ZERO 3E appliances, both
+  `yoke-usbip-tlsd` and `yoke-gadget-worker` load `/etc/yoke/psk` through
+  systemd `LoadCredential=psk:/etc/yoke/psk` (keeping `/etc/yoke/psk` mode
+  `0600 yoke:yoke`), derive a domain-separated 48-byte key via HKDF-SHA256,
+  and require mutual TLS 1.3 external-PSK (`TLS_AES_256_GCM_SHA384` +
+  ephemeral `X25519` ECDHE) with no X.509 certificate downgrade. Plaintext
+  `usbipd` on port 3241 is dropped on non-loopback interfaces by
+  `yoke-usbip-admission --local-port 3241`.
+- **Data-plane admission (lane/ctl, ⚠).** In addition to TLS 1.3 PSK, the
+  producer accepts TCP 3240 only from the IPv4 address its consumer's
+  authenticated announcements come from, so the worker:
   - resolves the producer's `host` as IPv4 only;
   - binds the computer-side box's control-VLAN IPv4 before connecting.
 
@@ -547,7 +572,7 @@ read-ahead apply only to a future native exporter, since tier 2's stock
 | Text files | 10.9 / 29.7 | 20.8 / 30.7* (all); write-behind alone 32.8 on 1G (tier 2) | 1.77 |
 | JPEG/video | 11.2 / 32.9 | 11.5 / 35.4* (read-ahead; LZ4 bypassed) | 0.90 |
 | HID | interrupt reports, never encoded | — | — |
-| Audio | isochronous, unsupported (ADR 0021) | — | — |
+| Audio | Tier-2 isochronous full-duplex (ADR 0033); not YX-framed; Tier-1/1.5 unsupported | — | — |
 
 Compression pays only on 100 Mbit links (tier 1.5) with compressible data.
 On GbE (tier 2) the link outruns high-speed USB; only latency hiding

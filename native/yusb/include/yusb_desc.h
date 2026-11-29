@@ -123,6 +123,7 @@ typedef struct {
     uint8_t max_in;
     uint8_t max_out;
     uint8_t max_number;
+    bool iso;                 /* ADR 0033: allow isochronous endpoints (Tier-2) */
 } yusb_budget_t;
 
 /* One UDC endpoint as Raw Gadget EPS_INFO reports it. */

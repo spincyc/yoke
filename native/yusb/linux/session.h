@@ -4,6 +4,7 @@
  * blocking ioctls need (reference: worker.production_factory and
  * proxy.Proxy). All core calls happen under the session lock. */
 #include <pthread.h>
+#include "tls.h"
 #include "yusb_fence.h"
 #include "yusb_proxy.h"
 
@@ -14,6 +15,7 @@ typedef struct {
     char udc_sysfs[256];
     yusb_policy_t policy;
     uint32_t connect_timeout_ms;
+    ytls_ctx_t *tls_ctx;       /* NULL = plain TCP; non-NULL = mandatory TLS 1.3 PSK */
 } wk_config_t;
 
 typedef struct {

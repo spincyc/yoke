@@ -24,7 +24,7 @@ static bool gone_status(int32_t s) { return s == -YUSB_ESHUTDOWN || s == -YUSB_E
 static size_t stride(const yusb_proxy_t *p, const pump_t *u)
 {
     size_t s = ybuf_offset(&p->layout) + u->slot_size;
-    if (!u->in && p->yx) s += yusb_yx_bound(u->slot_size);
+    if (!u->in && u->type == YUSB_XFER_BULK && p->yx) s += yusb_yx_bound(u->slot_size);
     return ybuf_round(&p->layout, s);
 }
 
@@ -95,27 +95,34 @@ static bool bot_pop(const yusb_proxy_t *p, bot_t *b, uint32_t *size)
 /* --- shared ------------------------------------------------------------ */
 
 /* The most a pump of this direction can allocate (yusb_proxy_footprint):
- * the larger of the BOT and the packet-per-URB layouts. */
+ * the larger of the BOT, non-BOT bulk/interrupt, and (when enabled)
+ * isochronous layouts. */
 size_t pump_footprint(const yusb_policy_t *pol, const ybuf_layout_t *l, bool in)
 {
     const unsigned packet = 3072;             /* high-bandwidth 1024 x 3 */
     size_t off = ybuf_offset(l), worst = 0;
     for (int bot = 0; bot < 2; ++bot) {
         unsigned depth, slots;
-        size_t slot, stride;
+        size_t slot, st;
         if (in) {
             depth = pol->in_depth_bulk > pol->in_depth_interrupt ? pol->in_depth_bulk : pol->in_depth_interrupt;
             slots = bot && pol->bot_in_slots < depth ? pol->bot_in_slots : depth;
             slot = bot ? (pol->max_transfer > packet ? pol->max_transfer : packet) : packet;
-            stride = ybuf_round(l, off + slot);
+            st = ybuf_round(l, off + slot);
         } else {
             slots = pol->out_window > pol->bot_out_window ? pol->out_window : pol->bot_out_window;
             slot = bot ? (pol->max_transfer > packet ? pol->max_transfer : packet) : packet;
-            stride = ybuf_round(l, off + slot + (pol->yx_levers ? yusb_yx_bound(slot) : 0));
+            st = ybuf_round(l, off + slot + (pol->yx_levers ? yusb_yx_bound(slot) : 0));
             depth = slots;
         }
-        size_t bytes = slots * (stride + sizeof(slot_t));
+        size_t bytes = slots * (st + sizeof(slot_t));
         if (in && pol->coalesce_in && depth > 1) bytes += ybuf_round(l, off + pol->max_transfer);
+        if (bytes > worst) worst = bytes;
+    }
+    if (pol->budget.iso) {
+        unsigned slots = in ? pol->in_depth_iso : pol->out_window_iso;
+        size_t st = ybuf_round(l, off + packet);
+        size_t bytes = slots * (st + sizeof(slot_t));
         if (bytes > worst) worst = bytes;
     }
     return worst;
@@ -141,17 +148,21 @@ int pump_create(yusb_proxy_t *p, const yusb_alt_t *alt, const yusb_endpoint_t *e
     u->clear_urb = NO_URB;
     u->backoff = PARK_MIN_MS;
     u->bot_in_packet = 512;
+    bool want_scratch = false;
     if (u->in) {
-        u->depth = u->type == YUSB_XFER_INT ? pol->in_depth_interrupt : pol->in_depth_bulk;
+        u->depth = u->type == YUSB_XFER_INT ? pol->in_depth_interrupt
+                 : u->type == YUSB_XFER_ISOC ? pol->in_depth_iso
+                 : pol->in_depth_bulk;
         u->nslots = u->bot && pol->bot_in_slots < u->depth ? pol->bot_in_slots : u->depth;
         u->slot_size = u->bot ? (pol->max_transfer > u->size ? pol->max_transfer : u->size) : u->size;
-        if (pol->coalesce_in && u->depth > 1) {
+        want_scratch = pol->coalesce_in && u->depth > 1 && u->type != YUSB_XFER_ISOC;
+        if (want_scratch) {
             u->scratch_block = ybuf_alloc(&p->layout, ybuf_offset(&p->layout) + pol->max_transfer);
             if (u->scratch_block) u->scratch = ybuf_at(&p->layout, u->scratch_block, 0);
         }
         if (u->bot) u->bot->in_pump = (int)pump_index(ep->address);
     } else {
-        u->depth = pol->out_window;
+        u->depth = u->type == YUSB_XFER_ISOC ? pol->out_window_iso : pol->out_window;
         if (u->bot && pol->bot_out_window > u->depth) u->depth = pol->bot_out_window;
         u->nslots = u->depth;
         u->slot_size = u->bot ? (pol->max_transfer > u->size ? pol->max_transfer : u->size) : u->size;
@@ -159,7 +170,7 @@ int pump_create(yusb_proxy_t *p, const yusb_alt_t *alt, const yusb_endpoint_t *e
     u->stride = stride(p, u);
     u->block = ybuf_alloc(&p->layout, u->nslots * u->stride);
     u->slots = calloc(u->nslots, sizeof(*u->slots));
-    if (!u->block || !u->slots || (u->in && pol->coalesce_in && u->depth > 1 && !u->scratch)) {
+    if (!u->block || !u->slots || (want_scratch && !u->scratch)) {
         pump_free(p, u);
         return YUSB_ERR_NOMEM;
     }
@@ -305,8 +316,9 @@ static void in_submit(yusb_proxy_t *p, pump_t *u)
         unsigned s = ring(u, u->count);
         cl_req_t q = {.ep = u->address & 0x0fu, .dir = YUSB_USBIP_DIR_IN, .length = size,
                       .buf = slot_buf(p, u, s), .interval = u->interval,
-                      .bulk = u->type == YUSB_XFER_BULK, .owner = O_PUMP,
-                      .pump = (uint8_t)idx_of(u), .slot = (uint16_t)s};
+                      .bulk = u->type == YUSB_XFER_BULK,
+                      .iso_packets = u->type == YUSB_XFER_ISOC ? 1u : 0u,
+                      .owner = O_PUMP, .pump = (uint8_t)idx_of(u), .slot = (uint16_t)s};
         uint16_t urb = cl_submit(p, &q);
         if (urb == NO_URB) {
             if (u->bot) bot_requeue(p, u->bot, &size, 1);
@@ -330,6 +342,15 @@ static void in_deliver(yusb_proxy_t *p, pump_t *u)
             continue;
         }
         if (s->status == 0) {
+            if (u->type == YUSB_XFER_ISOC) {
+                /* Isochronous packets keep 1:1 framing: never coalesce, no ZLP. */
+                u->wbuf = slot_buf(p, u, u->head);
+                u->wlen = s->actual;
+                u->wzero = false;
+                u->writing = 1;
+                start_write(p, u);
+                return;
+            }
             uint32_t actual[64], requested[64];
             unsigned n = 0;
             for (unsigned k = 0; k < u->count && n < 64 && (n == 0 || p->policy.coalesce_in); ++k) {
@@ -366,6 +387,12 @@ static void in_deliver(yusb_proxy_t *p, pump_t *u)
         if (gone_status(s->status)) {
             px_lost(p, "device gone (status %d)", (int)s->status);
             return;
+        }
+        if (u->type == YUSB_XFER_ISOC) {
+            /* Isochronous endpoints never halt (USB 2.0 §5.6.4); drop the frame. */
+            p->counters.transaction_errors++;
+            free_head(u, 1);
+            continue;
         }
         /* STALL, or a transaction error presented as STALL. */
         if (s->status == -YUSB_EPIPE) p->counters.remote_stalls++;
@@ -439,6 +466,12 @@ static void out_failure(yusb_proxy_t *p, pump_t *u)
         out_run(p, u);
         return;
     }
+    if (u->type == YUSB_XFER_ISOC) {
+        p->counters.transaction_errors++;
+        free_head(u, 1);
+        out_run(p, u);
+        return;
+    }
     if (status == -YUSB_EPIPE) p->counters.remote_stalls++;
     else p->counters.transaction_errors++;
     free_head(u, 1);
@@ -481,8 +514,9 @@ static void out_submit(yusb_proxy_t *p, pump_t *u, uint32_t len)
         cbw = true;
     }
     cl_req_t q = {.ep = u->address & 0x0fu, .dir = YUSB_USBIP_DIR_OUT, .length = len, .buf = buf,
-                  .interval = u->interval, .bulk = u->type == YUSB_XFER_BULK, .owner = O_PUMP,
-                  .pump = (uint8_t)idx_of(u), .slot = (uint16_t)s};
+                  .interval = u->interval, .bulk = u->type == YUSB_XFER_BULK,
+                  .iso_packets = u->type == YUSB_XFER_ISOC ? 1u : 0u,
+                  .owner = O_PUMP, .pump = (uint8_t)idx_of(u), .slot = (uint16_t)s};
     uint16_t urb = cl_submit(p, &q);
     if (urb == NO_URB) {
         u->slots[s].state = S_FREE;
@@ -502,7 +536,11 @@ static void out_submit(yusb_proxy_t *p, pump_t *u, uint32_t len)
 
 static void out_run(yusb_proxy_t *p, pump_t *u)
 {
-    if (u->run != P_RUN || u->busy || u->wait != W_NONE) return;
+    if (u->run != P_RUN || u->wait != W_NONE) return;
+    /* ISO OUT pumps never halt locally, so draining completed slots while an
+     * ep_read is active is always safe and keeps pipelined slots free.
+     * Bulk/interrupt pumps wait until !u->busy before a failure can halt. */
+    if (u->type != YUSB_XFER_ISOC && u->busy) return;
     while (u->count && u->slots[u->head].state == S_DONE) {
         slot_t *s = &u->slots[u->head];
         if (s->unlinked || s->status) {
@@ -512,7 +550,8 @@ static void out_run(yusb_proxy_t *p, pump_t *u)
         u->remote_halted = false;
         free_head(u, 1);
     }
-    unsigned window = p->policy.out_window;
+    if (u->busy) return;
+    unsigned window = u->type == YUSB_XFER_ISOC ? p->policy.out_window_iso : p->policy.out_window;
     if (u->bot && u->out_count && p->policy.bot_out_window > window) window = p->policy.bot_out_window;
     if (u->count >= window || u->count >= u->nslots) return;
     u->read_planned = u->out_count > 0;
@@ -637,6 +676,13 @@ static void in_write_done(yusb_proxy_t *p, pump_t *u, int result)
     }
     if (result == YUSB_GADGET_INTERRUPTED) { start_write(p, u); return; }
     if (result == YUSB_GADGET_HALT_CLEARED) { host_cleared(p, u); return; }
+    if (result == YUSB_GADGET_ISO_MISSED && u->type == YUSB_XFER_ISOC) {
+        p->counters.transaction_errors++;
+        free_head(u, u->writing);
+        u->writing = 0;
+        in_run(p, u);
+        return;
+    }
     if (result != YUSB_GADGET_SHUTDOWN) px_fault(p, "write 0x%02x: gadget error %d", u->address, result);
     dead(p, u);
 }
@@ -645,6 +691,12 @@ static void out_read_done(yusb_proxy_t *p, pump_t *u, int result)
 {
     if (result == YUSB_GADGET_INTERRUPTED) { start_read(p, u); return; }
     if (result == YUSB_GADGET_HALT_CLEARED) { host_cleared(p, u); return; }
+    if (result == YUSB_GADGET_ISO_MISSED && u->type == YUSB_XFER_ISOC) {
+        p->counters.transaction_errors++;
+        u->slots[u->read_slot].state = S_FREE;
+        out_run(p, u);
+        return;
+    }
     if (result < 0) {
         if (result != YUSB_GADGET_SHUTDOWN) px_fault(p, "read 0x%02x: gadget error %d", u->address, result);
         u->slots[u->read_slot].state = S_FREE;
@@ -652,6 +704,10 @@ static void out_read_done(yusb_proxy_t *p, pump_t *u, int result)
         return;
     }
     p->counters.gadget_reads++;
+    if (u->type == YUSB_XFER_ISOC) {
+        out_submit(p, u, (uint32_t)result);
+        return;
+    }
     bool late = false;
     for (unsigned k = 0; k < u->count && !late; ++k) {
         const slot_t *s = &u->slots[ring(u, k)];

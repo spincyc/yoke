@@ -25,6 +25,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <openssl/crypto.h>
 #include "control.h"
 #include "session.h"
 
@@ -547,8 +548,8 @@ static void usage(FILE *f)
           "         [--target HOST:PORT/BUSID] [--source IPV4] [--log-level LEVEL]\n"
           "  LEVEL: DEBUG, INFO, WARN(ING), ERROR, CRITICAL, FATAL or NOTSET\n"
           "  native only: [--bot-write-behind N] [--yx fill,lz4,cache] [--yx-cache N]\n"
-          "               [--max-transfer N] [--udc-sysfs DIR]\n"
-          "Present one remote USB/IP device through the local UDC (ADRs 0021, 0022, 0027).\n",
+          "               [--max-transfer N] [--udc-sysfs DIR] [--psk-file PATH]\n"
+          "Present one remote USB/IP device through the local UDC (ADRs 0021, 0022, 0027, 0034).\n",
           f);
 }
 
@@ -609,7 +610,8 @@ static bool parse_target(const char *text, const char *source, yusb_target_t *t)
 int main(int argc, char **argv)
 {
     enum { O_UDC = 256, O_SOCKET, O_RAW, O_DRIVER, O_POWER, O_MAXIN, O_MAXOUT, O_DEPTH,
-           O_WINDOW, O_TARGET, O_SOURCE, O_LEVEL, O_BOTWB, O_YX, O_YXCACHE, O_MAXXFER, O_SYSFS };
+           O_WINDOW, O_TARGET, O_SOURCE, O_LEVEL, O_BOTWB, O_YX, O_YXCACHE, O_MAXXFER, O_SYSFS,
+           O_PSK };
     static const struct option options[] = {
         {"udc", required_argument, 0, O_UDC}, {"socket", required_argument, 0, O_SOCKET},
         {"raw-gadget", required_argument, 0, O_RAW}, {"gadget-driver", required_argument, 0, O_DRIVER},
@@ -619,7 +621,8 @@ int main(int argc, char **argv)
         {"source", required_argument, 0, O_SOURCE}, {"log-level", required_argument, 0, O_LEVEL},
         {"bot-write-behind", required_argument, 0, O_BOTWB}, {"yx", required_argument, 0, O_YX},
         {"yx-cache", required_argument, 0, O_YXCACHE}, {"max-transfer", required_argument, 0, O_MAXXFER},
-        {"udc-sysfs", required_argument, 0, O_SYSFS}, {"help", no_argument, 0, 'h'}, {0, 0, 0, 0},
+        {"udc-sysfs", required_argument, 0, O_SYSFS}, {"psk-file", required_argument, 0, O_PSK},
+        {"help", no_argument, 0, 'h'}, {0, 0, 0, 0},
     };
     worker_t w;
     memset(&w, 0, sizeof(w));
@@ -632,6 +635,8 @@ int main(int argc, char **argv)
     snprintf(w.cfg.udc_sysfs, sizeof(w.cfg.udc_sysfs), "/sys/class/udc");
     w.cfg.connect_timeout_ms = 3000;   /* min(import_timeout, 3 s) */
     const char *socket_path = "/run/yoke-gadget/control.sock", *target = NULL, *source = NULL;
+    const char *psk_file = NULL;
+    char auto_psk[512];
     int opt;
     long v;
     while ((opt = getopt_long(argc, argv, "h", options, NULL)) != -1) {
@@ -654,6 +659,7 @@ int main(int argc, char **argv)
         case O_YXCACHE: if ((ok = number(optarg, 0, YUSB_YX_MAX_CACHE_BLOCKS, &v))) w.cfg.policy.yx_cache_blocks = (uint16_t)v; break;
         case O_MAXXFER: if ((ok = number(optarg, 512, 1 << 20, &v))) w.cfg.policy.max_transfer = (uint32_t)v; break;
         case O_SYSFS: snprintf(w.cfg.udc_sysfs, sizeof(w.cfg.udc_sysfs), "%s", optarg); break;
+        case O_PSK: psk_file = optarg; break;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
@@ -667,6 +673,18 @@ int main(int argc, char **argv)
     if (yusb_policy_check(&w.cfg.policy, why, sizeof(why))) {
         fprintf(stderr, "yoke-gadget-worker: %s\n", why);
         return 2;
+    }
+    if (!psk_file && ytls_default_psk_path(auto_psk, sizeof(auto_psk))) psk_file = auto_psk;
+    if (psk_file) {
+        uint8_t key[YTLS_KEY_LEN];
+        if (ytls_load_psk(psk_file, key, why, sizeof(why)) != 0 ||
+            !(w.cfg.tls_ctx = ytls_ctx_create(false, key, why, sizeof(why)))) {
+            OPENSSL_cleanse(key, sizeof(key));
+            fprintf(stderr, "yoke-gadget-worker: TLS PSK setup failed: %s\n", why);
+            return 78; /* EX_CONFIG: fail closed, do not spin-restart */
+        }
+        OPENSSL_cleanse(key, sizeof(key));
+        wlogf(LOG_INFO, "TLS 1.3 PSK enabled for USB/IP transport");
     }
     w.yx_levers = w.cfg.policy.yx_levers;
     w.stop_backoff_ms = STOP_RETRY_MIN_MS;
@@ -729,5 +747,6 @@ int main(int argc, char **argv)
     pthread_mutex_lock(&w.apply_lock);
     bool ok = stop_session(&w);      /* logs an unconfirmed teardown */
     pthread_mutex_unlock(&w.apply_lock);
+    ytls_ctx_free(w.cfg.tls_ctx);
     return ok ? 0 : 1;
 }

@@ -116,7 +116,8 @@ BR_ARGS=(
 	"BR2_DL_DIR=$DL_DIR"
 )
 
-if [ ! -f "$OUTPUT_DIR/.config" ] || [ "$MODE" = "configure" ]; then
+if [ ! -f "$OUTPUT_DIR/.config" ] || [ "$MODE" = "configure" ] \
+	|| [ "$SCRIPT_DIR/configs/yoke_zero3e_defconfig" -nt "$OUTPUT_DIR/.config" ]; then
 	make "${BR_ARGS[@]}" yoke_zero3e_defconfig
 fi
 
@@ -126,12 +127,15 @@ refresh_local_packages() {
 	if [ -f "$OUTPUT_DIR/build/yoke-app/.stamp_target_installed" ]; then
 		make "${BR_ARGS[@]}" yoke-app-reinstall
 	fi
-	# Rebuild native yoke-gadget-worker if any local C source changed.
+	# Dirclean native yoke-gadget-worker if any local C source or package recipe
+	# changed so Buildroot resolves updated dependencies (e.g. openssl) before
+	# compiling both yoke-gadget-worker and yoke-usbip-tlsd.
 	if [ -f "$OUTPUT_DIR/build/yoke-gadget-worker/.stamp_built" ]; then
 		if [ -n "$(find "$REPO_ROOT/native/yusb" "$REPO_ROOT/native/third_party/lz4" \
+			"$SCRIPT_DIR/package/yoke-gadget-worker" \
 			-type f -newer "$OUTPUT_DIR/build/yoke-gadget-worker/.stamp_built" \
 			-print -quit 2>/dev/null)" ]; then
-			make "${BR_ARGS[@]}" yoke-gadget-worker-rebuild
+			make "${BR_ARGS[@]}" yoke-gadget-worker-dirclean
 		fi
 	fi
 }

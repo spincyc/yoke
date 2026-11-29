@@ -133,7 +133,7 @@ device)
 	rules=""
 	list=""
 	for busid in $busids; do
-		rules="${rules}ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", KERNEL==\"$busid\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"yoke-usbip-bind@%k.service\"
+		rules="${rules}ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", KERNEL==\"$busid|$busid.*\", ATTR{bDeviceClass}!=\"09\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"yoke-usbip-bind@%k.service\"
 "
 		list="${list:+$list, }\"$busid\""
 	done

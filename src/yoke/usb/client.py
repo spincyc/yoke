@@ -166,6 +166,7 @@ class Urb:
         "direction",
         "ep",
         "error",
+        "iso_packets",
         "length",
         "result",
         "seqnum",
@@ -180,6 +181,7 @@ class Urb:
         length: int,
         callback: Callback | None,
         target: Urb | None = None,
+        iso_packets: int = 0,
     ) -> None:
         self.seqnum = seqnum
         self.ep = ep
@@ -187,6 +189,7 @@ class Urb:
         self.length = length
         self.callback = callback
         self.target = target
+        self.iso_packets = iso_packets
         self.result: UrbResult | None = None
         self.error: BaseException | None = None
         self._event = threading.Event() if callback is None else None
@@ -222,6 +225,7 @@ class Submission:
     flags: int = 0
     interval: int = 0
     callback: Callback | None = None
+    iso_packets: int = 0
 
 
 class UsbipConnection:
@@ -244,8 +248,8 @@ class UsbipConnection:
         self._pending: dict[int, Urb] = {}
         self._unlinks: dict[int, Urb] = {}
         # Unlinked seqnums whose RET_SUBMIT may still arrive (stub_tx sends
-        # all RET_SUBMITs before all RET_UNLINKs on each pass) -> direction.
-        self._tombstones: OrderedDict[int, int] = OrderedDict()
+        # all RET_SUBMITs before all RET_UNLINKs on each pass) -> (dir, iso).
+        self._tombstones: OrderedDict[int, tuple[int, int]] = OrderedDict()
         # Targets whose RET_UNLINK carried the URB's own status (0, -EPIPE):
         # a late RET_SUBMIT may still deliver their data.
         self._acknowledged: dict[int, int] = {}
@@ -290,14 +294,31 @@ class UsbipConnection:
             if self._lost is not None:
                 raise ConnectionLostError(str(self._lost))
             for item in submissions:
+                if not 0 <= item.iso_packets <= 1:
+                    raise ValueError("iso_packets must be 0 or 1")
                 if item.direction == DIR_OUT:
                     size = 0 if item.data is None else len(item.data)
                     if size != item.length:
                         raise ValueError("OUT data length must equal length")
                 seqnum = self._next_seqnum()
-                urb = Urb(seqnum, item.ep, item.direction, item.length, item.callback)
+                urb = Urb(
+                    seqnum,
+                    item.ep,
+                    item.direction,
+                    item.length,
+                    item.callback,
+                    iso_packets=item.iso_packets,
+                )
                 self._pending[seqnum] = urb
                 urbs.append(urb)
+                flags = (
+                    item.flags | usbip.URB_ISO_ASAP if item.iso_packets else item.flags
+                )
+                packets = (
+                    item.iso_packets
+                    if item.iso_packets
+                    else NON_ISO_PACKETS - (1 << 32)
+                )
                 parts.append(
                     _SUBMIT.pack(
                         usbip.CMD_SUBMIT,
@@ -305,10 +326,10 @@ class UsbipConnection:
                         self._devid,
                         item.direction,
                         item.ep,
-                        item.flags,
+                        flags,
                         item.length,
                         0,
-                        NON_ISO_PACKETS - (1 << 32),
+                        packets,
                         item.interval,
                         item.setup,
                     )
@@ -316,6 +337,8 @@ class UsbipConnection:
                 if item.direction == DIR_OUT and item.length:
                     assert item.data is not None
                     parts.append(item.data)
+                if item.iso_packets:
+                    parts.append(usbip.IsoPacketDesc(0, item.length, 0, 0).pack())
             self.submits += len(urbs)
         self._send(parts)
         return urbs
@@ -331,11 +354,24 @@ class UsbipConnection:
         flags: int | None = None,
         interval: int = 0,
         callback: Callback | None = None,
+        iso_packets: int = 0,
     ) -> Urb:
         if flags is None:
-            flags = usbip.submit_flags(direction)
+            flags = usbip.submit_flags(direction, iso=iso_packets > 0)
         return self.submit_many(
-            [Submission(ep, direction, length, data, setup, flags, interval, callback)]
+            [
+                Submission(
+                    ep,
+                    direction,
+                    length,
+                    data,
+                    setup,
+                    flags,
+                    interval,
+                    callback,
+                    iso_packets,
+                )
+            ]
         )[0]
 
     def unlink(self, urb: Urb, callback: Callback | None = None) -> Urb:
@@ -384,14 +420,14 @@ class UsbipConnection:
             for urb in urbs:
                 if not urb.done and self._pending.pop(urb.seqnum, None) is not None:
                     status = self._acknowledged.pop(urb.seqnum, -usbip.ECONNRESET)
-                    self._tombstone(urb.seqnum, urb.direction)
+                    self._tombstone(urb.seqnum, urb.direction, urb.iso_packets)
                     urb.result = UrbResult(status, 0, None, unlinked=True)
                     abandoned.append(urb)
         for urb in abandoned:
             urb._resolve()
 
-    def _tombstone(self, seqnum: int, direction: int) -> None:
-        self._tombstones[seqnum] = direction
+    def _tombstone(self, seqnum: int, direction: int, iso_packets: int = 0) -> None:
+        self._tombstones[seqnum] = (direction, iso_packets)
         while len(self._tombstones) > 4096:
             self._tombstones.popitem(last=False)
 
@@ -460,10 +496,27 @@ class UsbipConnection:
                     )
             elif message.actual_length > urb.length:
                 raise ProtocolError("RET_SUBMIT actual_length exceeds the request")
+            elif urb.iso_packets and message.number_of_packets != urb.iso_packets:
+                raise ProtocolError(
+                    f"RET_SUBMIT iso packet count "
+                    f"{message.number_of_packets} != {urb.iso_packets}"
+                )
             # Keep it pending until its payload is read, so a loss fails it.
         if late is not None:
             # A RET_SUBMIT after its URB was abandoned: consume and drop.
-            if late == DIR_IN and message.actual_length:
+            late_dir, late_iso = late
+            if late_iso:
+                if message.number_of_packets != late_iso:
+                    raise ProtocolError(
+                        f"late ISO RET_SUBMIT packet count "
+                        f"{message.number_of_packets} != {late_iso}"
+                    )
+                skip = (
+                    message.actual_length if late_dir == DIR_IN else 0
+                ) + late_iso * usbip.ISO_DESC_SIZE
+                if skip:
+                    recv_exact(self._stream, memoryview(bytearray(skip)))
+            elif late_dir == DIR_IN and message.actual_length:
                 recv_exact(self._stream, memoryview(bytearray(message.actual_length)))
             self.late_ret_submits += 1
             return
@@ -473,12 +526,30 @@ class UsbipConnection:
             buffer = bytearray(HEADROOM + message.actual_length)
             recv_exact(self._stream, memoryview(buffer)[HEADROOM:])
             self.bytes_in += message.actual_length
+        status = message.status
+        actual = message.actual_length
+        if urb.iso_packets:
+            raw_desc = bytearray(urb.iso_packets * usbip.ISO_DESC_SIZE)
+            recv_exact(self._stream, memoryview(raw_desc))
+            desc = usbip.IsoPacketDesc.unpack(raw_desc)
+            if desc.actual_length > urb.length or (
+                urb.direction == DIR_IN and desc.actual_length > message.actual_length
+            ):
+                raise ProtocolError(
+                    "RET_SUBMIT iso descriptor actual_length out of range"
+                )
+            status = message.status or desc.status
+            actual = (
+                desc.actual_length if urb.direction == DIR_IN else message.actual_length
+            )
+            if buffer is not None and actual < message.actual_length:
+                del buffer[HEADROOM + actual :]
         with self._cond:
             if self._pending.pop(message.seqnum, None) is None:
                 return  # failed concurrently by close()
             if self._acknowledged.pop(message.seqnum, None) is not None:
                 self.late_ret_submits += 1  # RET_UNLINK(0) came first
-            urb.result = UrbResult(message.status, message.actual_length, buffer)
+            urb.result = UrbResult(status, actual, buffer)
             self._cond.notify_all()
         urb._resolve()
 
@@ -493,7 +564,7 @@ class UsbipConnection:
             if target.seqnum in self._pending:
                 if message.status in (-usbip.ECONNRESET, -usbip.ENOENT):
                     cancelled = self._pending.pop(target.seqnum)
-                    self._tombstone(target.seqnum, target.direction)
+                    self._tombstone(target.seqnum, target.direction, target.iso_packets)
                     cancelled.result = UrbResult(message.status, 0, None, unlinked=True)
                 else:
                     self._acknowledged[target.seqnum] = message.status

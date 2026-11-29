@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from yoke.usb import ch9
 from yoke.usb.ch9 import Setup
-from yoke.usb.descriptors import Presentation, UdcBudget
+from yoke.usb.descriptors import Endpoint, Presentation, UdcBudget
 
 
 @dataclass(frozen=True)
@@ -33,7 +33,9 @@ class ProxyPolicy:
     budget: UdcBudget = field(default_factory=UdcBudget)
     in_depth_bulk: int = 16
     in_depth_interrupt: int = 2
+    in_depth_iso: int = 8
     out_window: int = 1
+    out_window_iso: int = 16
     coalesce_in: bool = True
     bot_sizing: bool = True
     batch_submit: bool = True
@@ -49,7 +51,13 @@ class ProxyPolicy:
             raise ValueError("power_ma must be 0..500 (USB 2 bus power)")
         if self.ep0_size not in (8, 16, 32, 64):
             raise ValueError("ep0_size must be 8, 16, 32 or 64")
-        for name in ("in_depth_bulk", "in_depth_interrupt", "out_window"):
+        for name in (
+            "in_depth_bulk",
+            "in_depth_interrupt",
+            "in_depth_iso",
+            "out_window",
+            "out_window_iso",
+        ):
             value = getattr(self, name)
             if type(value) is not int or not 1 <= value <= 64:
                 raise ValueError(f"{name} must be 1..64")
@@ -142,6 +150,20 @@ class ControlState:
         with self._halt_lock:
             self.halted.clear()
 
+    def active_endpoint(
+        self, presentation: Presentation, address: int
+    ) -> Endpoint | None:
+        config = presentation.configuration(self.configuration)
+        if config is None:
+            return None
+        for number, alternate in self.alternates.items():
+            setting = config.alt(number, alternate)
+            if setting is not None:
+                for endpoint in setting.endpoints:
+                    if endpoint.address == address:
+                        return endpoint
+        return None
+
     def active_endpoints(self, presentation: Presentation) -> set[int]:
         config = presentation.configuration(self.configuration)
         if config is None:
@@ -225,11 +247,32 @@ def decide(
             address = setup.index & 0x8F
             if address & 0x0F == 0:
                 return Ack()
-            if address in state.active_endpoints(presentation):
+            endpoint = state.active_endpoint(presentation, address)
+            if endpoint is not None:
+                if endpoint.transfer_type == ch9.XFER_ISOC:
+                    return Stall("isochronous endpoints do not support ENDPOINT_HALT")
                 return EndpointHalt(address, request == ch9.SET_FEATURE)
         return Stall("feature not supported (remote wakeup is not advertised)")
-    if request in (ch9.SYNCH_FRAME, ch9.SET_DESCRIPTOR):
-        return Stall("isochronous and SET_DESCRIPTOR are unsupported")
+    if request == ch9.SYNCH_FRAME:
+        if not policy.budget.iso:
+            return Stall("isochronous and SET_DESCRIPTOR are unsupported")
+        endpoint = (
+            state.active_endpoint(presentation, setup.index & 0x8F)
+            if recipient == ch9.RECIP_ENDPOINT
+            else None
+        )
+        if (
+            setup.is_in
+            and recipient == ch9.RECIP_ENDPOINT
+            and setup.value == 0
+            and setup.length == 2
+            and endpoint is not None
+            and endpoint.transfer_type == ch9.XFER_ISOC
+        ):
+            return Forward()
+        return Stall("SYNCH_FRAME requires an active isochronous endpoint")
+    if request == ch9.SET_DESCRIPTOR:
+        return Stall("SET_DESCRIPTOR is unsupported")
     return Forward()
 
 

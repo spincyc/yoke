@@ -18,7 +18,8 @@ rm -f "$TARGET_DIR"/etc/ssh/ssh_host_*
 chmod 0755 \
 	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-init-data" \
 	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-mark-good" \
-	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-provision"
+	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-provision" \
+	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-usbip-coldplug"
 ln -sfn /usr/local/sbin/yoke-zero3e-provision "$TARGET_DIR/usr/sbin/yoke-zero3e-provision"
 ln -sfn /usr/local/sbin/yoke-zero3e-provision "$TARGET_DIR/usr/bin/yoke-zero3e-provision"
 cat >"$TARGET_DIR/usr/bin/yoke" <<'EOF'
@@ -85,7 +86,9 @@ for u in \
 	yoke-rauc-good.service \
 	yoked.service \
 	yoke-gadget.service \
+	yoke-usbip-coldplug.service \
 	yoke-usbipd.service \
+	yoke-usbip-tlsd.service \
 	yoke-usbip-admission.service \
 	yoke-usbip-admission.path; do
 	enable_unit_in multi-user.target "$u"

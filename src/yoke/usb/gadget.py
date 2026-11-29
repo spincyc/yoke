@@ -82,6 +82,10 @@ class GadgetShutdownError(GadgetError):
     """The transfer was cancelled by bus reset, disconnect or endpoint disable."""
 
 
+class GadgetIsoMissedError(GadgetError):
+    """A transient isochronous frame or interval error (e.g. EXDEV on dwc3)."""
+
+
 class GadgetBackend(Protocol):
     def start(self, speed: Speed) -> None:
         """Bind to the UDC and connect (pull-up) at most at ``speed``."""

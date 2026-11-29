@@ -62,7 +62,7 @@ check_health() {
 		wait_active yoked.service
 	fi
 
-	if [ -f /data/etc/yoke/role-computer ]; then
+	if [ -f /data/etc/yoke/role-computer ] && [ -f /data/etc/yoke/psk ]; then
 		wait_active yoke-gadget.service
 	fi
 
@@ -72,6 +72,9 @@ check_health() {
 		wait_active yoke-usbip-admission.path
 		wait_admission
 		wait_active yoke-usbipd.service
+		if [ -f /data/etc/yoke/psk ]; then
+			wait_active yoke-usbip-tlsd.service
+		fi
 	fi
 }
 

@@ -24,26 +24,31 @@ Conventions shared by the models:
 from __future__ import annotations
 
 import struct
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import ClassVar
 
 from tests.usbsim import build
-from tests.usbsim.device import Complete, DeviceModel, InPipe, Urb, Verdict
+from tests.usbsim.device import Complete, DeviceModel, InPipe, OutPipe, Urb, Verdict
 from yoke.usb import ch9
 from yoke.usb.ch9 import Setup, Speed
+from yoke.usb.usbip import ESHUTDOWN
 
 VENDOR_ID = 0x1209
 MANUFACTURER = "Yoke simulation"
 
 BULK = ch9.XFER_BULK
 INTERRUPT = ch9.XFER_INT
+ISO_ASYNC = ch9.XFER_ISOC | 0x04
 ISO_ADAPTIVE = ch9.XFER_ISOC | 0x08
 
 # bmRequestType values: direction | type | recipient.
 CLASS_IN_INTERFACE = 0xA1
 CLASS_OUT_INTERFACE = 0x21
+CLASS_IN_ENDPOINT = 0xA2
+CLASS_OUT_ENDPOINT = 0x22
 VENDOR_IN_DEVICE = 0xC0
 VENDOR_OUT_DEVICE = 0x40
 
@@ -1199,6 +1204,404 @@ class DisconnectingDevice(_SimDevice):
         self._disconnecting = False
 
 
+# --- USB Audio Class 1.0 + HID (isochronous) ---------------------------------
+
+UAC_SET_CUR = 0x01
+UAC_GET_CUR = 0x81
+UAC_GET_MIN = 0x82
+UAC_GET_MAX = 0x83
+UAC_GET_RES = 0x84
+
+AUDIO_HID_REPORT_DESCRIPTOR = bytes.fromhex(
+    "05 0c 09 01 a1 01"  # Consumer / Consumer Control / Collection (Application)
+    " 15 00 25 01 75 01 95 08"  # 8 1-bit button flags
+    " 09 e2 09 e9 09 ea 09 cd 09 b5 09 b6 09 b7 09 20"
+    " 81 02"  # Input (Data, Variable, Absolute)
+    " 75 08 95 07 81 01"  # 7 padding bytes -> 8-byte report
+    " c0"
+)
+"""Minimal Consumer Control HID report descriptor (38 bytes, 8-byte reports)."""
+
+
+def _audio_endpoint(
+    address: int,
+    attributes: int,
+    max_packet: int,
+    interval: int = 1,
+    *,
+    refresh: int = 0,
+    synch_address: int = 0,
+) -> bytes:
+    """9-byte UAC1 Standard AS Isochronous Audio Data Endpoint Descriptor."""
+    return struct.pack(
+        "<BBBBHBBB",
+        9,
+        ch9.DT_ENDPOINT,
+        address,
+        attributes,
+        max_packet,
+        interval,
+        refresh,
+        synch_address,
+    )
+
+
+_UAC_AC_DESCRIPTORS = (
+    # AC Interface Header (UAC1 Table 4-2, wTotalLength=41, 2 streaming ifaces)
+    struct.pack("<BBBHHBBB", 10, 0x24, 0x01, 0x0100, 41, 2, 1, 2)
+    # Input Terminal (ID 1, USB streaming, 2 channels L+R)
+    + struct.pack("<BBBBHBBHBB", 12, 0x24, 0x02, 1, 0x0101, 0, 2, 0x0003, 0, 0)
+    # Feature Unit (ID 2, source 1, bControlSize=1: mute+volume on master)
+    + struct.pack("<BBBBBBBBBB", 10, 0x24, 0x06, 2, 1, 1, 0x03, 0x00, 0x00, 0)
+    # Output Terminal (ID 3, headphones, source 2)
+    + struct.pack("<BBBBHBBB", 9, 0x24, 0x03, 3, 0x0302, 0, 2, 0)
+)
+_UAC_AS_OUT_DESCRIPTORS = (
+    # AS General (terminal link 1, delay 1 frame, PCM 0x0001)
+    struct.pack("<BBBBBH", 7, 0x24, 0x01, 1, 1, 0x0001)
+    # Type I Format (2 ch, 2 B/sample, 16-bit, 1 freq = 48000 Hz)
+    + struct.pack("<BBBBBBBBBBB", 11, 0x24, 0x02, 1, 2, 2, 16, 1, 0x80, 0xBB, 0x00)
+)
+_UAC_AS_IN_DESCRIPTORS = (
+    # AS General (terminal link 3, delay 1 frame, PCM 0x0001)
+    struct.pack("<BBBBBH", 7, 0x24, 0x01, 3, 1, 0x0001)
+    # Type I Format (1 ch, 2 B/sample, 16-bit, 1 freq = 48000 Hz)
+    + struct.pack("<BBBBBBBBBBB", 11, 0x24, 0x02, 1, 1, 2, 16, 1, 0x80, 0xBB, 0x00)
+)
+_UAC_CS_EP_GENERAL = struct.pack("<BBBBBH", 7, 0x25, 0x01, 0x01, 0, 0)
+
+
+class IsoAudioDevice(_SimDevice):
+    """Model of a full-speed UAC1 full-duplex Audio + HID headset; model only.
+
+    Mirrors a real UAC1 wireless headset/dongle layout:
+    - Interface 0: Audio Control (Feature Unit 2: Mute + Volume)
+    - Interface 1: Audio Streaming OUT (alt 0 zero-bandwidth, alt 1 192 B ISO OUT 0x01)
+    - Interface 2: Audio Streaming IN (alt 0 zero-bandwidth, alt 1 96 B ISO IN 0x82)
+    - Interface 3: HID controls (interrupt IN 0x83, 8 B, bInterval 10)
+
+    Audio streaming endpoints use 9-byte UAC1 endpoint descriptors. Supports UAC
+    ``SET_CUR``/``GET_CUR``/``GET_MIN``/``GET_MAX``/``GET_RES`` and standard
+    ``SYNCH_FRAME``. Buffers received ISO OUT frames in :attr:`out_frames`,
+    streams ISO IN frames via :meth:`emit_audio` (or automatically when
+    ``auto_stream=True``), and queues HID reports via :meth:`emit_hid`.
+    """
+
+    AUDIO_CONTROL_IF: ClassVar[int] = 0
+    AUDIO_OUT_IF: ClassVar[int] = 1
+    AUDIO_IN_IF: ClassVar[int] = 2
+    HID_IF: ClassVar[int] = 3
+
+    AUDIO_OUT: ClassVar[int] = 0x01
+    AUDIO_IN: ClassVar[int] = 0x82
+    HID_IN: ClassVar[int] = 0x83
+
+    OUT_PACKET_SIZE: ClassVar[int] = 192
+    IN_PACKET_SIZE: ClassVar[int] = 96
+    HID_PACKET_SIZE: ClassVar[int] = 8
+
+    def __init__(self, *, auto_stream: bool = False) -> None:
+        self.auto_stream = auto_stream
+        self.mute = False
+        self.volume = -512
+        self.sample_rate = 48000
+        self.hid_idle = 0
+        self.hid_report = bytes(self.HID_PACKET_SIZE)
+        self.synch_frame = 0x0123
+        self.received = bytearray()
+        self.out_frames: list[bytes] = []
+        self._in_seq = 0
+        self._in_errors: deque[int] = deque()
+        self._out_errors: deque[int] = deque()
+        ac = _interface(
+            self.AUDIO_CONTROL_IF,
+            0x01,
+            [],
+            subclass=0x01,
+            string=4,
+            extra=_UAC_AC_DESCRIPTORS,
+        )
+        as_out_idle = _interface(self.AUDIO_OUT_IF, 0x01, [], subclass=0x02, string=5)
+        as_out_active = _interface(
+            self.AUDIO_OUT_IF,
+            0x01,
+            [
+                _audio_endpoint(self.AUDIO_OUT, ISO_ADAPTIVE, self.OUT_PACKET_SIZE, 1)
+                + _UAC_CS_EP_GENERAL
+            ],
+            subclass=0x02,
+            alternate=1,
+            string=5,
+            extra=_UAC_AS_OUT_DESCRIPTORS,
+        )
+        as_in_idle = _interface(self.AUDIO_IN_IF, 0x01, [], subclass=0x02, string=6)
+        as_in_active = _interface(
+            self.AUDIO_IN_IF,
+            0x01,
+            [
+                _audio_endpoint(self.AUDIO_IN, ISO_ASYNC, self.IN_PACKET_SIZE, 1)
+                + _UAC_CS_EP_GENERAL
+            ],
+            subclass=0x02,
+            alternate=1,
+            string=6,
+            extra=_UAC_AS_IN_DESCRIPTORS,
+        )
+        hid = _interface(
+            self.HID_IF,
+            ch9.CLASS_HID,
+            [build.endpoint(self.HID_IN, INTERRUPT, self.HID_PACKET_SIZE, 10)],
+            string=7,
+            extra=build.hid(len(AUDIO_HID_REPORT_DESCRIPTOR)),
+        )
+        super().__init__(
+            _Spec(
+                speed=Speed.FULL,
+                product_id=0x000B,
+                product="Simulated isochronous audio",
+                configuration=_config(
+                    ac,
+                    as_out_idle,
+                    as_out_active,
+                    as_in_idle,
+                    as_in_active,
+                    hid,
+                    count=4,
+                ),
+                strings={
+                    4: "Audio control",
+                    5: "Audio playback",
+                    6: "Audio capture",
+                    7: "Headset controls",
+                },
+                class_descriptors=_hid_descriptors(
+                    self.HID_IF, AUDIO_HID_REPORT_DESCRIPTOR
+                ),
+            )
+        )
+
+    def next_in_frame(self, length: int = IN_PACKET_SIZE) -> bytes:
+        """Build the next deterministic audio IN frame."""
+        seq = self._in_seq
+        self._in_seq += 1
+        return bytes((seq + i) & 0xFF for i in range(length))
+
+    def emit_audio(self, data: bytes | None = None) -> bool:
+        """Queue one ISO IN audio frame on 0x82; False if not active."""
+        with self.locked():
+            frame = self.next_in_frame() if data is None else data
+            return self._queue(self.AUDIO_IN, frame)
+
+    def emit_hid(self, report: bytes) -> bool:
+        """Queue one HID input report on 0x83; False if not live."""
+        with self.locked():
+            self.hid_report = bytes(report)
+            return self._queue(self.HID_IN, report)
+
+    def inject_in_error(self, status: int) -> None:
+        """Fail the oldest pending (or next submitted) ISO IN URB with ``status``."""
+        with self.locked():
+            pipe = self.pipes.get(self.AUDIO_IN)
+            if isinstance(pipe, InPipe) and pipe.urbs:
+                urb = pipe.urbs.popleft()
+                pipe.finish(urb, status, 0, b"")
+            else:
+                self._in_errors.append(status)
+
+    def inject_out_error(self, status: int) -> None:
+        """Fail the next submitted ISO OUT URB with ``status``."""
+        with self.locked():
+            self._out_errors.append(status)
+
+    def submit_in(self, address: int, length: int, complete: Complete) -> Urb:
+        with self.locked():
+            if address == self.AUDIO_IN and self._in_errors:
+                err = self._in_errors.popleft()
+                urb = Urb(address, length, complete, finished=True)
+                self.defer(lambda: complete(err, 0, b""))
+                return urb
+            if (
+                address == self.AUDIO_IN
+                and self.auto_stream
+                and not self.unplugged
+                and self.AUDIO_IN in self.pipes
+            ):
+                frame = self.next_in_frame(min(length, self.IN_PACKET_SIZE))
+                urb = Urb(address, length, complete, finished=True)
+                self.defer(lambda: complete(0, len(frame), frame))
+                return urb
+            return super().submit_in(address, length, complete)
+
+    def submit_out(
+        self, address: int, data: bytes, zero_packet: bool, complete: Complete
+    ) -> Urb:
+        with self.locked():
+            if address == self.AUDIO_OUT and self._out_errors:
+                err = self._out_errors.popleft()
+                urb = Urb(
+                    address, len(data), complete, data, zero_packet, finished=True
+                )
+                self.defer(lambda: complete(err, 0, b""))
+                return urb
+            return super().submit_out(address, data, zero_packet, complete)
+
+    def on_out(self, address: int, packet: bytes) -> Verdict:
+        if address == self.AUDIO_OUT:
+            self.out_frames.append(bytes(packet))
+            self.received += packet
+        return Verdict.ACCEPT
+
+    def set_interface(self, number: int, alternate: int) -> bool:
+        """USB 2.0 §9.4.10: changing one interface leaves sibling interfaces live."""
+        with self.locked():
+            config = self.active_configuration()
+            if config is None or config.alt(number, alternate) is None:
+                return False
+            previous = config.alt(number, self.alternates.get(number, 0))
+            if previous is not None:
+                for ep in previous.endpoints:
+                    pipe = self.pipes.pop(ep.address, None)
+                    if pipe is not None:
+                        pipe.shutdown(-ESHUTDOWN)
+            self.alternates[number] = alternate
+            setting = config.alt(number, alternate)
+            assert setting is not None
+            for ep in setting.endpoints:
+                self.pipes[ep.address] = (
+                    InPipe(self, ep) if ep.is_in else OutPipe(self, ep)
+                )
+            self.on_interface(number, alternate)
+            return True
+
+    def _standard(self, setup: Setup, data: bytes) -> bytes | None:
+        if (
+            setup.request == ch9.SYNCH_FRAME
+            and setup.is_in
+            and setup.recipient == ch9.RECIP_ENDPOINT
+            and setup.value == 0
+            and setup.length == 2
+        ):
+            pipe = self.pipes.get(setup.index & 0x8F)
+            if pipe is not None and pipe.endpoint.transfer_type == ch9.XFER_ISOC:
+                return struct.pack("<H", self.synch_frame & 0x7FF)
+            return None
+        return super()._standard(setup, data)
+
+    def class_request(self, setup: Setup, data: bytes) -> bytes | None:
+        request = (setup.request_type, setup.request)
+        if (
+            setup.recipient == ch9.RECIP_INTERFACE
+            and (setup.index & 0xFF) == self.AUDIO_CONTROL_IF
+        ):
+            unit = setup.index >> 8
+            selector = setup.value >> 8
+            if unit == 2 and selector == 1:  # Feature Unit: Mute
+                if request == (CLASS_OUT_INTERFACE, UAC_SET_CUR) and len(data) == 1:
+                    self.mute = bool(data[0])
+                    return b""
+                if request == (CLASS_IN_INTERFACE, UAC_GET_CUR):
+                    return bytes([int(self.mute)])
+            if unit == 2 and selector == 2:  # Feature Unit: Volume
+                if request == (CLASS_OUT_INTERFACE, UAC_SET_CUR) and len(data) == 2:
+                    self.volume = int(struct.unpack("<h", data)[0])
+                    return b""
+                if request == (CLASS_IN_INTERFACE, UAC_GET_CUR):
+                    return struct.pack("<h", self.volume)
+                if request == (CLASS_IN_INTERFACE, UAC_GET_MIN):
+                    return struct.pack("<h", -12800)
+                if request == (CLASS_IN_INTERFACE, UAC_GET_MAX):
+                    return struct.pack("<h", 0)
+                if request == (CLASS_IN_INTERFACE, UAC_GET_RES):
+                    return struct.pack("<h", 256)
+            return None
+        if setup.recipient == ch9.RECIP_ENDPOINT and (setup.index & 0x8F) in (
+            self.AUDIO_OUT,
+            self.AUDIO_IN,
+        ):
+            if setup.value == 0x0100:  # Sampling Frequency Control
+                if request == (CLASS_OUT_ENDPOINT, UAC_SET_CUR) and len(data) == 3:
+                    rate = int.from_bytes(data, "little")
+                    if rate == 0:
+                        return None
+                    self.sample_rate = rate
+                    return b""
+                if request == (CLASS_IN_ENDPOINT, UAC_GET_CUR):
+                    return self.sample_rate.to_bytes(3, "little")
+            return None
+        if setup.recipient == ch9.RECIP_INTERFACE and setup.index == self.HID_IF:
+            if request == (CLASS_IN_INTERFACE, HID_GET_REPORT):
+                if setup.value >> 8 == REPORT_INPUT:
+                    return self.hid_report
+                return None
+            if request == (CLASS_OUT_INTERFACE, HID_SET_IDLE):
+                self.hid_idle = setup.value >> 8
+                return b""
+            if request == (CLASS_IN_INTERFACE, HID_GET_IDLE):
+                return bytes([self.hid_idle])
+        return None
+
+    def on_reset(self) -> None:
+        self.mute = False
+        self.volume = -512
+        self.sample_rate = 48000
+        self.hid_idle = 0
+        self.synch_frame = 0x0123
+        self._in_errors.clear()
+        self._out_errors.clear()
+
+
+class ZeroBandwidthIsoDevice(_SimDevice):
+    """Full-speed ISO device whose alt 0 declares explicit wMaxPacketSize=0 EPs.
+
+    Exercises USB 2.0 §5.6.3 zero-bandwidth alternate settings: the proxy
+    parses alt 0 without rejecting wMaxPacketSize 0 and skips ``ep_enable``
+    until the host switches to alt 1.
+    """
+
+    AUDIO_OUT: ClassVar[int] = 0x01
+    AUDIO_IN: ClassVar[int] = 0x82
+
+    def __init__(self) -> None:
+        self.out_frames: list[bytes] = []
+        idle = _interface(
+            0,
+            0x01,
+            [
+                _audio_endpoint(self.AUDIO_OUT, ISO_ADAPTIVE, 0, 1),
+                _audio_endpoint(self.AUDIO_IN, ISO_ASYNC, 0, 1),
+            ],
+            subclass=0x02,
+            alternate=0,
+        )
+        active = _interface(
+            0,
+            0x01,
+            [
+                _audio_endpoint(self.AUDIO_OUT, ISO_ADAPTIVE, 192, 1),
+                _audio_endpoint(self.AUDIO_IN, ISO_ASYNC, 96, 1),
+            ],
+            subclass=0x02,
+            alternate=1,
+        )
+        super().__init__(
+            _Spec(
+                speed=Speed.FULL,
+                product_id=0x000E,
+                product="Simulated zero-bandwidth ISO",
+                configuration=_config(idle, active, count=1),
+            )
+        )
+
+    def emit_audio(self, data: bytes) -> bool:
+        with self.locked():
+            return self._queue(self.AUDIO_IN, data)
+
+    def on_out(self, address: int, packet: bytes) -> Verdict:
+        if address == self.AUDIO_OUT:
+            self.out_frames.append(bytes(packet))
+        return Verdict.ACCEPT
+
+
 # --- rejection fixtures ------------------------------------------------------
 
 
@@ -1215,28 +1618,6 @@ class HubDevice(_SimDevice):
                 bcd_usb=0x0110,
                 device_class=(ch9.CLASS_HUB, 0, 0),
                 configuration=_config(body, count=1, attributes=0xE0),
-            )
-        )
-
-
-class IsoAudioDevice(_SimDevice):
-    """Rejection fixture: full-speed isochronous OUT streaming; a model only."""
-
-    def __init__(self) -> None:
-        idle = _interface(0, 0x01, [], subclass=0x02)
-        streaming = _interface(
-            0,
-            0x01,
-            [build.endpoint(0x01, ISO_ADAPTIVE, 192, 1)],
-            subclass=0x02,
-            alternate=1,
-        )
-        super().__init__(
-            _Spec(
-                speed=Speed.FULL,
-                product_id=0x000B,
-                product="Simulated isochronous audio",
-                configuration=_config(idle, streaming, count=1),
             )
         )
 
@@ -1300,5 +1681,6 @@ ALL_DEVICES: dict[str, Callable[[], DeviceModel]] = {
     "loopback": Loopback,
     "stalling": StallingDevice,
     "disconnecting": DisconnectingDevice,
+    "iso_audio": IsoAudioDevice,
 }
 """Factories for the functional models, keyed by a short name."""

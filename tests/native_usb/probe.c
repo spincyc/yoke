@@ -76,12 +76,13 @@ static void show_presentation(void)
 
 static void cmd_build(char *args)
 {
-    unsigned speed, power, ep0, in, out, num, prefetch;
-    if (sscanf(args, "%u %u %u %u %u %u %u", &speed, &power, &ep0, &in, &out, &num, &prefetch) != 7) {
+    unsigned speed, power, ep0, in, out, num, prefetch, iso = 1;
+    int got = sscanf(args, "%u %u %u %u %u %u %u %u", &speed, &power, &ep0, &in, &out, &num, &prefetch, &iso);
+    if (got < 7) {
         puts("fail -2 usage");
         return;
     }
-    yusb_budget_t budget = {(uint8_t)in, (uint8_t)out, (uint8_t)num};
+    yusb_budget_t budget = {(uint8_t)in, (uint8_t)out, (uint8_t)num, iso != 0};
     yusb_builder_init(&builder, &pres, speed, power, ep0, &budget);
     builder.prefetch_os = prefetch;
     yusb_setup_t req;
@@ -109,9 +110,10 @@ static void cmd_build(char *args)
 
 static void cmd_decide(char *args)
 {
-    unsigned cfg, mask, halted, cache;
+    unsigned cfg, mask, halted, cache, iso = 1;
     char alts[200], setuphex[40];
-    if (sscanf(args, "%u %u %199s %u %u %39s", &cfg, &mask, alts, &halted, &cache, setuphex) != 6) {
+    int got = sscanf(args, "%u %u %199s %u %u %39s %u", &cfg, &mask, alts, &halted, &cache, setuphex, &iso);
+    if (got < 6) {
         puts("usage");
         return;
     }
@@ -126,6 +128,7 @@ static void cmd_decide(char *args)
     yusb_policy_t policy;
     yusb_policy_defaults(&policy);
     policy.descriptor_cache = cache;
+    policy.budget.iso = iso != 0;
     yusb_decision_t d;
     yusb_decide(&s, &pres, &state, &policy, &d);
     static const char *const kinds[] = {"reply", "ack", "stall", "forward", "setconf", "setif", "halt"};

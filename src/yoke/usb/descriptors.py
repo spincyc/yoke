@@ -219,7 +219,9 @@ def parse_configuration(raw: bytes) -> Configuration:
                 bytes(body),
             )
             mult = (endpoint.max_packet >> 11) & 3
-            if endpoint.packet_size == 0:
+            if endpoint.packet_size == 0 and (
+                endpoint.transfer_type != ch9.XFER_ISOC or mult
+            ):
                 raise DescriptorError(f"endpoint {address:#04x} has wMaxPacketSize 0")
             if endpoint.packet_size > 1024:
                 raise DescriptorError(
@@ -280,11 +282,14 @@ class UdcBudget:
     max_in: int = 7
     max_out: int = 7
     max_number: int = 15
+    iso: bool = True
 
     def __post_init__(self) -> None:
         for value in (self.max_in, self.max_out, self.max_number):
             if type(value) is not int or not 0 <= value <= 15:
                 raise ValueError("UDC endpoint budget values must be 0..15")
+        if type(self.iso) is not bool:
+            raise ValueError("UDC endpoint budget iso must be a bool")
 
 
 def check_speed(speed: int) -> None:
@@ -320,10 +325,21 @@ def check_supported(
                 for endpoint in alt.endpoints:
                     kind = endpoint.transfer_type
                     if kind == ch9.XFER_ISOC:
-                        raise UnsupportedError(
-                            f"isochronous endpoint {endpoint.address:#04x} "
-                            f"(interface {number}) is unsupported"
-                        )
+                        if not budget.iso:
+                            raise UnsupportedError(
+                                f"isochronous endpoint {endpoint.address:#04x} "
+                                f"(interface {number}) is unsupported"
+                            )
+                        if speed == Speed.LOW:
+                            raise UnsupportedError(
+                                "low-speed isochronous endpoints are invalid"
+                            )
+                        if speed == Speed.FULL and endpoint.packet_size > 1023:
+                            raise UnsupportedError(
+                                f"full-speed isochronous endpoint "
+                                f"{endpoint.address:#04x} wMaxPacketSize "
+                                f"{endpoint.packet_size} exceeds 1023"
+                            )
                     if kind == ch9.XFER_CONTROL:
                         raise UnsupportedError(
                             f"extra control endpoint {endpoint.address:#04x} "

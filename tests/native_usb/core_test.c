@@ -158,6 +158,9 @@ static void collect(yusb_proxy_t *p)
         yusb_usbip_hdr_t h;
         if (yusb_usbip_decode(sx.stream + pos, &h)) { failures++; return; }
         size_t need = 48 + (h.command == YUSB_CMD_SUBMIT && !h.direction ? h.length : 0);
+        if (h.command == YUSB_CMD_SUBMIT && h.number_of_packets != YUSB_NON_ISO_PACKETS &&
+            h.number_of_packets > 0 && h.number_of_packets <= YUSB_MAX_ISO_PACKETS)
+            need += (size_t)h.number_of_packets * YUSB_ISO_DESC_SIZE;
         if (sx.have - pos < need) break;
         cmd_t c = {h.seqnum, h.length, h.unlink_seqnum, h.direction == 1,
                    h.command == YUSB_CMD_UNLINK, {0}, h.ep};
@@ -920,6 +923,7 @@ static void test_raw_gadget_abi(void)
     CHECK(rg_pack_init(init, "dwc3-gadget", "fcc00000.usb", 3) == 0 && init[256] == 3);
     CHECK(rg_pack_init(init, "", "x", 3) < 0);
     CHECK(rg_result(-4) == YUSB_GADGET_INTERRUPTED && rg_result(-32) == YUSB_GADGET_HALT_CLEARED);
+    CHECK(rg_result(-18) == YUSB_GADGET_ISO_MISSED);
     CHECK(rg_result(-108) == YUSB_GADGET_SHUTDOWN && rg_result(-19) == YUSB_GADGET_SHUTDOWN);
     CHECK(rg_result(-5) == YUSB_GADGET_ERROR && rg_result(512) == 512);
     /* Gadget name inference from the UDC's platform driver (sysfs symlink). */
@@ -960,7 +964,7 @@ static void test_footprints(void)
     policy.max_transfer = 4096;
     policy.in_depth_bulk = policy.in_depth_interrupt = 2;
     policy.bot_in_slots = 2;
-    policy.budget = (yusb_budget_t){4, 4, 6};
+    policy.budget = (yusb_budget_t){4, 4, 6, false};
     f = yusb_proxy_footprint(&policy, NULL);
     CHECK(f.create < 60 * 1024);
     /* A forwarded request longer than ep0_max is STALLed locally. */
@@ -1412,6 +1416,130 @@ static void test_interface_enable_cleanup_and_bots_reset(void)
     yusb_proxy_destroy(p);
 }
 
+static void reply_iso(yusb_proxy_t *p, uint32_t seq, int32_t hdr_status, int32_t pkt_status,
+                      const uint8_t *data, uint32_t len, uint64_t now)
+{
+    uint8_t raw[48], d[YUSB_ISO_DESC_SIZE];
+    yusb_usbip_hdr_t h = yusb_ret_submit_iso(seq, hdr_status, len, 1,
+                                             (hdr_status || pkt_status) ? 1 : 0);
+    yusb_usbip_encode(&h, raw);
+    yusb_iso_desc_t desc = {0, len, len, pkt_status};
+    yusb_iso_desc_encode(&desc, d);
+    feed(p, raw, 48, now);
+    if (data && len) feed(p, data, len, now);
+    feed(p, d, sizeof(d), now);
+}
+
+static void test_isochronous_core(void)
+{
+    /* USB 2.0 §9.6.6 exponential interval for both FS and HS ISO. */
+    CHECK(yusb_urb_interval(YUSB_SPEED_FULL, YUSB_XFER_ISOC, 1) == 1);
+    CHECK(yusb_urb_interval(YUSB_SPEED_FULL, YUSB_XFER_ISOC, 4) == 8);
+    CHECK(yusb_urb_interval(YUSB_SPEED_HIGH, YUSB_XFER_ISOC, 4) == 8);
+    CHECK(yusb_urb_interval(YUSB_SPEED_FULL, YUSB_XFER_INT, 4) == 4);
+
+    /* IsoPacketDesc round-trip. */
+    uint8_t idesc_raw[YUSB_ISO_DESC_SIZE];
+    yusb_iso_desc_t id_in = {12, 192, 180, -YUSB_EXDEV}, id_out;
+    yusb_iso_desc_encode(&id_in, idesc_raw);
+    yusb_iso_desc_decode(idesc_raw, &id_out);
+    CHECK(id_out.offset == 12 && id_out.length == 192 && id_out.actual_length == 180 &&
+          id_out.status == -YUSB_EXDEV);
+
+    /* Config: iface 0 alt 0 has a zero-bandwidth ISO EP (wMaxPacketSize=0);
+     * alt 1 has active ISO IN 0x81 (96B) and ISO OUT 0x02 (192B). */
+    static const uint8_t iso_cfg[48] = {
+        9, 2, 48, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 0x01, 0x02, 0x00, 0,
+        7, 5, 0x81, 0x01, 0x00, 0x00, 1,           /* zero-bandwidth ISO alt 0 */
+        9, 4, 0, 1, 2, 0x01, 0x02, 0x00, 0,
+        7, 5, 0x81, 0x05, 96, 0x00, 1,             /* active ISO IN 96B */
+        7, 5, 0x02, 0x05, 192, 0x00, 1,            /* active ISO OUT 192B */
+    };
+    yusb_policy_t policy;
+    yusb_policy_defaults(&policy);
+    policy.in_depth_iso = 2;
+    policy.out_window_iso = 2;
+    yusb_gadget_ops_t ops = scripted_ops(NULL);
+    uint64_t now = 1000;
+    yusb_proxy_t *p = presenting_cfg(&policy, &ops, iso_cfg, now);
+    /* Zero-bandwidth ISO endpoint on alt 0 must not be enabled on UDC. */
+    CHECK(sx.enables == 0);
+    sx.n = 0;
+
+    /* Switch to alt 1: both ISO endpoints enable, 2 ISO IN URBs submitted, OUT read starts. */
+    uint8_t setif1[8] = {0x01, YUSB_REQ_SET_INTERFACE, 1, 0, 0, 0, 0, 0};
+    yusb_proxy_event(p, YUSB_EV_CONTROL, setif1, now);
+    collect(p);
+    cmd_t c_if = take_cmd();
+    reply(p, c_if.seq, 0, NULL, 0, now);
+    sx.ep0_busy = false;
+    yusb_proxy_ep0_done(p, 0, now);
+    collect(p);
+    CHECK(sx.enables == 2);
+    CHECK(sx.n == 2 && sx.cmds[0].in && sx.cmds[0].ep == 1 && sx.cmds[0].length == 96);
+    CHECK(sx.ep_busy[2]);
+
+    /* Transient -EXDEV (ISO_MISSED) on OUT read recovers without faulting or halting. */
+    sx.ep_busy[2] = false;
+    yusb_proxy_ep_done(p, 2, YUSB_GADGET_ISO_MISSED, now);
+    collect(p);
+    CHECK(sx.ep_busy[2] && sx.halts == 0);
+    CHECK(yusb_proxy_counters(p)->transaction_errors == 1);
+
+    /* Good OUT frame submits with trailing ISO desc; remote ISO packet error drops cleanly. */
+    memset(sx.rd[2], 0x5a, 192);
+    sx.ep_busy[2] = false;
+    yusb_proxy_ep_done(p, 2, 192, now);
+    collect(p);
+    cmd_t in0 = take_cmd(), in1 = take_cmd(), out0 = take_cmd();
+    CHECK(!out0.in && out0.ep == 2 && out0.length == 192);
+    reply_iso(p, out0.seq, 0, -YUSB_EXDEV, NULL, 0, now);
+    collect(p);
+    CHECK(sx.halts == 0 && yusb_proxy_counters(p)->transaction_errors == 2);
+
+    /* Good ISO IN completes -> writes to gadget -> transient ISO_MISSED on write recovers. */
+    uint8_t pcm[96];
+    memset(pcm, 0x33, sizeof(pcm));
+    reply_iso(p, in0.seq, 0, 0, pcm, sizeof(pcm), now);
+    collect(p);
+    CHECK(sx.ep_busy[17]);
+    sx.ep_busy[17] = false;
+    yusb_proxy_ep_done(p, 17, YUSB_GADGET_ISO_MISSED, now);
+    collect(p);
+    CHECK(sx.halts == 0 && yusb_proxy_counters(p)->transaction_errors == 3);
+
+    /* Switch back to alt 0 -> unlinks in-flight ISO IN URBs, then deliver late tombstoned ISO RET_SUBMIT! */
+    uint8_t setif0[8] = {0x01, YUSB_REQ_SET_INTERFACE, 0, 0, 0, 0, 0, 0};
+    yusb_proxy_event(p, YUSB_EV_CONTROL, setif0, now);
+    collect(p);
+    if (sx.ep_busy[2]) {
+        sx.ep_busy[2] = false;
+        yusb_proxy_ep_done(p, 2, YUSB_GADGET_INTERRUPTED, now);
+        collect(p);
+    }
+    uint32_t unlinked_iso_seq = in1.seq;
+    while (sx.n) {
+        cmd_t u = take_cmd();
+        if (u.unlink) {
+            unlinked_iso_seq = u.victim;
+            unlink_reply(p, u.seq, -YUSB_ECONNRESET, now);
+            collect(p);
+        } else if (u.ep == 0) {
+            /* SET_INTERFACE(0, 0) control URB */
+            reply(p, u.seq, 0, NULL, 0, now);
+            collect(p);
+        }
+    }
+    /* Late tombstoned ISO RET_SUBMIT (payload + 16B iso_desc) must be discarded cleanly! */
+    reply_iso(p, unlinked_iso_seq, 0, 0, pcm, sizeof(pcm), now);
+    CHECK(yusb_proxy_phase(p) == YUSB_PHASE_PRESENTING);
+    CHECK(yusb_proxy_counters(p)->late_ret_submits >= 1);
+
+    yusb_proxy_stop(p, now);
+    yusb_proxy_destroy(p);
+}
+
 int main(void)
 {
     test_fence();
@@ -1437,6 +1565,7 @@ int main(void)
     test_expired_gate_and_stop_deadlines_are_not_rearmed();
     test_out_pump_halt_cleared_resets_slot_and_read_size();
     test_interface_enable_cleanup_and_bots_reset();
+    test_isochronous_core();
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;

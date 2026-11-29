@@ -18,13 +18,14 @@ def test_session_teardown_and_races() -> None:
         *library_sources(),
         USB / "linux" / "rawgadget.c",
         USB / "linux" / "session.c",
+        USB / "linux" / "tls.c",
     ]
     binary = build(
         "session-test",
         sources,
         std="gnu11",
         sanitize=False,
-        extra=("-Wl,--wrap=sendmsg",),
+        extra=("-Wl,--wrap=sendmsg", "-lssl", "-lcrypto"),
     )
     result = subprocess.run(
         [str(binary)], capture_output=True, text=True, timeout=60, check=False

@@ -18,7 +18,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     char why[200];
     yusb_parse_device(data, size, &dev, why, sizeof(why));
     if (!yusb_parse_config(data, size, &config, why, sizeof(why))) {
-        yusb_budget_t budget = {7, 7, 15};
+        yusb_budget_t budget = {7, 7, 15, true};
         yusb_check_supported(&dev, &config, 1, YUSB_SPEED_HIGH, &budget, why, sizeof(why));
         uint8_t copy[4096];
         size_t n = size < sizeof(copy) ? size : sizeof(copy);
@@ -27,7 +27,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         yusb_rewrite_bos(copy, n);
     }
     if (size < 2) return 0;
-    yusb_budget_t budget = {7, 7, 15};
+    yusb_budget_t budget = {7, 7, 15, (data[1] & 2) != 0};
     yusb_builder_init(&builder, &pres, 1 + data[0] % 3, 500, 64, &budget);
     builder.prefetch_os = data[1] & 1;
     size_t pos = 2;

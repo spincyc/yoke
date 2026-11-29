@@ -16,6 +16,7 @@ from tests.usbsim import build
 from tests.usbsim.device import DeviceModel
 from tests.usbsim.devices import (
     ALL_DEVICES,
+    AUDIO_HID_REPORT_DESCRIPTOR,
     KEYBOARD_REPORT_DESCRIPTOR,
     MOUSE_REPORT_DESCRIPTOR,
     RECOVERED,
@@ -33,6 +34,7 @@ from tests.usbsim.devices import (
     MassStorage,
     StallingDevice,
     SuperSpeedDevice,
+    ZeroBandwidthIsoDevice,
 )
 from yoke.usb import ch9
 from yoke.usb.ch9 import Setup, Speed
@@ -44,15 +46,18 @@ from yoke.usb.descriptors import (
     parse_configuration,
     parse_device,
 )
-from yoke.usb.usbip import EPIPE, ESHUTDOWN
+from yoke.usb.usbip import EPIPE, EPROTO, ESHUTDOWN, EXDEV
 
 Result = tuple[int, int, bytes]
 Factory = Callable[[], DeviceModel]
 
-FUNCTIONAL: dict[str, Factory] = {**ALL_DEVICES, "full_speed_only": FullSpeedOnly}
+FUNCTIONAL: dict[str, Factory] = {
+    **ALL_DEVICES,
+    "full_speed_only": FullSpeedOnly,
+    "zero_bandwidth_iso": ZeroBandwidthIsoDevice,
+}
 REJECTED: dict[str, Factory] = {
     "hub": HubDevice,
-    "iso_audio": IsoAudioDevice,
     "many_endpoints": ManyEndpointsDevice,
     "super_speed": SuperSpeedDevice,
 }
@@ -105,7 +110,7 @@ def pattern(length: int) -> bytes:
 # --- descriptors and support checks -------------------------------------------
 
 
-def test_registry_names_the_eight_functional_models() -> None:
+def test_registry_names_the_functional_models() -> None:
     assert set(ALL_DEVICES) == {
         "keyboard",
         "mouse",
@@ -115,8 +120,9 @@ def test_registry_names_the_eight_functional_models() -> None:
         "loopback",
         "stalling",
         "disconnecting",
+        "iso_audio",
     }
-    assert ESHUTDOWN == 108 and EPIPE == 32
+    assert ESHUTDOWN == 108 and EPIPE == 32 and EXDEV == 18 and EPROTO == 71
 
 
 def test_product_ids_are_distinct_under_the_test_vid() -> None:
@@ -192,7 +198,6 @@ def test_functional_models_are_supported(name: str) -> None:
     ("name", "reason"),
     [
         ("hub", "hub"),
-        ("iso_audio", "isochronous"),
         ("many_endpoints", "UDC budget"),
         ("super_speed", "super-speed"),
     ],
@@ -200,6 +205,15 @@ def test_functional_models_are_supported(name: str) -> None:
 def test_rejection_fixtures_are_unsupported(name: str, reason: str) -> None:
     with pytest.raises(UnsupportedError, match=reason):
         check(REJECTED[name]())
+
+
+def test_iso_audio_rejected_when_budget_disables_iso() -> None:
+    for factory in (IsoAudioDevice, ZeroBandwidthIsoDevice):
+        model = factory()
+        device = parse_device(model.device_descriptor)
+        configs = [parse_configuration(raw) for raw in model.config_descriptors]
+        with pytest.raises(UnsupportedError, match="isochronous"):
+            check_supported(device, configs, model.speed, UdcBudget(iso=False))
 
 
 # --- HID -----------------------------------------------------------------------
@@ -717,3 +731,106 @@ def test_disconnect_fires_mid_transfer() -> None:
     assert write(device, 0x02, b"more") == [(0, 4, b"")]
     with pytest.raises(ValueError):
         device.arm_disconnect(0)
+
+
+# --- USB Audio + HID (isochronous) -------------------------------------------
+
+
+def test_iso_audio_descriptors_uac_and_streaming() -> None:
+    audio = IsoAudioDevice()
+    assert audio.speed == Speed.FULL
+    config = parse_configuration(audio.config_descriptors[0])
+    assert set(config.interfaces) == {0, 1, 2, 3}
+    ac = config.alt(0, 0)
+    out0, out1 = config.alt(1, 0), config.alt(1, 1)
+    in0, in1 = config.alt(2, 0), config.alt(2, 1)
+    hid = config.alt(3, 0)
+    assert ac is not None and out0 is not None and out1 is not None
+    assert in0 is not None and in1 is not None and hid is not None
+    assert out0.endpoints == () and in0.endpoints == ()
+    assert len(out1.endpoints) == 1 and len(in1.endpoints) == 1
+    out_ep, in_ep = out1.endpoints[0], in1.endpoints[0]
+    assert (out_ep.address, out_ep.packet_size, len(out_ep.raw)) == (0x01, 192, 9)
+    assert (in_ep.address, in_ep.packet_size, len(in_ep.raw)) == (0x82, 96, 9)
+    assert (
+        out_ep.transfer_type == ch9.XFER_ISOC and in_ep.transfer_type == ch9.XFER_ISOC
+    )
+    assert hid.hid_report_lengths == (len(AUDIO_HID_REPORT_DESCRIPTOR),)
+    assert hid.endpoints[0].address == 0x83
+
+    # UAC1 Feature Unit Mute + Volume and Endpoint Sampling Frequency controls.
+    assert audio.control(Setup(0xA1, 0x81, 0x0100, 0x0200, 1)) == b"\x00"
+    assert audio.control(Setup(0x21, 0x01, 0x0100, 0x0200, 1), b"\x01") == b""
+    assert audio.control(Setup(0xA1, 0x81, 0x0100, 0x0200, 1)) == b"\x01"
+    assert (
+        audio.control(Setup(0x21, 0x01, 0x0200, 0x0200, 2), struct.pack("<h", -1024))
+        == b""
+    )
+    assert audio.control(Setup(0xA1, 0x81, 0x0200, 0x0200, 2)) == struct.pack(
+        "<h", -1024
+    )
+    assert audio.control(Setup(0xA1, 0x82, 0x0200, 0x0200, 2)) == struct.pack(
+        "<h", -12800
+    )
+    assert audio.control(Setup(0xA1, 0x83, 0x0200, 0x0200, 2)) == struct.pack("<h", 0)
+    assert audio.control(Setup(0xA1, 0x84, 0x0200, 0x0200, 2)) == struct.pack("<h", 256)
+    assert (
+        audio.control(Setup(0x22, 0x01, 0x0100, 0x01, 3), (44100).to_bytes(3, "little"))
+        == b""
+    )
+    assert audio.control(Setup(0xA2, 0x81, 0x0100, 0x01, 3)) == (44100).to_bytes(
+        3, "little"
+    )
+
+    # SYNCH_FRAME STALLs on alt 0 (endpoint inactive), succeeds on alt 1.
+    assert audio.control(Setup(0x82, ch9.SYNCH_FRAME, 0, 0x01, 2)) is None
+    assert audio.set_interface(1, 1) and audio.set_interface(2, 1)
+    assert audio.control(Setup(0x82, ch9.SYNCH_FRAME, 0, 0x01, 2)) == struct.pack(
+        "<H", 0x0123
+    )
+    assert audio.control(Setup(0x82, ch9.SYNCH_FRAME, 0, 0x82, 2)) == struct.pack(
+        "<H", 0x0123
+    )
+
+    # ISO OUT buffering, ISO IN streaming, HID reports and fault injection.
+    frame_out = pattern(192)
+    assert write(audio, 0x01, frame_out) == [(0, 192, b"")]
+    assert audio.out_frames == [frame_out]
+    frame_in = audio.next_in_frame()
+    assert audio.emit_audio(frame_in)
+    assert read(audio, 0x82, 96) == [(0, 96, frame_in)]
+    assert audio.emit_hid(bytes([0x01, 0, 0, 0, 0, 0, 0, 0]))
+    assert read(audio, 0x83, 8) == [(0, 8, bytes([0x01, 0, 0, 0, 0, 0, 0, 0]))]
+
+    audio.inject_in_error(-EXDEV)
+    assert read(audio, 0x82, 96) == [(-EXDEV, 0, b"")]
+    audio.inject_out_error(-EPROTO)
+    assert write(audio, 0x01, frame_out) == [(-EPROTO, 0, b"")]
+
+    auto = IsoAudioDevice(auto_stream=True)
+    assert auto.set_interface(2, 1)
+    first = read(auto, 0x82, 96)
+    second = read(auto, 0x82, 96)
+    assert len(first) == 1 and first[0][:2] == (0, 96)
+    assert len(second) == 1 and second[0][:2] == (0, 96)
+    assert first[0][2] != second[0][2]
+
+
+def test_zero_bandwidth_iso_device_switches_alt_settings() -> None:
+    device = ZeroBandwidthIsoDevice()
+    config = parse_configuration(device.config_descriptors[0])
+    alt0, alt1 = config.alt(0, 0), config.alt(0, 1)
+    assert alt0 is not None and alt1 is not None
+    assert [(e.address, e.packet_size) for e in alt0.endpoints] == [
+        (0x01, 0),
+        (0x82, 0),
+    ]
+    assert [(e.address, e.packet_size) for e in alt1.endpoints] == [
+        (0x01, 192),
+        (0x82, 96),
+    ]
+    assert device.set_interface(0, 1)
+    assert write(device, 0x01, pattern(192)) == [(0, 192, b"")]
+    assert device.out_frames == [pattern(192)]
+    assert device.emit_audio(pattern(96))
+    assert read(device, 0x82, 96) == [(0, 96, pattern(96))]
