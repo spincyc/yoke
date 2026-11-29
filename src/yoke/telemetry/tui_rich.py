@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING
 
+from yoke import __version__
 from yoke.control import drop_summary, render_inspect_text
 from yoke.telemetry.collector import DebugContext
 from yoke.telemetry.model import DeviceSnapshot, Snapshot
@@ -695,11 +696,19 @@ def _put_right(
     return start
 
 
+def _version_tag(snapshot: Snapshot) -> str:
+    raw = snapshot.version or __version__
+    return f"v{_safe(raw)}"
+
+
 def _header_bar(canvas: _RichCanvas, snapshot: Snapshot, state: ViewState) -> None:
     canvas.fill_row(0, "bar_bg")
     w = canvas.width
+    ver = _version_tag(snapshot)
     col = 0
     col += canvas.put_raw(col, 0, " YOKE ", "brand_pill")
+    if w >= 56:
+        col += canvas.put_raw(col, 0, f" {ver}", "bar_muted")
     if w >= 76:
         sep = "▸" if canvas.unicode_box else "/"
         col += canvas.put_raw(col, 0, f" {sep} ", "bar_key")
@@ -1814,6 +1823,7 @@ def _help_rich(canvas: _RichCanvas, state: ViewState) -> None:
         else f"Mode: READ-ONLY ({state.readonly_reason or 'writes disabled'})"
     )
     notes = (
+        f"Version: Yoke v{_safe(__version__)}",
         "Host graphs describe the COLLECTOR HOST.",
         "NIC bytes differ from YWP CONTROL bytes.",
         "Active backend state does not prove media.",
@@ -1822,6 +1832,7 @@ def _help_rich(canvas: _RichCanvas, state: ViewState) -> None:
     width = min(canvas.width, 68)
     height = min(canvas.height, total_lines + 2)
     x, y = (canvas.width - width) // 2, (canvas.height - height) // 2
+    dot = "·" if canvas.unicode_box else "/"
     canvas.box(
         x,
         y,
@@ -1830,7 +1841,7 @@ def _help_rich(canvas: _RichCanvas, state: ViewState) -> None:
         "KEYS / OBSERVATION SCOPE",
         border_style="modal_border",
         title_style="modal_title",
-        right_title="Esc or ? to close",
+        right_title=f"v{_safe(__version__)} {dot} Esc/? close",
         right_style="muted",
     )
     inner = width - 4
@@ -2138,7 +2149,9 @@ def render_rich(
     """Return an exact-size styled btop-inspired frame without mutating state."""
     canvas = _RichCanvas(width, height, unicode_box=unicode_box)
     if width < 40 or height < 12:
-        canvas.put_raw(0, 0, "YOKE / terminal too small", "warn_title")
+        canvas.put_raw(
+            0, 0, f"YOKE {_version_tag(snapshot)} / terminal too small", "warn_title"
+        )
         canvas.put_raw(0, 1, "Use at least 40 columns x 12 rows", "muted")
         canvas.put_raw(0, 2, "q quit / resize to continue", "soft")
         return canvas.to_rows()

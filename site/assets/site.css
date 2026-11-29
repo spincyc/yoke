@@ -62,8 +62,9 @@ figure { margin:0; }
 
 /* The product and documentation share one identity, with different measures. */
 .site-header { max-width:var(--max); min-height:100px; margin:0 auto; padding:22px var(--gutter); display:flex; align-items:center; gap:38px; }
-.brand { display:flex; align-items:center; flex-shrink:0; text-decoration:none; color:var(--ink); }
+.brand { display:flex; align-items:center; gap:9px; flex-shrink:0; min-width:0; text-decoration:none; color:var(--ink); }
 .brand img { display:block; width:119px; height:32px; }
+.brand-version { font-family:var(--mono); font-size:11px; font-weight:600; line-height:1; color:var(--accent-ink); background:var(--accent); border-radius:4px; padding:4px 6px; white-space:nowrap; }
 .primary-navigation { display:flex; align-items:center; gap:30px; margin-left:26px; }
 .primary-navigation a { color:var(--muted); font-size:14px; font-weight:550; text-decoration:none; white-space:nowrap; padding:8px 0; }
 .primary-navigation a:hover,.primary-navigation a[aria-current=page] { color:var(--ink); }

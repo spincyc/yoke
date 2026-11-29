@@ -125,7 +125,7 @@ Explicit `yoke metrics` invocation creates these HTTP routes:
 | Route | Representation |
 | --- | --- |
 | `/metrics` | Prometheus text 0.0.4, UTF-8, `HELP`/`TYPE`, cumulative counters and gauges |
-| `/v1/snapshot` | JSON with `schema_version: 1`, `uptime_seconds`, `authentication`, `devices`, `observer`, and nullable `host` |
+| `/v1/snapshot` | JSON with `schema_version: 1`, `version`, `uptime_seconds`, `authentication`, `devices`, `observer`, and nullable `host` |
 
 Both responses are serialized together once per sample and served from an
 immutable cache. Scraping performs no host reads, device queries or event
@@ -149,6 +149,7 @@ follows the operating system's resolver policy.
 | `yoke_device_control_bytes_total{node_id}` | Bytes in those control datagrams, not media |
 | `yoke_device_events_total{node_id,event}` | Observed events with fixed vocabulary and an `other` bucket |
 | `yoke_observer_datagrams_total{verdict}` | Aggregate accepted/rejected observation counters |
+| `yoke_observer_info{version}` | Yoke software version of this telemetry observer |
 | `yoke_observer_uptime_seconds` | This collection process's elapsed time |
 | `yoke_host_*` | Available collector-host CPU, memory, NIC and temperature measurements |
 

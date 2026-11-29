@@ -273,3 +273,21 @@ def test_host_labels_are_bounded_and_unique(field: str) -> None:
     body["host"][field] = deepcopy(body["host"][field]) * 65
     with pytest.raises(ValueError):
         Snapshot.from_body(body)
+
+
+def test_version_round_trips_and_older_snapshots_omit_it() -> None:
+    from yoke import __version__
+
+    initial = sample()
+    assert initial.version == __version__
+    body = initial.to_body()
+    assert body["version"] == __version__
+    assert Snapshot.from_body(body) == initial
+    del body["version"]
+    parsed_old = Snapshot.from_body(body)
+    assert parsed_old.version is None
+    assert parsed_old == replace(initial, version=None)
+    assert "version" not in parsed_old.to_body()
+    body["version"] = "x" * 65
+    with pytest.raises(ValueError, match="version"):
+        Snapshot.from_body(body)

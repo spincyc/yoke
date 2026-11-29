@@ -733,3 +733,37 @@ def test_rich_theme_modes_and_interactive_styled_screen(
         render_rich(demo_snapshot(12), width=100, height=28, state=ViewState())
     )
     assert "\x1b[" in ansi and "\x1b[0m" in ansi
+
+
+def test_tui_displays_sanitized_version_in_plain_and_rich_views() -> None:
+    from yoke import __version__
+
+    snapshot = demo_snapshot(10)
+    state = ViewState()
+    state.observe(snapshot)
+
+    plain = render(snapshot, width=100, height=24, state=state)
+    assert f"Yoke v{__version__}" in plain[0]
+
+    rich_rows = render_rich(snapshot, width=100, height=24, state=state)
+    rich_header = "".join(text for text, _ in rich_rows[0])
+    assert f"v{__version__}" in rich_header
+
+    help_state = ViewState(show_help=True)
+    help_plain = "\n".join(render(snapshot, width=80, height=24, state=help_state))
+    assert f"Yoke v{__version__}" in help_plain
+    help_rich = "\n".join(
+        "".join(t for t, _ in row)
+        for row in render_rich(snapshot, width=80, height=24, state=help_state)
+    )
+    assert f"v{__version__}" in help_rich
+
+    untrusted = replace(snapshot, version="9.9\x1b[31m\n")
+    plain_bad = render(untrusted, width=100, height=24, state=state)
+    assert "\x1b" not in plain_bad[0]
+    assert "v9.9?[31m?" in plain_bad[0]
+    rich_bad = "".join(
+        t for t, _ in render_rich(untrusted, width=100, height=24, state=state)[0]
+    )
+    assert "\x1b" not in rich_bad
+    assert "v9.9?[31m?" in rich_bad

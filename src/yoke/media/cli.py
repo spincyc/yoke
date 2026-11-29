@@ -36,6 +36,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from yoke import __version__
 from yoke.media.assembly import (
     MAX_PATH_MTU,
     MIN_PATH_MTU,
@@ -495,6 +496,12 @@ def _fault_parent() -> argparse.ArgumentParser:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="yoke-media", description="synthetic reference media debug tools"
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     config_parent = _config_parent()
     fault_parent = _fault_parent()

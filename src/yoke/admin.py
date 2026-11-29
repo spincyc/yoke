@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import html
 import http.client
 import ipaddress
 import json
@@ -34,9 +35,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from yoke import __version__, statefile
 from yoke import config as config_mod
 from yoke import rename as rename_mod
-from yoke import statefile
 from yoke.net.notify import SystemdNotifier
 from yoke.update import (
     DIGEST,
@@ -65,6 +66,10 @@ CLIENT_TIMEOUT_SECONDS = 30.0
 CLIENT_UPLOAD_TIMEOUT_SECONDS = 300.0
 
 JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+HTML_CONTENT_TYPE = "text/html; charset=utf-8"
+HTML_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+)
 OCTET_CONTENT_TYPE = "application/octet-stream"
 
 _NONCE_RE = re.compile(r"[0-9a-fA-F]{16,64}\Z")
@@ -571,6 +576,7 @@ class _AdminBackend:
         payload: dict[str, Any] = {
             "schema_version": 1,
             "api_version": 1,
+            "yoke_version": __version__,
             "mode": mode,
             "authentication": auth_mode,
             "boot_id": self.cfg.boot_id,
@@ -728,6 +734,24 @@ class _AdminHandler(BaseHTTPRequestHandler):
         if status >= 400:
             with contextlib.suppress(OSError):
                 self.connection.shutdown(socket.SHUT_WR)
+
+    def _send_html(self, status: int, body: bytes) -> None:
+        self.close_connection = True
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(5.0)
+        self.send_response_only(status)
+        self.send_header("Date", self.date_time_string())
+        self.send_header("Content-Type", HTML_CONTENT_TYPE)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", HTML_CSP)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        with contextlib.suppress(OSError):
+            self.wfile.flush()
 
     def _parse_content_length(self, *, max_bytes: int, allow_zero: bool) -> int:
         if self.headers.get("Transfer-Encoding") is not None:
@@ -960,6 +984,11 @@ class _AdminHandler(BaseHTTPRequestHandler):
         def _run() -> None:
             self._parse_content_length(max_bytes=0, allow_zero=True)
             path, query = self._parse_request_target()
+            if path == "/" and not query:
+                self._send_html(
+                    200, render_admin_status_html(self._backend.status_payload())
+                )
+                return
             if path == "/v1/status" and not query:
                 self._send_json(200, self._backend.status_payload())
                 return
@@ -1975,6 +2004,8 @@ def format_admin_status_text(payload: dict[str, Any]) -> str:
     header = f"target: {target}" if isinstance(target, str) else "yoke-admin status"
     lines.append(header)
     lines.append(f"  hostname:   {payload.get('hostname', '?')}")
+    if payload.get("yoke_version"):
+        lines.append(f"  yoke:       {payload['yoke_version']}")
     lines.append(f"  mode:       {payload.get('mode', '?')}")
     lines.append(f"  auth:       {payload.get('authentication', '?')}")
     if payload.get("firmware_version"):
@@ -2049,3 +2080,165 @@ def format_flash_text(result: dict[str, Any]) -> str:
     if status in {"installed", "pending-reboot"}:
         return f"flash {target}: {status} ({result.get('bytes', 0)} bytes)"
     return f"flash {target}: {status} ({result.get('error', '')})"
+
+
+def render_admin_status_html(payload: dict[str, Any]) -> bytes:
+    """Render a strictly read-only, CSP-locked HTML status page for ``GET /``.
+
+    Every dynamic field is HTML-escaped; secrets and PSK bytes are never shown.
+    """
+
+    def esc(value: object) -> str:
+        return html.escape(str(value), quote=True)
+
+    hostname = esc(payload.get("hostname") or "yoke-endpoint")
+    yoke_ver = esc(payload.get("yoke_version") or __version__)
+    fw_ver_raw = payload.get("firmware_version")
+    fw_ver = esc(fw_ver_raw) if fw_ver_raw else "n/a"
+    mode = esc(payload.get("mode") or "unknown")
+    role = esc(payload.get("role") or "unprovisioned")
+    auth = esc(payload.get("authentication") or "unknown")
+    health = payload.get("health_confirmed")
+    health_label = (
+        "confirmed" if health is True else ("pending" if health is False else "n/a")
+    )
+    busy_label = (
+        esc(payload.get("operation") or "busy") if payload.get("busy") else "idle"
+    )
+
+    def row(label: str, value_html: str) -> str:
+        return f"<tr><th>{label}</th><td>{value_html}</td></tr>"
+
+    endpoint = payload.get("endpoint")
+    if isinstance(endpoint, dict):
+        if "error" in endpoint:
+            endpoint_rows = row("Status", f"Error: {esc(endpoint['error'])}")
+        else:
+            pairing = endpoint.get("pairing")
+            pair_text = "unpaired"
+            if isinstance(pairing, dict) and pairing.get("producer"):
+                pair_text = str(pairing["producer"])
+            role_kind = (
+                f"{esc(endpoint.get('role', '?'))} / {esc(endpoint.get('kind', '?'))}"
+            )
+            endpoint_rows = "".join(
+                [
+                    row("Node ID", f"<code>{esc(endpoint.get('node_id', '?'))}</code>"),
+                    row("Name", esc(endpoint.get("name", "?"))),
+                    row("Role / Kind", role_kind),
+                    row(
+                        "Interface",
+                        f"<code>{esc(endpoint.get('interface', '?'))}</code>",
+                    ),
+                    row("Pairing", f"<code>{esc(pair_text)}</code>"),
+                ]
+            )
+    else:
+        endpoint_rows = row("Status", "Not configured")
+
+    update_rows: list[str] = []
+    rauc = payload.get("rauc")
+    if isinstance(rauc, dict):
+        if "error" in rauc:
+            update_rows.append(row("RAUC", f"Error: {esc(rauc['error'])}"))
+        else:
+            booted = esc(rauc.get("booted", "?"))
+            primary = esc(rauc.get("boot_primary", "?"))
+            update_rows.append(
+                row(
+                    "Booted / Primary",
+                    f"<code>{booted}</code> / <code>{primary}</code>",
+                )
+            )
+            slots = rauc.get("slots")
+            if isinstance(slots, dict):
+                for name in sorted(slots):
+                    info = slots[name]
+                    if isinstance(info, dict):
+                        slot_dev = esc(info.get("slot", "?"))
+                        slot_st = esc(info.get("state", "?"))
+                        boot_st = esc(info.get("boot_status", "?"))
+                        update_rows.append(
+                            row(
+                                f"Slot {esc(name)}",
+                                f"<code>{slot_dev}</code> ({slot_st}, boot={boot_st})",
+                            )
+                        )
+    updater = payload.get("updater")
+    if isinstance(updater, dict):
+        if "error" in updater:
+            update_rows.append(row("Updater", f"Error: {esc(updater['error'])}"))
+        else:
+            state = updater.get("state")
+            phase = state.get("phase", "?") if isinstance(state, dict) else "?"
+            current_rel = esc(updater.get("current", "?"))
+            update_rows.append(
+                row(
+                    "Current release",
+                    f"<code>{current_rel}</code> (phase: {esc(phase)})",
+                )
+            )
+    if not update_rows:
+        update_rows.append(row("Updater", "No slot/release status reported"))
+
+    slots_html = "".join(update_rows)
+    doc = (
+        "<!doctype html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '<meta name="color-scheme" content="light dark">\n'
+        f"<title>{hostname} · Yoke v{yoke_ver}</title>\n"
+        "<style>"
+        ":root{color-scheme:light dark;--bg:#f8f7f4;--fg:#17202a;--muted:#5b6470;"
+        "--card:#ffffff;--line:#d9dce0;--pill:#e8eefc;--pill-fg:#244d9d;}"
+        "@media(prefers-color-scheme:dark){:root{--bg:#15191f;--fg:#f3f4f6;"
+        "--muted:#9aa4b2;--card:#1b2028;--line:#353d49;--pill:#223354;"
+        "--pill-fg:#c6d6ff;}}"
+        "body{margin:0;padding:24px;background:var(--bg);color:var(--fg);"
+        "font:15px/1.5 system-ui,-apple-system,sans-serif;}"
+        "main{max-width:720px;margin:0 auto;}"
+        "header{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px 14px;"
+        "margin-bottom:20px;border-bottom:1px solid var(--line);padding-bottom:14px;}"
+        "h1{margin:0;font-size:22px;}"
+        ".pill{display:inline-block;padding:2px 9px;border-radius:999px;"
+        "background:var(--pill);color:var(--pill-fg);font-size:12px;font-weight:600;}"
+        "section{background:var(--card);border:1px solid var(--line);"
+        "border-radius:8px;padding:14px 18px;margin-bottom:16px;}"
+        "h2{margin:0 0 10px;font-size:13px;text-transform:uppercase;"
+        "letter-spacing:.06em;color:var(--muted);}"
+        "table{width:100%;border-collapse:collapse;}"
+        "th,td{text-align:left;padding:6px 0;border-top:1px solid var(--line);"
+        "vertical-align:top;}"
+        "tr:first-child th,tr:first-child td{border-top:0;}"
+        "th{width:34%;color:var(--muted);font-weight:500;padding-right:12px;}"
+        "code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px;}"
+        "footer{font-size:12px;color:var(--muted);margin-top:18px;}"
+        "a{color:var(--pill-fg);}"
+        "</style>\n"
+        "</head>\n"
+        "<body>\n"
+        "<main>\n"
+        "<header>"
+        f"<h1>{hostname}</h1>"
+        f'<span class="pill">Yoke v{yoke_ver}</span>'
+        f'<span class="pill">Firmware {fw_ver}</span>'
+        f'<span class="pill">{role}</span>'
+        "</header>\n"
+        "<section><h2>System</h2><table>"
+        f"{row('Yoke version', f'<code>v{yoke_ver}</code>')}"
+        f"{row('Firmware version', f'<code>{fw_ver}</code>')}"
+        f"{row('Update mode', f'<code>{mode}</code>')}"
+        f"{row('Health', f'{health_label} ({busy_label})')}"
+        f"{row('Admin auth', f'<code>{auth}</code>')}"
+        "</table></section>\n"
+        f"<section><h2>Endpoint</h2><table>{endpoint_rows}</table></section>\n"
+        f"<section><h2>Firmware / Slots</h2><table>{slots_html}</table></section>\n"
+        "<footer>Read-only LAN status · "
+        '<a href="/v1/status">JSON (/v1/status)</a></footer>\n'
+        "</main>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    return doc.encode("utf-8")

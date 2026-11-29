@@ -12,6 +12,8 @@ from urllib.parse import quote
 
 import markdown  # type: ignore[import-untyped]
 
+from yoke import __version__
+
 from .config import ROOT, load_site
 from .links import (
     Inventory,
@@ -75,6 +77,7 @@ def build_site(
             title=html.escape(page.title),
             description=html.escape(page.summary, quote=True),
             section=html.escape(page.section),
+            version=html.escape(f"v{__version__}"),
             repository=html.escape(metadata["repository"], quote=True),
             source_url=html.escape(
                 f"{metadata['repository']}/blob/{branch}/{source_path}", quote=True

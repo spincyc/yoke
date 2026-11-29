@@ -103,7 +103,16 @@ def test_prometheus_label_escaping_and_unknown_event_omission() -> None:
 
 
 def test_empty_observer_has_only_real_uptime() -> None:
+    from yoke import __version__
+
     text = render(Snapshot(0, "open-unauthenticated", (), {}, None)).decode()
+    assert f'yoke_observer_info{{version="{__version__}"}} 1\n' in text
     assert "yoke_observer_uptime_seconds 0\n" in text
     assert "yoke_device_" not in text
     assert "yoke_host_" not in text
+
+    no_ver = render(
+        Snapshot(0, "open-unauthenticated", (), {}, None, version=None)
+    ).decode()
+    assert "yoke_observer_info" not in no_ver
+    assert "yoke_observer_uptime_seconds 0\n" in no_ver

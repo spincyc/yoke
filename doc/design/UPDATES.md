@@ -144,7 +144,8 @@ releases, and rename/re-address endpoints over the LAN **without SSH access**:
 
 | Endpoint | Auth | Behavior |
 |---|---|---|
-| `GET /v1/status` | None (read-only) | Returns firmware version, update mode (`rauc` or `updater`), hostname, role, `boot_id`, `health_confirmed`, endpoint summary (never secrets), RAUC or `updater.py` status, `server_time`, and active auth mode |
+| `GET /` | None (read-only) | Strictly read-only, CSP-locked HTML status page displaying Yoke version, firmware version, role, A/B slot or release state, endpoint summary (never secrets), and a link to `/v1/status` |
+| `GET /v1/status` | None (read-only) | Returns `yoke_version`, `firmware_version`, update mode (`rauc` or `updater`), hostname, role, `boot_id`, `health_confirmed`, endpoint summary (never secrets), RAUC or `updater.py` status, `server_time`, and active auth mode |
 | `PUT /v1/firmware[?reboot=0\|1]` | Site-PSK HMAC (or `--open`) | On RAUC appliances (`Content-Type: application/octet-stream`): streams a signed `.raucb` bundle, verifies exact SHA-256 and RAUC CMS signature, installs into the inactive A/B slot, and schedules reboot (default `reboot=1`, HTTP `202`) |
 | `PUT /v1/release[?dry_run=0\|1]` | Site-PSK HMAC (or `--open`) | On mutable Linux hosts: verifies `X-Yoke-SHA256` and ADR 0018 bundle structure, then runs `/opt/yoke/updater.py stage` (and `activate` unless `dry_run=1`) |
 | `PUT /v1/config` | Site-PSK HMAC (or `--open`) | Validates and applies `yoke.rename.RenameSpec` via `rename_local` (with automatic service rollback) and optional persistent `hostname` updates |

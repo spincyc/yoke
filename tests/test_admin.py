@@ -234,12 +234,73 @@ def test_status_is_readonly_and_never_exposes_psk(tmp_path: Path) -> None:
         assert status["mode"] == "rauc"
         assert status["authentication"] == "site-psk"
         assert status["hostname"] == "yoke-computer"
+        assert status["yoke_version"] == admin.__version__
         assert status["firmware_version"] == "2026.11.28-test1"
         assert status["role"] == "computer"
         assert status["health_confirmed"] is True
         assert status["rauc"]["booted"] == "A"
         assert status["endpoint"]["node_id"] == "desk-usb"
         assert VALID_PSK.decode() not in json.dumps(status)
+
+        rendered_text = admin.format_admin_status_text(status)
+        assert f"yoke:       {admin.__version__}" in rendered_text
+        assert "firmware:   2026.11.28-test1" in rendered_text
+
+        # Read-only browser web status UI at GET / and HEAD /
+        host, port = server.address
+        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        try:
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert resp.getheader("Content-Type") == admin.HTML_CONTENT_TYPE
+            assert resp.getheader("Content-Security-Policy") == admin.HTML_CSP
+            assert f"Yoke v{admin.__version__}" in body
+            assert "2026.11.28-test1" in body
+            assert "yoke-computer" in body
+            assert "desk-usb" in body
+            assert "/v1/status" in body
+            assert VALID_PSK.decode() not in body
+
+            conn.request("HEAD", "/")
+            head_resp = conn.getresponse()
+            assert head_resp.status == 200
+            assert head_resp.read() == b""
+            assert int(head_resp.getheader("Content-Length") or "0") == len(
+                body.encode("utf-8")
+            )
+        finally:
+            conn.close()
+
+
+def test_admin_html_escapes_untrusted_fields() -> None:
+    rendered = admin.render_admin_status_html(
+        {
+            "hostname": '<script>alert("x")</script>',
+            "yoke_version": "0.1.0",
+            "firmware_version": "2026.11.29&<b>",
+            "mode": "rauc",
+            "role": "device",
+            "authentication": "site-psk",
+            "health_confirmed": True,
+            "busy": False,
+            "endpoint": {
+                "node_id": "usb-1",
+                "name": '<img src=x onerror="1">',
+                "role": "producer",
+                "kind": "usb",
+                "interface": "0.0.0.0",
+            },
+            "rauc": None,
+            "updater": None,
+        }
+    ).decode("utf-8")
+    assert "<script>" not in rendered
+    assert "<img " not in rendered
+    assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;" in rendered
+    assert "2026.11.29&amp;&lt;b&gt;" in rendered
+    assert "Yoke v0.1.0" in rendered
 
 
 def test_auth_failures_clock_skew_replay_and_fail_closed(tmp_path: Path) -> None:

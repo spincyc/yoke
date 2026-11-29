@@ -123,6 +123,14 @@ def render(snapshot: Snapshot) -> bytes:
             if verdict in snapshot.observer
         ),
     )
+    if snapshot.version is not None:
+        _metric(
+            lines,
+            "yoke_observer_info",
+            "gauge",
+            "Yoke software version of this telemetry observer.",
+            (({"version": snapshot.version}, 1),),
+        )
     _metric(
         lines,
         "yoke_observer_uptime_seconds",

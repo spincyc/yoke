@@ -487,3 +487,12 @@ def test_real_run_rejects_small_path_mtu_before_opening_socket(
     monkeypatch.setattr("yoke.media.cli.open_sender_socket", forbidden)
     assert main(["run", "--role", "sender", "--mtu", "40"]) == 2
     assert "path mtu must be in [98, 65535]" in capsys.readouterr().err
+
+
+def test_media_cli_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    from yoke import __version__
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == f"yoke-media {__version__}"

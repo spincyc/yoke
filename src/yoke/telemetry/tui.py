@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from types import ModuleType
 from typing import TYPE_CHECKING, Literal
 
+from yoke import __version__
 from yoke.control import drop_summary, render_inspect_text
 from yoke.telemetry.collector import DebugContext
 from yoke.telemetry.model import DeviceSnapshot, Snapshot
@@ -786,6 +787,7 @@ def _help(canvas: _Canvas, state: ViewState) -> None:
         "r             re-apply pairing intent (CLI: reapply)",
         "?             close help",
         "",
+        f"Yoke v{_safe(__version__)}",
         access,
         "Host graphs describe the COLLECTOR HOST.",
         "NIC bytes differ from YWP CONTROL bytes.",
@@ -920,6 +922,11 @@ def _confirm_overlay(canvas: _Canvas, state: ViewState) -> None:
         canvas.put(x + 2, y + index + 1, line, width - 4)
 
 
+def _version_tag(snapshot: Snapshot) -> str:
+    raw = snapshot.version or __version__
+    return f"v{_safe(raw)}"
+
+
 def render(
     snapshot: Snapshot,
     *,
@@ -930,12 +937,14 @@ def render(
 ) -> list[str]:
     """Return an exact-size printable-ASCII canvas without mutating state."""
     canvas = _Canvas(width, height)
+    ver = _version_tag(snapshot)
     if width < 40 or height < 12:
-        canvas.put(0, 0, "Yoke / terminal too small")
+        canvas.put(0, 0, f"Yoke {ver} / terminal too small")
         canvas.put(0, 1, "Use at least 40 columns x 12 rows")
         canvas.put(0, 2, "q quit / resize to continue")
         return canvas.rows
     snapshot = state.display_snapshot(snapshot)
+    ver = _version_tag(snapshot)
     mode = (
         "DISCONNECTED / CACHED"
         if state.source_error
@@ -955,10 +964,11 @@ def render(
         authentication = "auth unknown"
     rw_badge = "RW" if state.writable else "RO"
     if width >= 76:
+        up_str = _uptime(snapshot.uptime_seconds)
         canvas.put(
             0,
             0,
-            f"Yoke / telemetry   {mode}   up {_uptime(snapshot.uptime_seconds)}   "
+            f"Yoke {ver} / telemetry   {mode}   up {up_str}   "
             f"{authentication}   [{rw_badge}]",
         )
     else:
@@ -970,10 +980,11 @@ def render(
         if state.source_error and state._displayed is None:
             auth_short = ""
         up_str = _uptime(snapshot.uptime_seconds)
+        brand = f"Yoke {ver}" if width >= 52 else "Yoke"
         canvas.put(
             0,
             0,
-            f"Yoke / {mode} / {auth_short}{rw_badge} / up {up_str}",
+            f"{brand} / {mode} / {auth_short}{rw_badge} / up {up_str}",
         )
     fleet_y = _host_panels(canvas, snapshot, state)
     remaining = height - fleet_y - 1

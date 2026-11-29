@@ -1300,3 +1300,19 @@ def test_main_pair_sequences_are_strictly_monotonic_across_clock_step(
     assert len(seqs) >= 3
     assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
     capsys.readouterr()
+
+
+def test_cli_version_flag_and_status_json_version(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from yoke import __version__
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == f"yoke {__version__}"
+
+    net = FakeNet([(1000.1, ann_consumer(psk=b""))])
+    code, output = run_status(net.recv, net.clock, b"", 2.5, json_mode=True)
+    assert code == 0
+    assert json.loads(output)["yoke_version"] == __version__

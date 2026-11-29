@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from yoke import config
+from yoke import __version__, config
 from yoke.config import DEFAULT_PSK_PATH as DEFAULT_PSK_PATH
 from yoke.config import OPEN_MODE_WARNING as OPEN_MODE_WARNING
 from yoke.config import resolve_psk as resolve_psk
@@ -225,6 +225,7 @@ def run_status(
         return 0, _json(
             {
                 "schema_version": 1,
+                "yoke_version": __version__,
                 "authentication": "site-psk" if psk else "open-unauthenticated",
                 "nodes": nodes,
                 "counts": snooper.counts,
@@ -340,6 +341,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="yoke", description="controllerless HDMI/USB pairing control plane"
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     parser.add_argument("--group", default=CONTROL_GROUP, help="control group address")
     parser.add_argument("--port", type=int, default=CONTROL_PORT, help="control port")

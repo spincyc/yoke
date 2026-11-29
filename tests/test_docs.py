@@ -47,6 +47,9 @@ def test_site_is_deterministic_complete_and_self_contained(tmp_path: Path) -> No
     assert "not been revalidated for publication" in research
     landing = (nested / "index.html").read_text()
     assert "docs/project-status.html" in landing
+    from yoke import __version__
+
+    assert f"v{__version__}" in landing
     status = (nested / "docs/project-status.html").read_text()
     assert "ratio models, not codec implementations" in status
     assert "has not been built and bench-tested" in " ".join(status.split())

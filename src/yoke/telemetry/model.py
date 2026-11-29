@@ -14,10 +14,12 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from yoke import __version__
 from yoke.core.types import MAX_TRACKED, NODE_ID_RE, Body
 from yoke.snoop import VERDICTS
 
 SCHEMA_VERSION = 1
+MAX_VERSION_LENGTH = 64
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 MAX_COUNTER = (1 << 64) - 1
 MAX_SECONDS = 1e12
@@ -72,13 +74,16 @@ class Snapshot:
     observer: dict[str, int]
     host: Body | None = None
     sample_interval_seconds: float = 1.0
+    version: str | None = __version__
 
     def __post_init__(self) -> None:
         _number(self.sample_interval_seconds, "sample_interval_seconds", 60.0, 0.2)
+        if self.version is not None:
+            _text(self.version, MAX_VERSION_LENGTH, "version")
 
     def to_body(self) -> Body:
         """Return a detached JSON-compatible mapping."""
-        return {
+        body: Body = {
             "schema_version": SCHEMA_VERSION,
             "uptime_seconds": self.uptime_seconds,
             "authentication": self.authentication,
@@ -87,6 +92,9 @@ class Snapshot:
             "host": deepcopy(self.host),
             "sample_interval_seconds": self.sample_interval_seconds,
         }
+        if self.version is not None:
+            body["version"] = self.version
+        return body
 
     def to_json(self) -> bytes:
         """Encode a deterministic UTF-8 snapshot without nonfinite values."""
@@ -118,6 +126,7 @@ class Snapshot:
         if len({device.node_id for device in parsed}) != len(parsed):
             raise ValueError("duplicate telemetry node_id")
         host = body.get("host")
+        raw_version = body.get("version")
         return cls(
             uptime_seconds=_number(body.get("uptime_seconds"), "uptime_seconds"),
             authentication=_enum(
@@ -134,6 +143,9 @@ class Snapshot:
                 60.0,
                 0.2,
             ),
+            version=_text(raw_version, MAX_VERSION_LENGTH, "version")
+            if raw_version is not None
+            else None,
         )
 
 
