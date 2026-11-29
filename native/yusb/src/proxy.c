@@ -292,7 +292,7 @@ static bot_t *bot_for(yusb_proxy_t *p, const yusb_config_t *c, const yusb_alt_t 
         if (yusb_ep_type(e) != YUSB_XFER_BULK) continue;
         if (yusb_ep_is_in(e)) {
             if (yusb_packet_size(e->max_packet) > p->policy.max_transfer ||
-                yusb_transfer_size(e->max_packet) > p->policy.max_transfer)
+                yusb_ep_transfer_size(e) > p->policy.max_transfer)
                 return NULL;
             bulk_in = true;
         } else {
@@ -387,12 +387,25 @@ static void finish_set_configuration(yusb_proxy_t *p, const urb_result_t *r)
         int rc = YUSB_OK;
         for (unsigned n = 0; n < YUSB_MAX_INTERFACES && rc == YUSB_OK; ++n)
             if (yusb_config_has_interface(c, n)) rc = enable_interface(p, c, n, 0, &created);
-        if (rc == YUSB_OK) rc = p->ops.vbus_draw(p->ops.ctx, p->policy.power_ma);
+        if (rc == YUSB_OK) {
+            unsigned ci = (unsigned)(c - p->pres.configs);
+            const uint8_t *raw_cfg = yusb_blob(&p->pres, p->pres.config_raw[ci]);
+            unsigned draw_ma = (raw_cfg && p->pres.config_raw[ci].len >= 9)
+                ? yusb_max_power_ma(raw_cfg[8], p->pres.device.bcd_usb)
+                : p->policy.power_ma;
+            rc = p->ops.vbus_draw(p->ops.ctx, draw_ma);
+        }
         if (rc == YUSB_OK) rc = p->ops.configure(p->ops.ctx);
         if (rc != YUSB_OK) {
             free_pumps(p, created);
             disable_endpoints(p, 0xffffffffu);
-            px_fault(p, "UDC could not configure: error %d", rc);
+            if (rc == YUSB_ERR_UNSUPPORTED) {
+                snprintf(p->rejected, sizeof(p->rejected),
+                         "UDC lacks SuperSpeed raw_gadget support (ADR 0037 EP_ENABLE_SS)");
+                px_fault(p, "%s", p->rejected);
+            } else {
+                px_fault(p, "UDC could not configure: error %d", rc);
+            }
             e0_stall(p, "UDC endpoint enable failed");
             return;
         }

@@ -1,6 +1,6 @@
-"""USB 2.0 chapter 9 vocabulary shared by the proxy and its simulation.
+"""USB 2.0 / 3.0 chapter 9 vocabulary shared by the proxy and its simulation.
 
-Values follow the USB 2.0 specification and the Linux ``usb_device_speed``
+Values follow the USB 2.0/3.0 specifications and the Linux ``usb_device_speed``
 enumeration, which both USB/IP (``speed``) and Raw Gadget (``usb_raw_init``)
 use on the wire. Pure data and arithmetic only.
 """
@@ -70,6 +70,8 @@ SET_CONFIGURATION = 9
 GET_INTERFACE = 10
 SET_INTERFACE = 11
 SYNCH_FRAME = 12
+SET_SEL = 0x30
+SET_ISOCH_DELAY = 0x31
 
 # Feature selectors
 FEATURE_ENDPOINT_HALT = 0
@@ -95,6 +97,22 @@ DT_DEVICE_CAPABILITY = 16
 DT_HID = 0x21
 DT_HID_REPORT = 0x22
 DT_SS_ENDPOINT_COMP = 0x30
+DT_SSP_ISOC_ENDPOINT_COMP = 0x31
+DT_SS_EP_COMP_SIZE = 6
+
+# BOS Device Capability types (USB 3.0 Table 9-14)
+CAP_TYPE_EXT = 0x02
+CAP_TYPE_SS = 0x03
+CAP_TYPE_SSP = 0x0A
+
+# SuperSpeed EP0 max packet size encoding (USB 3.0 §9.6.1: 2^9 = 512 bytes)
+SS_EP0_MAX_PACKET_ENC = 9
+SS_EP0_PACKET_SIZE = 512
+
+# Bus power limits (USB 2.0 §9.6.3: 500 mA in 2 mA units; USB 3.0: 900 mA in 8 mA units)
+USB2_MAX_POWER_MA = 500
+USB3_MAX_POWER_MA = 900
+USB3_MAX_POWER_UNITS = 112  # 112 * 8 mA = 896 mA <= 900 mA
 
 # Endpoint transfer types (bmAttributes & 3)
 XFER_CONTROL = 0
@@ -194,6 +212,42 @@ def endpoint_packet_size(max_packet: int) -> int:
 def endpoint_transfer_size(max_packet: int) -> int:
     """Bytes per (micro)frame: size times (1 + high-bandwidth mult)."""
     return endpoint_packet_size(max_packet) * (1 + ((max_packet >> 11) & 3))
+
+
+def ss_max_streams_exp(comp_attributes: int) -> int:
+    """Bulk MaxStreams exponent (bits 4..0 of SuperSpeed companion bmAttributes)."""
+    return comp_attributes & 0x1F
+
+
+def ss_max_streams(comp_attributes: int) -> int:
+    """Bulk MaxStreams count (0 or 2^MaxStreams; USB 3.0 Table 9-22)."""
+    exp = ss_max_streams_exp(comp_attributes)
+    return (1 << exp) if exp else 0
+
+
+def ss_mult(comp_attributes: int) -> int:
+    """Isochronous Mult factor (1 + (bmAttributes & 3); USB 3.0 Table 9-22)."""
+    return 1 + (comp_attributes & 0x03)
+
+
+def max_power_ma(b_max_power: int, bcd_usb: int = 0x0200) -> int:
+    """Convert configuration descriptor ``bMaxPower`` to milliamps.
+
+    USB 2.0 (``bcdUSB < 0x0300``) uses 2 mA units; USB 3.0 (``bcdUSB >= 0x0300``)
+    uses 8 mA units (USB 3.0 §9.6.3).
+    """
+    return b_max_power * (8 if bcd_usb >= 0x0300 else 2)
+
+
+def encode_max_power(power_ma: int, bcd_usb: int = 0x0200) -> int:
+    """Encode milliamps into configuration descriptor ``bMaxPower`` units."""
+    if bcd_usb >= 0x0300:
+        if not 0 <= power_ma <= USB3_MAX_POWER_MA:
+            raise ValueError("USB 3 bus power must be 0..900 mA")
+        return min((power_ma + 7) // 8, USB3_MAX_POWER_UNITS)
+    if not 0 <= power_ma <= USB2_MAX_POWER_MA:
+        raise ValueError("USB 2 bus power must be 0..500 mA")
+    return (power_ma + 1) // 2
 
 
 def urb_interval(speed: Speed, transfer_type: int, b_interval: int) -> int:

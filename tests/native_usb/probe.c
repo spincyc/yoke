@@ -76,13 +76,14 @@ static void show_presentation(void)
 
 static void cmd_build(char *args)
 {
-    unsigned speed, power, ep0, in, out, num, prefetch, iso = 1;
-    int got = sscanf(args, "%u %u %u %u %u %u %u %u", &speed, &power, &ep0, &in, &out, &num, &prefetch, &iso);
+    unsigned speed, power, ep0, in, out, num, prefetch, iso = 1, ss = 1;
+    int got = sscanf(args, "%u %u %u %u %u %u %u %u %u", &speed, &power, &ep0, &in, &out, &num,
+                     &prefetch, &iso, &ss);
     if (got < 7) {
         puts("fail -2 usage");
         return;
     }
-    yusb_budget_t budget = {(uint8_t)in, (uint8_t)out, (uint8_t)num, iso != 0};
+    yusb_budget_t budget = {(uint8_t)in, (uint8_t)out, (uint8_t)num, iso != 0, ss != 0};
     yusb_builder_init(&builder, &pres, speed, power, ep0, &budget);
     builder.prefetch_os = prefetch;
     yusb_setup_t req;

@@ -107,11 +107,11 @@ int main(int argc, char **argv)
         {"busid", required_argument, 0, 'b'}, {"yx", required_argument, 0, 'y'},
         {"yx-cache", required_argument, 0, 'c'}, {"max-urbs", required_argument, 0, 'u'},
         {"max-urb-bytes", required_argument, 0, 'B'}, {"pool-bytes", required_argument, 0, 'P'},
-        {"once", no_argument, 0, 'o'}, {0, 0, 0, 0},
+        {"superspeed", no_argument, 0, 'S'}, {"once", no_argument, 0, 'o'}, {0, 0, 0, 0},
     };
     const char *disk_path = NULL, *host = "127.0.0.1", *busid = "1-1";
     long disk_mb = 0, port = 0;
-    bool once = false;
+    bool once = false, superspeed = false;
     yusb_export_cfg_t cfg;
     yusb_export_defaults(&cfg);
     cfg.yx.version = YUSB_YX_VERSION;
@@ -128,6 +128,7 @@ int main(int argc, char **argv)
         case 'u': cfg.max_urbs = (uint16_t)strtol(optarg, NULL, 10); break;
         case 'B': cfg.max_urb_bytes = (uint32_t)strtoul(optarg, NULL, 10); break;
         case 'P': cfg.pool_bytes = (size_t)strtoull(optarg, NULL, 10); break;
+        case 'S': superspeed = true; break;
         case 'o': once = true; break;
         default: return 2;
         }
@@ -152,7 +153,8 @@ int main(int argc, char **argv)
         return 1;
     }
     uint8_t *disk = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0);
-    simdev_t *dev = disk == MAP_FAILED ? NULL : simdev_create(disk, size);
+    simdev_t *dev = disk == MAP_FAILED ? NULL
+        : simdev_create_speed(disk, size, superspeed ? YUSB_SPEED_SUPER : YUSB_SPEED_HIGH);
     if (!dev) {
         perror("yusb-export-sim: mmap");
         return 1;

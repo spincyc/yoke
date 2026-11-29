@@ -148,6 +148,8 @@ static size_t arg_size(unsigned long request, const uint8_t *arg)
     switch (request) {
     case RG_IOCTL_INIT: return RG_INIT_SIZE;
     case RG_IOCTL_EP_ENABLE: return 9;
+    case RG_IOCTL_EP_ENABLE_SS: return RG_EP_ENABLE_SS_SIZE;
+    case RG_IOCTL_EP_ALLOC_STREAMS: return RG_EP_STREAMS_SIZE;
     case RG_IOCTL_EPS_INFO: return RG_EPS_MAX * RG_EP_INFO_SIZE;
     case RG_IOCTL_EVENT_FETCH:
     case RG_IOCTL_EP0_WRITE:
@@ -156,6 +158,10 @@ static size_t arg_size(unsigned long request, const uint8_t *arg)
     case RG_IOCTL_EP_READ:
         memcpy(&length, arg + 4, 4);
         return 8u + length;
+    case RG_IOCTL_EP_WRITE_SS:
+    case RG_IOCTL_EP_READ_SS:
+        memcpy(&length, arg + 4, 4);
+        return RG_EP_IO_SS_SIZE + length;
     default:
         return 0;
     }

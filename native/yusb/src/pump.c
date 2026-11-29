@@ -121,7 +121,8 @@ size_t pump_footprint(const yusb_policy_t *pol, const ybuf_layout_t *l, bool in)
     }
     if (pol->budget.iso) {
         unsigned slots = in ? pol->in_depth_iso : pol->out_window_iso;
-        size_t st = ybuf_round(l, off + packet);
+        size_t iso_packet = pol->budget.superspeed ? 49152u : packet;
+        size_t st = ybuf_round(l, off + iso_packet);
         size_t bytes = slots * (st + sizeof(slot_t));
         if (bytes > worst) worst = bytes;
     }
@@ -141,7 +142,7 @@ int pump_create(yusb_proxy_t *p, const yusb_alt_t *alt, const yusb_endpoint_t *e
     u->type = (uint8_t)yusb_ep_type(ep);
     u->handle = handle;
     u->packet = yusb_packet_size(ep->max_packet);
-    u->size = yusb_transfer_size(ep->max_packet);
+    u->size = yusb_ep_transfer_size(ep);
     u->interval = (int32_t)yusb_urb_interval(p->pres.remote_speed, u->type, ep->interval);
     u->bot = u->type == YUSB_XFER_BULK ? bot : NULL;
     u->run = P_RUN;

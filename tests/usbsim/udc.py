@@ -34,13 +34,17 @@ from pathlib import Path
 from tests.usbsim.packets import BabbleError, Receiver, packetize
 from yoke.usb import ch9, rawgadget
 from yoke.usb.ch9 import SPEED_NAMES, Setup, Speed
-from yoke.usb.gadget import HEADROOM, EventType, UdcEndpoint
+from yoke.usb.gadget import HEADROOM, HEADROOM_SS, EventType, UdcEndpoint
 
 EVENT_QUEUE_SIZE = 16
 DEVICE_PATH = rawgadget.DEVICE_PATH
+PAGE_SIZE = 4096
+MAX_STREAMS = 65533
 
 
-def dwc3_like_endpoints(count: int = 7, limit: int = 1024) -> list[UdcEndpoint]:
+def dwc3_like_endpoints(
+    count: int = 7, limit: int = 1024, *, max_streams: int = 0
+) -> list[UdcEndpoint]:
     """Fixed-number endpoints ep1in..epNin / ep1out..epNout (⚠ RK3566 count)."""
     eps = []
     for number in range(1, count + 1):
@@ -56,6 +60,7 @@ def dwc3_like_endpoints(count: int = 7, limit: int = 1024) -> list[UdcEndpoint]:
                     dir_in=dir_in,
                     dir_out=not dir_in,
                     maxpacket_limit=limit,
+                    max_streams=max_streams,
                 )
             )
     return eps
@@ -71,6 +76,8 @@ class _Request:
     status: int | None = None  # bytes transferred, or -errno
     thread: int = 0
     started: bool = True  # dwc3 defers requests queued on a halted endpoint
+    stream_id: int = 0
+    is_last: bool = False
 
 
 @dataclass
@@ -80,6 +87,10 @@ class _Ep:
     address: int = 0
     transfer_type: int = 0
     packet_size: int = 0
+    comp_desc: bytes | None = None
+    maxburst: int = 0
+    mult: int = 0
+    num_streams: int = 0
     halted: bool = False
     wedged: bool = False
     request: _Request | None = None
@@ -99,18 +110,20 @@ class FakeRawGadgetKernel:
         *,
         name: str = "fcc00000.usb",
         gadget_name: str = "dwc3-gadget",
-        max_speed: Speed = Speed.HIGH,
+        max_speed: Speed = Speed.SUPER_PLUS,
         endpoints: list[UdcEndpoint] | None = None,
         ep0_size: int = 64,
         udc_handles_standard: bool = True,
         sysfs_root: Path | None = None,
         clear_halt_cancels: bool = True,
+        supports_ss_ioctls: bool = True,
     ) -> None:
         self.name = name
         self.gadget_name = gadget_name
         self.max_speed = max_speed
         self.ep0_size = ep0_size
         self.udc_handles_standard = udc_handles_standard
+        self.supports_ss_ioctls = supports_ss_ioctls
         self.sysfs_root = sysfs_root
         self.cond = threading.Condition()
         self._eps = [_Ep(info) for info in (endpoints or dwc3_like_endpoints())]
@@ -143,6 +156,7 @@ class FakeRawGadgetKernel:
         self.remote_wakeup = False
         self.vbus_ma = 0
         self.configure_calls = 0
+        self.ss_enable_calls = 0
         self.ioctl_calls = 0
         self.log: list[str] = []
         self._init_names: tuple[str, str] = ("", "")
@@ -174,6 +188,8 @@ class FakeRawGadgetKernel:
             self._link_down("not attached")
             for ep in self._eps:
                 ep.enabled = False
+                ep.comp_desc = None
+                ep.maxburst = ep.mult = ep.num_streams = 0
                 ep.halted = ep.wedged = False
             self.events.clear()
             self.ep0_in_pending = self.ep0_out_pending = self.ep0_queued = False
@@ -293,7 +309,8 @@ class FakeRawGadgetKernel:
         driver, device, speed = rawgadget.unpack_init(arg[: rawgadget.SIZEOF_INIT])
         if self.dev_state != "opened":
             raise OSError(errno.EINVAL, "device is not opened")
-        if speed not in (0, 1, 2, 3, 5):
+        allowed = (0, 1, 2, 3, 5, 6) if self.supports_ss_ioctls else (0, 1, 2, 3, 5)
+        if speed not in allowed:
             raise OSError(errno.EINVAL, "bad speed")
         self.requested_speed = Speed(speed or Speed.HIGH)
         self._init_names = (driver, device)
@@ -332,6 +349,10 @@ class FakeRawGadgetKernel:
     def _ep0_io(self, arg: int | bytearray, is_in: bool) -> int:
         assert isinstance(arg, bytearray)
         _ep, flags, length = rawgadget.unpack_ep_io(arg)
+        if flags & ~rawgadget.USB_RAW_IO_FLAGS_ZERO:
+            raise OSError(errno.EINVAL, "invalid io flags")
+        if length > PAGE_SIZE:
+            raise OSError(errno.EINVAL, "ep0 transfer exceeds PAGE_SIZE")
         self._running()
         if self.ep0_queued:
             raise OSError(errno.EBUSY, "ep0 urb already queued")
@@ -404,18 +425,24 @@ class FakeRawGadgetKernel:
         arg[: len(packed)] = packed
         return len(self._eps)
 
-    def _ep_enable(self, arg: int | bytearray) -> int:
-        assert isinstance(arg, bytearray)
-        desc = bytes(arg[: rawgadget.SIZEOF_ENDPOINT_DESCRIPTOR])
+    def _ep_enable_common(self, desc: bytes, comp: bytes | None) -> int:
         max_packet = int.from_bytes(desc[4:6], "little")
-        if ch9.endpoint_packet_size(max_packet) == 0:
+        maxp = ch9.endpoint_packet_size(max_packet)
+        if maxp == 0:
             raise OSError(errno.EINVAL, "bad maxpacket")
         self._running()
+        if comp is not None and self.requested_speed < Speed.SUPER:
+            raise OSError(errno.EINVAL, "SuperSpeed enable below SuperSpeed")
         address, kind = desc[2], desc[3] & 3
+        streams_exp = (
+            ch9.ss_max_streams_exp(comp[3])
+            if comp is not None and kind == ch9.XFER_BULK
+            else 0
+        )
         matched = False
         for index, ep in enumerate(self._eps):
             info = ep.info
-            if not info.supports(address, kind, ch9.endpoint_packet_size(max_packet)):
+            if not info.supports(address, kind, maxp, max_streams_exp=streams_exp):
                 continue
             matched = True
             if ep.enabled:
@@ -423,11 +450,47 @@ class FakeRawGadgetKernel:
             ep.enabled = True
             ep.address = address
             ep.transfer_type = kind
-            ep.packet_size = ch9.endpoint_packet_size(max_packet)
+            ep.packet_size = maxp
+            ep.comp_desc = comp
+            if comp is not None:
+                ep.maxburst = 1 if kind == ch9.XFER_CONTROL else comp[2] + 1
+                ep.mult = ch9.ss_mult(comp[3]) if kind == ch9.XFER_ISOC else 1
+                self.ss_enable_calls += 1
+            else:
+                ep.maxburst = 0
+                ep.mult = 0
+            ep.num_streams = 0
             ep.halted = ep.wedged = False
             ep.request = None
             return index
         raise OSError(errno.EBUSY if matched else errno.EINVAL, "no endpoint")
+
+    def _ep_enable(self, arg: int | bytearray) -> int:
+        assert isinstance(arg, bytearray)
+        desc = bytes(arg[: rawgadget.SIZEOF_ENDPOINT_DESCRIPTOR])
+        return self._ep_enable_common(desc, None)
+
+    def _ep_enable_ss(self, arg: int | bytearray) -> int:
+        if not self.supports_ss_ioctls:
+            raise OSError(errno.ENOTTY, "EP_ENABLE_SS unsupported")
+        assert isinstance(arg, bytearray)
+        if len(arg) < rawgadget.SIZEOF_EP_ENABLE_SS:
+            raise OSError(errno.EFAULT, "short usb_raw_ep_enable_ss")
+        desc, comp = rawgadget.unpack_ep_enable_ss(arg[: rawgadget.SIZEOF_EP_ENABLE_SS])
+        if desc[0] < 7 or desc[1] != ch9.DT_ENDPOINT:
+            raise OSError(errno.EINVAL, "bad endpoint descriptor header")
+        if comp[0] < ch9.DT_SS_EP_COMP_SIZE or comp[1] != ch9.DT_SS_ENDPOINT_COMP:
+            raise OSError(errno.EINVAL, "bad SuperSpeed companion descriptor")
+        if comp[2] > 15:
+            raise OSError(errno.EINVAL, "bad bMaxBurst")
+        kind = desc[3] & 3
+        if kind == ch9.XFER_BULK and (comp[3] & 0x1F) > 16:
+            raise OSError(errno.EINVAL, "bad bulk MaxStreams")
+        if kind == ch9.XFER_ISOC and (comp[3] & 0x03) > 2:
+            raise OSError(errno.EINVAL, "bad isoc Mult")
+        if kind == ch9.XFER_CONTROL and comp[2] != 0:
+            raise OSError(errno.EINVAL, "control bMaxBurst must be 0")
+        return self._ep_enable_common(desc, comp)
 
     def _ep(self, handle: int) -> _Ep:
         if not 0 <= handle < len(self._eps):
@@ -443,6 +506,52 @@ class FakeRawGadgetKernel:
         if ep.request is not None:
             raise OSError(errno.EINVAL, "waiting for urb completion")
         ep.enabled = False
+        ep.comp_desc = None
+        ep.maxburst = ep.mult = ep.num_streams = 0
+        return 0
+
+    def _ep_alloc_streams(self, arg: int | bytearray) -> int:
+        if not self.supports_ss_ioctls:
+            raise OSError(errno.ENOTTY, "EP_ALLOC_STREAMS unsupported")
+        assert isinstance(arg, bytearray)
+        if len(arg) < rawgadget.SIZEOF_EP_STREAMS:
+            raise OSError(errno.EFAULT, "short usb_raw_ep_streams")
+        handle, num_streams = rawgadget.unpack_ep_streams(
+            arg[: rawgadget.SIZEOF_EP_STREAMS]
+        )
+        self._running()
+        if not 0 <= handle < len(self._eps):
+            raise OSError(errno.EINVAL, "invalid endpoint")
+        ep = self._eps[handle]
+        if not ep.enabled:
+            raise OSError(errno.EINVAL, "endpoint not enabled")
+        if ep.request is not None:
+            raise OSError(errno.EBUSY, "urb already queued")
+        if ep.comp_desc is None or ep.transfer_type != ch9.XFER_BULK:
+            raise OSError(errno.EINVAL, "streams require SuperSpeed bulk endpoint")
+        if ep.info.max_streams == 0:
+            raise OSError(errno.EOPNOTSUPP, "UDC endpoint does not support streams")
+        desc_streams = ch9.ss_max_streams(ep.comp_desc[3])
+        hw_streams = 1 << min(ep.info.max_streams, 16)
+        limit = min(desc_streams, hw_streams, MAX_STREAMS)
+        if num_streams == 0 or num_streams > limit:
+            raise OSError(errno.EINVAL, "num_streams out of range")
+        ep.num_streams = num_streams
+        return num_streams
+
+    def _ep_free_streams(self, arg: int | bytearray) -> int:
+        if not self.supports_ss_ioctls:
+            raise OSError(errno.ENOTTY, "EP_FREE_STREAMS unsupported")
+        assert isinstance(arg, int)
+        self._running()
+        if not 0 <= arg < len(self._eps):
+            raise OSError(errno.EINVAL, "invalid endpoint")
+        ep = self._eps[arg]
+        if not ep.enabled:
+            raise OSError(errno.EINVAL, "endpoint not enabled")
+        if ep.request is not None:
+            raise OSError(errno.EBUSY, "urb already queued")
+        ep.num_streams = 0
         return 0
 
     def _halt(self, arg: int | bytearray, *, set_: bool, wedge: bool = False) -> int:
@@ -463,9 +572,24 @@ class FakeRawGadgetKernel:
         self.cond.notify_all()
         return 0
 
-    def _ep_io(self, arg: int | bytearray, is_in: bool) -> int:
-        assert isinstance(arg, bytearray)
-        handle, flags, length = rawgadget.unpack_ep_io(arg)
+    def _ep_io_common(
+        self,
+        arg: bytearray,
+        *,
+        handle: int,
+        flags: int,
+        length: int,
+        stream_id: int,
+        headroom: int,
+        is_in: bool,
+    ) -> int:
+        if flags & ~rawgadget.USB_RAW_IO_FLAGS_ZERO:
+            raise OSError(errno.EINVAL, "invalid io flags")
+        max_len = (
+            rawgadget.USB_RAW_EP_IO_MAX_LEN if self.supports_ss_ioctls else PAGE_SIZE
+        )
+        if length > max_len:
+            raise OSError(errno.EINVAL, "transfer exceeds max io length")
         self._running()
         if handle >= len(self._eps):
             raise OSError(errno.EINVAL, "invalid endpoint")
@@ -476,9 +600,19 @@ class FakeRawGadgetKernel:
             raise OSError(errno.EBUSY, "urb already queued")
         if is_in != bool(ep.address & 0x80):
             raise OSError(errno.EINVAL, "wrong direction")
-        request = _Request(thread=threading.get_ident(), started=not ep.halted)
+        if ep.num_streams:
+            if not 1 <= stream_id <= ep.num_streams:
+                raise OSError(errno.EINVAL, "invalid stream_id")
+        elif stream_id != 0:
+            raise OSError(errno.EINVAL, "streams not allocated")
+        request = _Request(
+            thread=threading.get_ident(),
+            started=not ep.halted,
+            stream_id=stream_id,
+            is_last=bool(stream_id),
+        )
         if is_in:
-            request.data = bytes(arg[HEADROOM : HEADROOM + length])
+            request.data = bytes(arg[headroom : headroom + length])
             request.zero = bool(flags & rawgadget.USB_RAW_IO_FLAGS_ZERO)
             request.packets = deque(
                 packetize(request.data, ep.packet_size, zlp=request.zero)
@@ -505,14 +639,50 @@ class FakeRawGadgetKernel:
         if not is_in:
             assert request.receiver is not None
             data = bytes(request.receiver.data)
-            arg[HEADROOM : HEADROOM + len(data)] = data
+            arg[headroom : headroom + len(data)] = data
         return status
+
+    def _ep_io(self, arg: int | bytearray, is_in: bool) -> int:
+        assert isinstance(arg, bytearray)
+        handle, flags, length = rawgadget.unpack_ep_io(arg)
+        return self._ep_io_common(
+            arg,
+            handle=handle,
+            flags=flags,
+            length=length,
+            stream_id=0,
+            headroom=HEADROOM,
+            is_in=is_in,
+        )
+
+    def _ep_io_ss(self, arg: int | bytearray, is_in: bool) -> int:
+        if not self.supports_ss_ioctls:
+            raise OSError(errno.ENOTTY, "EP_IO_SS unsupported")
+        assert isinstance(arg, bytearray)
+        handle, flags, length, stream_id, reserved = rawgadget.unpack_ep_io_ss(arg)
+        if reserved != 0:
+            raise OSError(errno.EINVAL, "reserved field must be 0")
+        return self._ep_io_common(
+            arg,
+            handle=handle,
+            flags=flags,
+            length=length,
+            stream_id=stream_id,
+            headroom=HEADROOM_SS,
+            is_in=is_in,
+        )
 
     def _ep_write(self, arg: int | bytearray) -> int:
         return self._ep_io(arg, True)
 
     def _ep_read(self, arg: int | bytearray) -> int:
         return self._ep_io(arg, False)
+
+    def _ep_write_ss(self, arg: int | bytearray) -> int:
+        return self._ep_io_ss(arg, True)
+
+    def _ep_read_ss(self, arg: int | bytearray) -> int:
+        return self._ep_io_ss(arg, False)
 
     def _configure(self, arg: int | bytearray) -> int:
         if arg != 0:
@@ -678,7 +848,9 @@ class FakeRawGadgetKernel:
             raise LookupError(f"endpoint {address:#04x} is not enabled")
         return ep
 
-    def host_in(self, address: int, length: int, timeout: float) -> tuple[str, bytes]:
+    def host_in(
+        self, address: int, length: int, timeout: float, *, stream_id: int = 0
+    ) -> tuple[str, bytes]:
         """Host IN transfer: ("ok"|"stall"|"timeout"|"babble"|"disconnected", data)."""
         deadline = time.monotonic() + timeout
         with self.cond:
@@ -690,7 +862,12 @@ class FakeRawGadgetKernel:
                 if ep.halted:
                     return "stall", bytes(receiver.data)
                 request = ep.request
-                if request is not None and request.status is None and request.packets:
+                if (
+                    request is not None
+                    and request.status is None
+                    and request.stream_id == stream_id
+                    and request.packets
+                ):
                     packet = request.packets.popleft()
                     try:
                         receiver.feed(packet)
@@ -711,7 +888,13 @@ class FakeRawGadgetKernel:
             return "ok", bytes(receiver.data)
 
     def host_out(
-        self, address: int, data: bytes, timeout: float, *, zlp: bool = False
+        self,
+        address: int,
+        data: bytes,
+        timeout: float,
+        *,
+        zlp: bool = False,
+        stream_id: int = 0,
     ) -> str:
         """Host OUT transfer: "ok", "stall", "timeout", "babble" or "disconnected"."""
         deadline = time.monotonic() + timeout
@@ -724,7 +907,11 @@ class FakeRawGadgetKernel:
                 if ep.halted:
                     return "stall"
                 request = ep.request
-                if request is not None and request.status is None:
+                if (
+                    request is not None
+                    and request.status is None
+                    and request.stream_id == stream_id
+                ):
                     assert request.receiver is not None
                     try:
                         request.receiver.feed(packets.popleft())
@@ -764,4 +951,9 @@ _HANDLERS: dict[int, Callable[[FakeRawGadgetKernel, int | bytearray], int]] = {
     rawgadget.USB_RAW_IOCTL_EP_SET_WEDGE: lambda k, a: k._halt(
         a, set_=True, wedge=True
     ),
+    rawgadget.USB_RAW_IOCTL_EP_ENABLE_SS: FakeRawGadgetKernel._ep_enable_ss,
+    rawgadget.USB_RAW_IOCTL_EP_ALLOC_STREAMS: FakeRawGadgetKernel._ep_alloc_streams,
+    rawgadget.USB_RAW_IOCTL_EP_FREE_STREAMS: FakeRawGadgetKernel._ep_free_streams,
+    rawgadget.USB_RAW_IOCTL_EP_WRITE_SS: FakeRawGadgetKernel._ep_write_ss,
+    rawgadget.USB_RAW_IOCTL_EP_READ_SS: FakeRawGadgetKernel._ep_read_ss,
 }

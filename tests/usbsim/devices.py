@@ -1643,33 +1643,73 @@ class ManyEndpointsDevice(_SimDevice):
         return _config(body, count=1, other_speed=other_speed)
 
 
-SS_ENDPOINT_COMPANION = bytes([6, ch9.DT_SS_ENDPOINT_COMP, 0, 0, 0, 0])
-SS_USB_DEVICE_CAPABILITY = struct.pack(
-    "<BBBBHBBH", 10, ch9.DT_DEVICE_CAPABILITY, 0x03, 0, 0x000E, 1, 10, 0x07FF
-)
+SS_ENDPOINT_COMPANION = build.ss_ep_comp(max_burst=15, attributes=0)
+SS_USB_DEVICE_CAPABILITY = build.ss_usb_capability()
 
 
 class SuperSpeedDevice(_SimDevice):
-    """Rejection fixture: a minimal SuperSpeed vendor device; a model only."""
+    """Model of a USB 3.0 SuperSpeed bulk loopback device; not hardware evidence.
 
-    def __init__(self) -> None:
+    Bulk IN 0x81 and bulk OUT 0x02 (1024 bytes, ``bMaxBurst=15`` by default,
+    optional ``max_streams_exp``), ``bcdUSB=0x0300``, ``bMaxPacketSize0=9``
+    (512 B), BOS descriptor (USB 2.0 Extension + SuperSpeed USB Device
+    Capability), and 8 mA ``bMaxPower`` units. Each OUT transfer is echoed back
+    on IN (including multi-packet >4096 B transfers and ZLP termination).
+    """
+
+    BULK_IN: ClassVar[int] = 0x81
+    BULK_OUT: ClassVar[int] = 0x02
+
+    def __init__(
+        self,
+        *,
+        speed: Speed = Speed.SUPER,
+        max_burst: int = 15,
+        max_streams_exp: int = 0,
+        max_power_ma: int = 500,
+    ) -> None:
+        self.received = bytearray()
+        self._echo = _TransferEcho()
+        comp = build.ss_ep_comp(max_burst=max_burst, attributes=max_streams_exp)
         endpoints = [
-            build.endpoint(0x81, BULK, 1024) + SS_ENDPOINT_COMPANION,
-            build.endpoint(0x02, BULK, 1024) + SS_ENDPOINT_COMPANION,
+            build.endpoint(self.BULK_IN, BULK, 1024) + comp,
+            build.endpoint(self.BULK_OUT, BULK, 1024) + comp,
         ]
+        body = _interface(0, ch9.CLASS_VENDOR, endpoints)
         super().__init__(
             _Spec(
-                speed=Speed.SUPER,
+                speed=speed,
                 product_id=0x000D,
                 product="Simulated SuperSpeed device",
                 bcd_usb=0x0300,
-                max_packet0=9,  # 2**9 = 512 bytes at SuperSpeed
-                configuration=_config(
-                    _interface(0, ch9.CLASS_VENDOR, endpoints), count=1
+                max_packet0=ch9.SS_EP0_MAX_PACKET_ENC,
+                configuration=build.configuration(
+                    body,
+                    interfaces=1,
+                    max_power_ma=max_power_ma,
+                    bcd_usb=0x0300,
                 ),
                 bos=build.bos(build.usb2_extension(lpm=True), SS_USB_DEVICE_CAPABILITY),
             )
         )
+
+    def emit(self, data: bytes, zlp: bool = False) -> bool:
+        """Queue IN data directly; False if the device is not live."""
+        with self.locked():
+            return self._queue(self.BULK_IN, data, zlp=zlp)
+
+    def on_configuration(self, value: int) -> None:
+        self._echo = _TransferEcho()
+
+    def on_reset(self) -> None:
+        self._echo = _TransferEcho()
+
+    def on_out(self, address: int, packet: bytes) -> Verdict:
+        self.received += packet
+        transfer = self._echo.feed(packet, self.pipes[address].packet_size)
+        if transfer is not None:
+            self._queue(self.BULK_IN, transfer, zlp=True)
+        return Verdict.ACCEPT
 
 
 ALL_DEVICES: dict[str, Callable[[], DeviceModel]] = {
@@ -1682,5 +1722,6 @@ ALL_DEVICES: dict[str, Callable[[], DeviceModel]] = {
     "stalling": StallingDevice,
     "disconnecting": DisconnectingDevice,
     "iso_audio": IsoAudioDevice,
+    "super_speed": SuperSpeedDevice,
 }
 """Factories for the functional models, keyed by a short name."""

@@ -47,6 +47,7 @@ class Endpoint:
     max_packet: int
     interval: int
     raw: bytes
+    ss_comp: bytes | None = None
 
     @property
     def number(self) -> int:
@@ -65,7 +66,48 @@ class Endpoint:
         return ch9.endpoint_packet_size(self.max_packet)
 
     @property
+    def max_burst(self) -> int:
+        return self.ss_comp[2] if self.ss_comp is not None else 0
+
+    @property
+    def ss_attributes(self) -> int:
+        return self.ss_comp[3] if self.ss_comp is not None else 0
+
+    @property
+    def ss_max_streams_exp(self) -> int:
+        if self.ss_comp is None or self.transfer_type != ch9.XFER_BULK:
+            return 0
+        return ch9.ss_max_streams_exp(self.ss_attributes)
+
+    @property
+    def ss_max_streams(self) -> int:
+        if self.ss_comp is None or self.transfer_type != ch9.XFER_BULK:
+            return 0
+        return ch9.ss_max_streams(self.ss_attributes)
+
+    @property
+    def ss_mult(self) -> int:
+        if self.ss_comp is None or self.transfer_type != ch9.XFER_ISOC:
+            return 1
+        return ch9.ss_mult(self.ss_attributes)
+
+    @property
+    def bytes_per_interval(self) -> int:
+        if self.ss_comp is None:
+            return 0
+        return int.from_bytes(self.ss_comp[4:6], "little")
+
+    @property
     def transfer_size(self) -> int:
+        if self.ss_comp is not None:
+            if self.packet_size == 0:
+                return 0
+            if self.transfer_type in (ch9.XFER_ISOC, ch9.XFER_INT):
+                max_interval = self.packet_size * (self.max_burst + 1) * self.ss_mult
+                if self.bytes_per_interval:
+                    return min(self.bytes_per_interval, max_interval)
+                return max_interval
+            return self.packet_size
         return ch9.endpoint_transfer_size(self.max_packet)
 
 
@@ -249,6 +291,39 @@ def parse_configuration(raw: bytes) -> Configuration:
                 )
             owners.append((number, address))
             endpoints.append(endpoint)
+        elif dtype == ch9.DT_SS_ENDPOINT_COMP:
+            if header is None or not endpoints or endpoints[-1].ss_comp is not None:
+                raise DescriptorError(
+                    "SuperSpeed endpoint companion descriptor outside an endpoint"
+                )
+            if len(body) < ch9.DT_SS_EP_COMP_SIZE:
+                raise DescriptorError("short SuperSpeed endpoint companion descriptor")
+            ep = endpoints[-1]
+            b_max_burst = body[2]
+            bm_attr = body[3]
+            if b_max_burst > 15:
+                raise DescriptorError(
+                    f"endpoint {ep.address:#04x} SuperSpeed bMaxBurst "
+                    f"{b_max_burst} exceeds 15"
+                )
+            if ep.transfer_type == ch9.XFER_BULK and (bm_attr & 0x1F) > 16:
+                raise DescriptorError(
+                    f"bulk endpoint {ep.address:#04x} SuperSpeed MaxStreams "
+                    f"exponent {bm_attr & 0x1F} exceeds 16"
+                )
+            if ep.transfer_type == ch9.XFER_ISOC and (bm_attr & 0x03) > 2:
+                raise DescriptorError(
+                    f"isochronous endpoint {ep.address:#04x} SuperSpeed Mult "
+                    f"{bm_attr & 0x03} exceeds 2"
+                )
+            endpoints[-1] = Endpoint(
+                ep.address,
+                ep.attributes,
+                ep.max_packet,
+                ep.interval,
+                ep.raw,
+                bytes(body[: ch9.DT_SS_EP_COMP_SIZE]),
+            )
         elif dtype == ch9.DT_HID and header is not None and len(body) >= 9:
             for start in range(6, 6 + 3 * body[5], 3):
                 if start + 3 > len(body):
@@ -283,6 +358,7 @@ class UdcBudget:
     max_out: int = 7
     max_number: int = 15
     iso: bool = True
+    superspeed: bool = True
 
     def __post_init__(self) -> None:
         for value in (self.max_in, self.max_out, self.max_number):
@@ -290,14 +366,18 @@ class UdcBudget:
                 raise ValueError("UDC endpoint budget values must be 0..15")
         if type(self.iso) is not bool:
             raise ValueError("UDC endpoint budget iso must be a bool")
+        if type(self.superspeed) is not bool:
+            raise ValueError("UDC endpoint budget superspeed must be a bool")
 
 
-def check_speed(speed: int) -> None:
+def check_speed(speed: int, *, superspeed: bool = True) -> None:
     if speed in (Speed.SUPER, Speed.SUPER_PLUS):
-        raise UnsupportedError(
-            "super-speed devices are unsupported (USB 2 first); attach the "
-            "device through a USB 2 cable or hub so it enumerates at high speed"
-        )
+        if not superspeed:
+            raise UnsupportedError(
+                "super-speed devices are unsupported by this UDC budget; attach the "
+                "device through a USB 2 cable or hub so it enumerates at high speed"
+            )
+        return
     if speed not in (Speed.LOW, Speed.FULL, Speed.HIGH):
         raise UnsupportedError(f"device speed {speed} is unsupported")
 
@@ -309,7 +389,8 @@ def check_supported(
     budget: UdcBudget,
 ) -> None:
     """Raise :class:`UnsupportedError` naming the first unsupported property."""
-    check_speed(speed)
+    check_speed(speed, superspeed=budget.superspeed)
+    is_ss = speed in (Speed.SUPER, Speed.SUPER_PLUS)
     if device.device_class == ch9.CLASS_HUB:
         raise UnsupportedError("hubs are unsupported; export the device behind the hub")
     for config in configs:
@@ -347,15 +428,21 @@ def check_supported(
                         )
                     if speed == Speed.LOW and kind == ch9.XFER_BULK:
                         raise UnsupportedError("low-speed bulk endpoints are invalid")
-                    if kind == ch9.XFER_BULK and endpoint.packet_size > 512:
+                    max_bulk = 1024 if is_ss else 512
+                    if kind == ch9.XFER_BULK and endpoint.packet_size > max_bulk:
                         raise UnsupportedError(
                             f"bulk endpoint {endpoint.address:#04x} wMaxPacketSize "
-                            f"{endpoint.packet_size} exceeds 512"
+                            f"{endpoint.packet_size} exceeds {max_bulk}"
                         )
                     if speed != Speed.HIGH and (endpoint.max_packet >> 11) & 3:
                         raise UnsupportedError(
                             f"endpoint {endpoint.address:#04x} high-bandwidth bits "
                             "are invalid outside high speed"
+                        )
+                    if is_ss and endpoint.ss_comp is None:
+                        raise UnsupportedError(
+                            f"super-speed endpoint {endpoint.address:#04x} "
+                            "lacks SuperSpeed companion descriptor"
                         )
                     if endpoint.number > budget.max_number:
                         raise UnsupportedError(
@@ -372,9 +459,11 @@ def check_supported(
             )
 
 
-def presented_speed(remote: int) -> Speed:
-    """Low and full speed present at full speed; high speed at high speed."""
-    check_speed(remote)
+def presented_speed(remote: int, *, superspeed: bool = True) -> Speed:
+    """Low and full speed present at full speed; high/super speeds pass through."""
+    check_speed(remote, superspeed=superspeed)
+    if remote in (Speed.SUPER, Speed.SUPER_PLUS):
+        return Speed(remote)
     return Speed.HIGH if remote == Speed.HIGH else Speed.FULL
 
 
@@ -384,13 +473,17 @@ def rewrite_device(raw: bytes, ep0_size: int) -> bytes:
     return bytes(out)
 
 
-def rewrite_configuration(raw: bytes, power_ma: int) -> bytes:
-    """Declare bus power, no remote wakeup, and the box's own current draw."""
-    if not 0 <= power_ma <= 500:
-        raise ValueError("USB 2 bus power must be 0..500 mA")
+def rewrite_configuration(raw: bytes, power_ma: int, *, bcd_usb: int = 0x0200) -> bytes:
+    """Declare bus power, no remote wakeup, and the box's own current draw.
+
+    Uses 2 mA units (0..500 mA) when ``bcd_usb < 0x0300`` and 8 mA units
+    (0..900 mA, max 112 = 896 mA) when ``bcd_usb >= 0x0300``. Subordinate
+    descriptors (including ``USB_DT_SS_ENDPOINT_COMP``) are preserved intact.
+    """
+    encoded = ch9.encode_max_power(power_ma, bcd_usb)
     out = bytearray(raw)
     out[7] = (out[7] | 0x80) & ~0x60 & 0xFF
-    out[8] = (power_ma + 1) // 2
+    out[8] = encoded
     return bytes(out)
 
 
@@ -476,11 +569,17 @@ def build_presentation(
     budget: UdcBudget | None = None,
 ) -> Presentation:
     """Fetch, validate and rewrite the remote device's descriptors."""
-    speed = presented_speed(remote_speed)
+    active_budget = budget or UdcBudget()
+    speed = presented_speed(remote_speed, superspeed=active_budget.superspeed)
+    presented_ep0 = ch9.SS_EP0_MAX_PACKET_ENC if speed >= Speed.SUPER else ep0_size
     device_raw = fetch(ch9.get_descriptor(ch9.DT_DEVICE, 0, 18))
     if device_raw is None:
         raise DescriptorError("device stalled GET_DESCRIPTOR(DEVICE)")
     device = parse_device(device_raw)
+    max_power = (
+        ch9.USB3_MAX_POWER_MA if device.bcd_usb >= 0x0300 else ch9.USB2_MAX_POWER_MA
+    )
+    effective_power = min(power_ma, max_power)
     configs: list[Configuration] = []
     config_raw: list[bytes] = []
     for index in range(device.num_configurations):
@@ -489,22 +588,28 @@ def build_presentation(
             raise DescriptorError(f"configuration {index} stalled")
         config = parse_configuration(raw)
         configs.append(config)
-        config_raw.append(rewrite_configuration(raw, power_ma))
-    check_supported(device, configs, remote_speed, budget or UdcBudget())
+        config_raw.append(
+            rewrite_configuration(raw, effective_power, bcd_usb=device.bcd_usb)
+        )
+    check_supported(device, configs, remote_speed, active_budget)
     qualifier = other = bos = None
-    if device.bcd_usb >= 0x0200:
+    if speed < Speed.SUPER and device.bcd_usb >= 0x0200:
         qualifier = fetch(ch9.get_descriptor(ch9.DT_DEVICE_QUALIFIER, 0, 10))
         if qualifier is not None:
             if len(qualifier) < 10 or qualifier[1] != ch9.DT_DEVICE_QUALIFIER:
                 raise DescriptorError("device qualifier is malformed")
-            qualifier = rewrite_device(qualifier[:10], ep0_size)
+            qualifier = rewrite_device(qualifier[:10], presented_ep0)
             raw_other = _fetch_full(fetch, ch9.DT_OTHER_SPEED_CONFIG, 0)
             if raw_other is not None:
                 parse_configuration(raw_other)
-                other = rewrite_configuration(raw_other, power_ma)
-    if device.bcd_usb >= 0x0201:
+                other = rewrite_configuration(
+                    raw_other, effective_power, bcd_usb=device.bcd_usb
+                )
+    if device.bcd_usb >= 0x0201 or speed >= Speed.SUPER:
         raw_bos = _fetch_full(fetch, ch9.DT_BOS, 0)
         if raw_bos is not None:
+            if len(raw_bos) < 5 or raw_bos[0] < 5 or raw_bos[1] != ch9.DT_BOS:
+                raise DescriptorError("BOS descriptor is malformed")
             list(iter_descriptors(raw_bos[raw_bos[0] :]))
             bos = rewrite_bos(raw_bos)
     strings: dict[tuple[int, int], bytes | None] = {}
@@ -549,7 +654,7 @@ def build_presentation(
         remote_speed=Speed(remote_speed),
         speed=speed,
         device=device,
-        device_raw=rewrite_device(device.raw, ep0_size),
+        device_raw=rewrite_device(device.raw, presented_ep0),
         configurations=tuple(configs),
         config_raw=tuple(config_raw),
         qualifier=qualifier,

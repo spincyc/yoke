@@ -223,7 +223,7 @@ def c_build(
     requests: list[bytes] = []
     probe.send(
         f"build {speed} 500 64 {budget.max_in} {budget.max_out} "
-        f"{budget.max_number} 0 {int(budget.iso)}"
+        f"{budget.max_number} 0 {int(budget.iso)} {int(budget.superspeed)}"
     )
     while True:
         line = probe.line()
@@ -299,15 +299,23 @@ def test_builder_agrees_on_corrupted_and_bounded_answers(probe: Probe) -> None:
             max_out=1 + seed % 5,
             max_number=4 + seed % 12,
             iso=(seed % 2 == 0),
+            superspeed=(seed % 3 != 0),
         )
         fetch_py = answers(ALL_DEVICES[name](), random.Random(seed))
         fetch_c = answers(ALL_DEVICES[name](), random.Random(seed))
-        speed = [Speed.LOW, Speed.FULL, Speed.HIGH, Speed.SUPER][seed % 4]
+        speed = [Speed.LOW, Speed.FULL, Speed.HIGH, Speed.SUPER, Speed.SUPER_PLUS][
+            seed % 5
+        ]
         try:
             python_requests, python = python_build(fetch_py, speed, budget)
         except (IndexError, ValueError):
             continue  # a reference crash on malformed input (e.g. empty LANGID table)
         c_requests, c = c_build(probe, fetch_c, speed, budget)
+        if c[0].startswith("fail -5 "):
+            # C enforces static compile-time bounds (e.g. interface number <= 31);
+            # Python has no such cap and continues fetching later descriptors.
+            assert c_requests == python_requests[: len(c_requests)], (seed, name)
+            continue
         assert c_requests == python_requests, (seed, name)
         assert_same(python, c, f"{name}/{seed}")
         compared += 1

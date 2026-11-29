@@ -1,0 +1,692 @@
+From: Yoke Project <yoke@spincyc.dev>
+Date: Sun, 29 Nov 2026 00:00:00 +0000
+Subject: [PATCH] usb: gadget: raw_gadget: add SuperSpeed and bulk stream support
+
+Extend the Linux 6.12.6 USB Raw Gadget driver to support USB 3.0
+SuperSpeed / SuperSpeedPlus devices while keeping existing UAPI structs
+and ioctls 0..15 100% ABI-compatible (Yoke ADR 0037):
+
+1. Accept USB_SPEED_SUPER_PLUS in USB_RAW_IOCTL_INIT alongside
+   USB_SPEED_SUPER.
+2. Add USB_RAW_IOCTL_EP_ENABLE_SS (ioctl 16) taking struct
+   usb_raw_ep_enable_ss (standard endpoint descriptor + 6-byte
+   SuperSpeed Endpoint Companion descriptor), validating both
+   descriptors, passing comp_desc to usb_gadget_ep_match_desc(), and
+   populating ep->maxpacket, ep->comp_desc, ep->maxburst, and ep->mult
+   just like composite.c:config_ep_by_speed_and_alt(). Cleanly free
+   comp_desc and reset endpoint state in error paths, EP_DISABLE, and
+   dev_free().
+3. Add USB_RAW_IOCTL_EP_ALLOC_STREAMS (ioctl 17),
+   USB_RAW_IOCTL_EP_FREE_STREAMS (ioctl 18), and
+   USB_RAW_IOCTL_EP_WRITE_SS / USB_RAW_IOCTL_EP_READ_SS (ioctls 19, 20)
+   to configure SuperSpeed bulk stream bounds and pass req->stream_id
+   (with req->is_last) into UDC request submission.
+4. Raise non-EP0 transfer length limit in raw_alloc_io_data() from
+   PAGE_SIZE to USB_RAW_EP_IO_MAX_LEN (64 KiB) using physically
+   contiguous kmalloc() allocations for UDC DMA safety, while keeping
+   EP0 transfers capped at PAGE_SIZE.
+
+---
+ drivers/usb/gadget/legacy/raw_gadget.c | 385 ++++++++++++++++++++++--
+ include/uapi/linux/usb/raw_gadget.h    |  73 +++++
+ 2 files changed, 427 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/usb/gadget/legacy/raw_gadget.c b/drivers/usb/gadget/legacy/raw_gadget.c
+index 112fd18..ed8e8d2 100644
+--- a/drivers/usb/gadget/legacy/raw_gadget.c
++++ b/drivers/usb/gadget/legacy/raw_gadget.c
+@@ -43,6 +43,12 @@ static DEFINE_IDA(driver_id_numbers);
+ 
+ #define RAW_EVENT_QUEUE_SIZE	16
+ 
++/*
++ * USB 3.0 Table 8-22 reserves Stream IDs 0, 65534 (NoStream), and 65535
++ * (Prime), leaving 1..65533 valid for SuperSpeed bulk streams.
++ */
++#define RAW_MAX_STREAMS		65533
++
+ struct raw_event_queue {
+ 	/* See the comment in raw_event_queue_fetch() for locking details. */
+ 	spinlock_t		lock;
+@@ -140,6 +146,7 @@ struct raw_ep {
+ 	enum ep_state		state;
+ 	struct usb_ep		*ep;
+ 	u8			addr;
++	u16			num_streams;
+ 	struct usb_request	*req;
+ 	bool			urb_queued;
+ 	bool			disabling;
+@@ -223,6 +230,12 @@ static void dev_free(struct kref *kref)
+ 		usb_ep_disable(dev->eps[i].ep);
+ 		usb_ep_free_request(dev->eps[i].ep, dev->eps[i].req);
+ 		kfree(dev->eps[i].ep->desc);
++		dev->eps[i].ep->desc = NULL;
++		kfree(dev->eps[i].ep->comp_desc);
++		dev->eps[i].ep->comp_desc = NULL;
++		dev->eps[i].ep->maxburst = 0;
++		dev->eps[i].ep->mult = 0;
++		dev->eps[i].num_streams = 0;
+ 		dev->eps[i].state = STATE_EP_DISABLED;
+ 	}
+ 	kfree(dev);
+@@ -497,6 +510,7 @@ static int raw_ioctl_init(struct raw_dev *dev, unsigned long value)
+ 	case USB_SPEED_FULL:
+ 	case USB_SPEED_HIGH:
+ 	case USB_SPEED_SUPER:
++	case USB_SPEED_SUPER_PLUS:
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -657,7 +671,30 @@ static int raw_ioctl_event_fetch(struct raw_dev *dev, unsigned long value)
+ }
+ 
+ static void *raw_alloc_io_data(struct usb_raw_ep_io *io, void __user *ptr,
+-				bool get_from_user)
++				bool get_from_user, size_t max_len)
++{
++	void *data;
++
++	if (copy_from_user(io, ptr, sizeof(*io)))
++		return ERR_PTR(-EFAULT);
++	if (io->ep >= USB_RAW_EPS_NUM_MAX)
++		return ERR_PTR(-EINVAL);
++	if (!usb_raw_io_flags_valid(io->flags))
++		return ERR_PTR(-EINVAL);
++	if (io->length > max_len)
++		return ERR_PTR(-EINVAL);
++	if (get_from_user)
++		data = memdup_user(ptr + sizeof(*io), io->length);
++	else {
++		data = kmalloc(io->length, GFP_KERNEL);
++		if (!data)
++			data = ERR_PTR(-ENOMEM);
++	}
++	return data;
++}
++
++static void *raw_alloc_io_ss_data(struct usb_raw_ep_io_ss *io,
++				void __user *ptr, bool get_from_user)
+ {
+ 	void *data;
+ 
+@@ -667,7 +704,9 @@ static void *raw_alloc_io_data(struct usb_raw_ep_io *io, void __user *ptr,
+ 		return ERR_PTR(-EINVAL);
+ 	if (!usb_raw_io_flags_valid(io->flags))
+ 		return ERR_PTR(-EINVAL);
+-	if (io->length > PAGE_SIZE)
++	if (io->reserved != 0)
++		return ERR_PTR(-EINVAL);
++	if (io->length > USB_RAW_EP_IO_MAX_LEN)
+ 		return ERR_PTR(-EINVAL);
+ 	if (get_from_user)
+ 		data = memdup_user(ptr + sizeof(*io), io->length);
+@@ -760,7 +799,7 @@ static int raw_ioctl_ep0_write(struct raw_dev *dev, unsigned long value)
+ 	void *data;
+ 	struct usb_raw_ep_io io;
+ 
+-	data = raw_alloc_io_data(&io, (void __user *)value, true);
++	data = raw_alloc_io_data(&io, (void __user *)value, true, PAGE_SIZE);
+ 	if (IS_ERR(data))
+ 		return PTR_ERR(data);
+ 	ret = raw_process_ep0_io(dev, &io, data, true);
+@@ -775,7 +814,7 @@ static int raw_ioctl_ep0_read(struct raw_dev *dev, unsigned long value)
+ 	struct usb_raw_ep_io io;
+ 	unsigned int length;
+ 
+-	data = raw_alloc_io_data(&io, (void __user *)value, false);
++	data = raw_alloc_io_data(&io, (void __user *)value, false, PAGE_SIZE);
+ 	if (IS_ERR(data))
+ 		return PTR_ERR(data);
+ 	ret = raw_process_ep0_io(dev, &io, data, false);
+@@ -836,28 +875,15 @@ out_unlock:
+ 	return ret;
+ }
+ 
+-static int raw_ioctl_ep_enable(struct raw_dev *dev, unsigned long value)
++static int raw_ep_enable_common(struct raw_dev *dev,
++		struct usb_endpoint_descriptor *desc,
++		struct usb_ss_ep_comp_descriptor *comp)
+ {
+ 	int ret = 0, i;
+ 	unsigned long flags;
+-	struct usb_endpoint_descriptor *desc;
+ 	struct raw_ep *ep;
+ 	bool ep_props_matched = false;
+ 
+-	desc = memdup_user((void __user *)value, sizeof(*desc));
+-	if (IS_ERR(desc))
+-		return PTR_ERR(desc);
+-
+-	/*
+-	 * Endpoints with a maxpacket length of 0 can cause crashes in UDC
+-	 * drivers.
+-	 */
+-	if (usb_endpoint_maxp(desc) == 0) {
+-		dev_dbg(dev->dev, "fail, bad endpoint maxpacket\n");
+-		kfree(desc);
+-		return -EINVAL;
+-	}
+-
+ 	spin_lock_irqsave(&dev->lock, flags);
+ 	if (dev->state != STATE_DEV_RUNNING) {
+ 		dev_dbg(dev->dev, "fail, device is not running\n");
+@@ -869,20 +895,42 @@ static int raw_ioctl_ep_enable(struct raw_dev *dev, unsigned long value)
+ 		ret = -EBUSY;
+ 		goto out_free;
+ 	}
++	if (comp && dev->driver.max_speed < USB_SPEED_SUPER) {
++		dev_dbg(&dev->gadget->dev,
++			"fail, SuperSpeed enable requested below SuperSpeed\n");
++		ret = -EINVAL;
++		goto out_free;
++	}
+ 
+ 	for (i = 0; i < dev->eps_num; i++) {
+ 		ep = &dev->eps[i];
+ 		if (ep->addr != usb_endpoint_num(desc) &&
+ 				ep->addr != USB_RAW_EP_ADDR_ANY)
+ 			continue;
+-		if (!usb_gadget_ep_match_desc(dev->gadget, ep->ep, desc, NULL))
++		if (!usb_gadget_ep_match_desc(dev->gadget, ep->ep, desc, comp))
+ 			continue;
+ 		ep_props_matched = true;
+ 		if (ep->state != STATE_EP_DISABLED)
+ 			continue;
+ 		ep->ep->desc = desc;
++		ep->ep->comp_desc = comp;
++		if (comp) {
++			ep->ep->maxpacket = usb_endpoint_maxp(desc);
++			if (usb_endpoint_xfer_control(desc))
++				ep->ep->maxburst = 1;
++			else
++				ep->ep->maxburst = comp->bMaxBurst + 1;
++			if (usb_endpoint_xfer_isoc(desc))
++				ep->ep->mult = USB_SS_MULT(comp->bmAttributes);
++			else
++				ep->ep->mult = 1;
++		}
+ 		ret = usb_ep_enable(ep->ep);
+ 		if (ret < 0) {
++			ep->ep->desc = NULL;
++			ep->ep->comp_desc = NULL;
++			ep->ep->maxburst = 0;
++			ep->ep->mult = 0;
+ 			dev_err(&dev->gadget->dev,
+ 				"fail, usb_ep_enable returned %d\n", ret);
+ 			goto out_free;
+@@ -892,9 +940,14 @@ static int raw_ioctl_ep_enable(struct raw_dev *dev, unsigned long value)
+ 			dev_err(&dev->gadget->dev,
+ 				"fail, usb_ep_alloc_request failed\n");
+ 			usb_ep_disable(ep->ep);
++			ep->ep->desc = NULL;
++			ep->ep->comp_desc = NULL;
++			ep->ep->maxburst = 0;
++			ep->ep->mult = 0;
+ 			ret = -ENOMEM;
+ 			goto out_free;
+ 		}
++		ep->num_streams = 0;
+ 		ep->state = STATE_EP_ENABLED;
+ 		ep->ep->driver_data = ep;
+ 		ret = i;
+@@ -910,12 +963,89 @@ static int raw_ioctl_ep_enable(struct raw_dev *dev, unsigned long value)
+ 	}
+ 
+ out_free:
++	kfree(comp);
+ 	kfree(desc);
+ out_unlock:
+ 	spin_unlock_irqrestore(&dev->lock, flags);
+ 	return ret;
+ }
+ 
++static int raw_ioctl_ep_enable(struct raw_dev *dev, unsigned long value)
++{
++	struct usb_endpoint_descriptor *desc;
++
++	desc = memdup_user((void __user *)value, sizeof(*desc));
++	if (IS_ERR(desc))
++		return PTR_ERR(desc);
++
++	/*
++	 * Endpoints with a maxpacket length of 0 can cause crashes in UDC
++	 * drivers.
++	 */
++	if (usb_endpoint_maxp(desc) == 0) {
++		dev_dbg(dev->dev, "fail, bad endpoint maxpacket\n");
++		kfree(desc);
++		return -EINVAL;
++	}
++
++	return raw_ep_enable_common(dev, desc, NULL);
++}
++
++static int raw_ioctl_ep_enable_ss(struct raw_dev *dev, unsigned long value)
++{
++	struct usb_raw_ep_enable_ss arg;
++	struct usb_endpoint_descriptor *desc;
++	struct usb_ss_ep_comp_descriptor *comp;
++
++	if (copy_from_user(&arg, (void __user *)value, sizeof(arg)))
++		return -EFAULT;
++
++	if (arg.desc.bLength < USB_DT_ENDPOINT_SIZE ||
++			arg.desc.bDescriptorType != USB_DT_ENDPOINT) {
++		dev_dbg(dev->dev, "fail, bad endpoint descriptor header\n");
++		return -EINVAL;
++	}
++	if (usb_endpoint_maxp(&arg.desc) == 0) {
++		dev_dbg(dev->dev, "fail, bad endpoint maxpacket\n");
++		return -EINVAL;
++	}
++	if (arg.comp.bLength < USB_DT_SS_EP_COMP_SIZE ||
++			arg.comp.bDescriptorType != USB_DT_SS_ENDPOINT_COMP) {
++		dev_dbg(dev->dev,
++			"fail, bad SuperSpeed companion descriptor header\n");
++		return -EINVAL;
++	}
++	if (arg.comp.bMaxBurst > 15) {
++		dev_dbg(dev->dev, "fail, bad SuperSpeed bMaxBurst\n");
++		return -EINVAL;
++	}
++	if (usb_endpoint_xfer_bulk(&arg.desc) &&
++			(arg.comp.bmAttributes & 0x1f) > 16) {
++		dev_dbg(dev->dev, "fail, bad SuperSpeed bulk MaxStreams\n");
++		return -EINVAL;
++	}
++	if (usb_endpoint_xfer_isoc(&arg.desc) &&
++			(arg.comp.bmAttributes & 0x03) > 2) {
++		dev_dbg(dev->dev, "fail, bad SuperSpeed isoc Mult\n");
++		return -EINVAL;
++	}
++	if (usb_endpoint_xfer_control(&arg.desc) && arg.comp.bMaxBurst != 0) {
++		dev_dbg(dev->dev, "fail, SuperSpeed control bMaxBurst must be 0\n");
++		return -EINVAL;
++	}
++
++	desc = kmemdup(&arg.desc, sizeof(*desc), GFP_KERNEL);
++	if (!desc)
++		return -ENOMEM;
++	comp = kmemdup(&arg.comp, sizeof(*comp), GFP_KERNEL);
++	if (!comp) {
++		kfree(desc);
++		return -ENOMEM;
++	}
++
++	return raw_ep_enable_common(dev, desc, comp);
++}
++
+ static int raw_ioctl_ep_disable(struct raw_dev *dev, unsigned long value)
+ {
+ 	int ret = 0, i = value;
+@@ -962,6 +1092,12 @@ static int raw_ioctl_ep_disable(struct raw_dev *dev, unsigned long value)
+ 	spin_lock_irqsave(&dev->lock, flags);
+ 	usb_ep_free_request(dev->eps[i].ep, dev->eps[i].req);
+ 	kfree(dev->eps[i].ep->desc);
++	dev->eps[i].ep->desc = NULL;
++	kfree(dev->eps[i].ep->comp_desc);
++	dev->eps[i].ep->comp_desc = NULL;
++	dev->eps[i].ep->maxburst = 0;
++	dev->eps[i].ep->mult = 0;
++	dev->eps[i].num_streams = 0;
+ 	dev->eps[i].state = STATE_EP_DISABLED;
+ 	dev->eps[i].disabling = false;
+ 
+@@ -970,6 +1106,118 @@ out_unlock:
+ 	return ret;
+ }
+ 
++static int raw_ioctl_ep_alloc_streams(struct raw_dev *dev, unsigned long value)
++{
++	struct usb_raw_ep_streams arg;
++	struct raw_ep *ep;
++	unsigned long flags;
++	unsigned int desc_streams, hw_exp, hw_streams, max_streams;
++	int ret = 0;
++
++	if (copy_from_user(&arg, (void __user *)value, sizeof(arg)))
++		return -EFAULT;
++
++	spin_lock_irqsave(&dev->lock, flags);
++	if (dev->state != STATE_DEV_RUNNING) {
++		dev_dbg(dev->dev, "fail, device is not running\n");
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	if (!dev->gadget) {
++		dev_dbg(dev->dev, "fail, gadget is not bound\n");
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++	if (arg.ep >= (u32)dev->eps_num) {
++		dev_dbg(&dev->gadget->dev, "fail, invalid endpoint\n");
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	ep = &dev->eps[arg.ep];
++	if (ep->state != STATE_EP_ENABLED) {
++		dev_dbg(&dev->gadget->dev, "fail, endpoint is not enabled\n");
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	if (ep->disabling || ep->urb_queued) {
++		dev_dbg(&dev->gadget->dev, "fail, endpoint busy\n");
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++	if (!ep->ep->comp_desc || !usb_endpoint_xfer_bulk(ep->ep->desc)) {
++		dev_dbg(&dev->gadget->dev,
++			"fail, streams require a SuperSpeed bulk endpoint\n");
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	if (!ep->ep->max_streams) {
++		dev_dbg(&dev->gadget->dev,
++			"fail, UDC endpoint does not support bulk streams\n");
++		ret = -EOPNOTSUPP;
++		goto out_unlock;
++	}
++
++	desc_streams = usb_ss_max_streams(ep->ep->comp_desc);
++	hw_exp = min_t(unsigned int, ep->ep->max_streams, 16);
++	hw_streams = 1U << hw_exp;
++	max_streams = min(desc_streams, hw_streams);
++	max_streams = min_t(unsigned int, max_streams, RAW_MAX_STREAMS);
++	if (arg.num_streams == 0 || arg.num_streams > max_streams) {
++		dev_dbg(&dev->gadget->dev,
++			"fail, requested streams %u exceeds limit %u\n",
++			arg.num_streams, max_streams);
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++
++	ep->num_streams = (u16)arg.num_streams;
++	ret = ep->num_streams;
++
++out_unlock:
++	spin_unlock_irqrestore(&dev->lock, flags);
++	return ret;
++}
++
++static int raw_ioctl_ep_free_streams(struct raw_dev *dev, unsigned long value)
++{
++	int ret = 0;
++	unsigned long flags;
++	struct raw_ep *ep;
++
++	spin_lock_irqsave(&dev->lock, flags);
++	if (dev->state != STATE_DEV_RUNNING) {
++		dev_dbg(dev->dev, "fail, device is not running\n");
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	if (!dev->gadget) {
++		dev_dbg(dev->dev, "fail, gadget is not bound\n");
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++	if (value >= (unsigned long)dev->eps_num) {
++		dev_dbg(&dev->gadget->dev, "fail, invalid endpoint\n");
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	ep = &dev->eps[value];
++	if (ep->state != STATE_EP_ENABLED) {
++		dev_dbg(&dev->gadget->dev, "fail, endpoint is not enabled\n");
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++	if (ep->disabling || ep->urb_queued) {
++		dev_dbg(&dev->gadget->dev, "fail, endpoint busy\n");
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++	ep->num_streams = 0;
++
++out_unlock:
++	spin_unlock_irqrestore(&dev->lock, flags);
++	return ret;
++}
++
+ static int raw_ioctl_ep_set_clear_halt_wedge(struct raw_dev *dev,
+ 		unsigned long value, bool set, bool halt)
+ {
+@@ -1054,8 +1302,9 @@ static void gadget_ep_complete(struct usb_ep *ep, struct usb_request *req)
+ 	complete((struct completion *)req->context);
+ }
+ 
+-static int raw_process_ep_io(struct raw_dev *dev, struct usb_raw_ep_io *io,
+-				void *data, bool in)
++static int raw_process_ep_io(struct raw_dev *dev, u16 ep_idx, u16 io_flags,
++				u32 io_length, u16 stream_id, void *data,
++				bool in)
+ {
+ 	int ret = 0;
+ 	unsigned long flags;
+@@ -1073,12 +1322,12 @@ static int raw_process_ep_io(struct raw_dev *dev, struct usb_raw_ep_io *io,
+ 		ret = -EBUSY;
+ 		goto out_unlock;
+ 	}
+-	if (io->ep >= dev->eps_num) {
++	if (ep_idx >= dev->eps_num) {
+ 		dev_dbg(&dev->gadget->dev, "fail, invalid endpoint\n");
+ 		ret = -EINVAL;
+ 		goto out_unlock;
+ 	}
+-	ep = &dev->eps[io->ep];
++	ep = &dev->eps[ep_idx];
+ 	if (ep->state != STATE_EP_ENABLED) {
+ 		dev_dbg(&dev->gadget->dev, "fail, endpoint is not enabled\n");
+ 		ret = -EBUSY;
+@@ -1100,13 +1349,29 @@ static int raw_process_ep_io(struct raw_dev *dev, struct usb_raw_ep_io *io,
+ 		ret = -EINVAL;
+ 		goto out_unlock;
+ 	}
++	if (ep->num_streams) {
++		if (stream_id == 0 || stream_id > ep->num_streams) {
++			dev_dbg(&dev->gadget->dev,
++				"fail, invalid stream_id %u (max %u)\n",
++				stream_id, ep->num_streams);
++			ret = -EINVAL;
++			goto out_unlock;
++		}
++	} else if (stream_id != 0) {
++		dev_dbg(&dev->gadget->dev,
++			"fail, streams not allocated on endpoint\n");
++		ret = -EINVAL;
++		goto out_unlock;
++	}
+ 
+ 	ep->dev = dev;
+ 	ep->req->context = &done;
+ 	ep->req->complete = gadget_ep_complete;
+ 	ep->req->buf = data;
+-	ep->req->length = io->length;
+-	ep->req->zero = usb_raw_io_flags_zero(io->flags);
++	ep->req->length = io_length;
++	ep->req->zero = usb_raw_io_flags_zero(io_flags);
++	ep->req->stream_id = stream_id;
++	ep->req->is_last = stream_id ? 1 : 0;
+ 	ep->urb_queued = true;
+ 	spin_unlock_irqrestore(&dev->lock, flags);
+ 
+@@ -1146,10 +1411,11 @@ static int raw_ioctl_ep_write(struct raw_dev *dev, unsigned long value)
+ 	char *data;
+ 	struct usb_raw_ep_io io;
+ 
+-	data = raw_alloc_io_data(&io, (void __user *)value, true);
++	data = raw_alloc_io_data(&io, (void __user *)value, true,
++				USB_RAW_EP_IO_MAX_LEN);
+ 	if (IS_ERR(data))
+ 		return PTR_ERR(data);
+-	ret = raw_process_ep_io(dev, &io, data, true);
++	ret = raw_process_ep_io(dev, io.ep, io.flags, io.length, 0, data, true);
+ 	kfree(data);
+ 	return ret;
+ }
+@@ -1161,10 +1427,52 @@ static int raw_ioctl_ep_read(struct raw_dev *dev, unsigned long value)
+ 	struct usb_raw_ep_io io;
+ 	unsigned int length;
+ 
+-	data = raw_alloc_io_data(&io, (void __user *)value, false);
++	data = raw_alloc_io_data(&io, (void __user *)value, false,
++				USB_RAW_EP_IO_MAX_LEN);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++	ret = raw_process_ep_io(dev, io.ep, io.flags, io.length, 0, data,
++				false);
++	if (ret < 0)
++		goto free;
++
++	length = min(io.length, (unsigned int)ret);
++	if (copy_to_user((void __user *)(value + sizeof(io)), data, length))
++		ret = -EFAULT;
++	else
++		ret = length;
++free:
++	kfree(data);
++	return ret;
++}
++
++static int raw_ioctl_ep_write_ss(struct raw_dev *dev, unsigned long value)
++{
++	int ret = 0;
++	char *data;
++	struct usb_raw_ep_io_ss io;
++
++	data = raw_alloc_io_ss_data(&io, (void __user *)value, true);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++	ret = raw_process_ep_io(dev, io.ep, io.flags, io.length, io.stream_id,
++				data, true);
++	kfree(data);
++	return ret;
++}
++
++static int raw_ioctl_ep_read_ss(struct raw_dev *dev, unsigned long value)
++{
++	int ret = 0;
++	char *data;
++	struct usb_raw_ep_io_ss io;
++	unsigned int length;
++
++	data = raw_alloc_io_ss_data(&io, (void __user *)value, false);
+ 	if (IS_ERR(data))
+ 		return PTR_ERR(data);
+-	ret = raw_process_ep_io(dev, &io, data, false);
++	ret = raw_process_ep_io(dev, io.ep, io.flags, io.length, io.stream_id,
++				data, false);
+ 	if (ret < 0)
+ 		goto free;
+ 
+@@ -1350,6 +1658,21 @@ static long raw_ioctl(struct file *fd, unsigned int cmd, unsigned long value)
+ 		ret = raw_ioctl_ep_set_clear_halt_wedge(
+ 					dev, value, true, false);
+ 		break;
++	case USB_RAW_IOCTL_EP_ENABLE_SS:
++		ret = raw_ioctl_ep_enable_ss(dev, value);
++		break;
++	case USB_RAW_IOCTL_EP_ALLOC_STREAMS:
++		ret = raw_ioctl_ep_alloc_streams(dev, value);
++		break;
++	case USB_RAW_IOCTL_EP_FREE_STREAMS:
++		ret = raw_ioctl_ep_free_streams(dev, value);
++		break;
++	case USB_RAW_IOCTL_EP_WRITE_SS:
++		ret = raw_ioctl_ep_write_ss(dev, value);
++		break;
++	case USB_RAW_IOCTL_EP_READ_SS:
++		ret = raw_ioctl_ep_read_ss(dev, value);
++		break;
+ 	default:
+ 		ret = -EINVAL;
+ 	}
+diff --git a/include/uapi/linux/usb/raw_gadget.h b/include/uapi/linux/usb/raw_gadget.h
+index f0224a8..4c86a1e 100644
+--- a/include/uapi/linux/usb/raw_gadget.h
++++ b/include/uapi/linux/usb/raw_gadget.h
+@@ -103,6 +103,53 @@ struct usb_raw_ep_io {
+ 	__u8		data[];
+ };
+ 
++/*
++ * Maximum data length for non-EP0 transfers (USB_RAW_IOCTL_EP_WRITE/READ and
++ * USB_RAW_IOCTL_EP_WRITE_SS/READ_SS). Allocated with kmalloc() so UDC DMA
++ * mapping always receives physically contiguous memory. EP0 transfers remain
++ * capped at PAGE_SIZE.
++ */
++#define USB_RAW_EP_IO_MAX_LEN	(64 * 1024)
++
++/*
++ * struct usb_raw_ep_enable_ss - argument for USB_RAW_IOCTL_EP_ENABLE_SS ioctl.
++ * @desc: Standard USB endpoint descriptor.
++ * @comp: USB 3.0 SuperSpeed Endpoint Companion descriptor.
++ */
++struct usb_raw_ep_enable_ss {
++	struct usb_endpoint_descriptor		desc;
++	struct usb_ss_ep_comp_descriptor	comp;
++};
++
++/*
++ * struct usb_raw_ep_streams - argument for USB_RAW_IOCTL_EP_ALLOC_STREAMS ioctl.
++ * @ep: Endpoint handle as returned by USB_RAW_IOCTL_EP_ENABLE_SS.
++ * @num_streams: Number of SuperSpeed bulk streams to configure (1..65533).
++ */
++struct usb_raw_ep_streams {
++	__u32		ep;
++	__u32		num_streams;
++};
++
++/*
++ * struct usb_raw_ep_io_ss - argument for USB_RAW_IOCTL_EP_WRITE_SS/READ_SS.
++ * @ep: Endpoint handle as returned by USB_RAW_IOCTL_EP_ENABLE[_SS].
++ * @flags: Same flags as struct usb_raw_ep_io.
++ * @length: Length of data (up to USB_RAW_EP_IO_MAX_LEN).
++ * @stream_id: SuperSpeed bulk stream ID (0 when streams are not allocated,
++ *     otherwise 1..num_streams).
++ * @reserved: Reserved for future extensions; must be 0.
++ * @data: Data to send for WRITE_SS or buffer to store received data for READ_SS.
++ */
++struct usb_raw_ep_io_ss {
++	__u16		ep;
++	__u16		flags;
++	__u32		length;
++	__u16		stream_id;
++	__u16		reserved;
++	__u8		data[];
++};
++
+ /* Maximum number of non-control endpoints in struct usb_raw_eps_info. */
+ #define USB_RAW_EPS_NUM_MAX	30
+ 
+@@ -256,4 +303,30 @@ struct usb_raw_eps_info {
+ #define USB_RAW_IOCTL_EP_CLEAR_HALT	_IOW('U', 14, __u32)
+ #define USB_RAW_IOCTL_EP_SET_WEDGE	_IOW('U', 15, __u32)
+ 
++/*
++ * Finds an endpoint that satisfies the parameters specified in the provided
++ * standard and SuperSpeed Endpoint Companion descriptors and enables it.
++ * Accepts a pointer to struct usb_raw_ep_enable_ss as an argument.
++ * Returns enabled endpoint handle on success or negative error code on failure.
++ */
++#define USB_RAW_IOCTL_EP_ENABLE_SS	_IOW('U', 16, struct usb_raw_ep_enable_ss)
++
++/*
++ * Configures or releases SuperSpeed bulk streams on an enabled endpoint.
++ * EP_ALLOC_STREAMS accepts a pointer to struct usb_raw_ep_streams and returns
++ * the active stream count on success. EP_FREE_STREAMS accepts the endpoint
++ * handle as an argument and returns 0 on success.
++ */
++#define USB_RAW_IOCTL_EP_ALLOC_STREAMS	_IOW('U', 17, struct usb_raw_ep_streams)
++#define USB_RAW_IOCTL_EP_FREE_STREAMS	_IOW('U', 18, __u32)
++
++/*
++ * SuperSpeed variants of USB_RAW_IOCTL_EP_WRITE/READ carrying a bulk stream ID.
++ * Accepts a pointer to struct usb_raw_ep_io_ss as an argument.
++ * Returns length of transferred data on success or negative error code on
++ * failure.
++ */
++#define USB_RAW_IOCTL_EP_WRITE_SS	_IOW('U', 19, struct usb_raw_ep_io_ss)
++#define USB_RAW_IOCTL_EP_READ_SS	_IOWR('U', 20, struct usb_raw_ep_io_ss)
++
+ #endif /* _UAPI__LINUX_USB_RAW_GADGET_H */

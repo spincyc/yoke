@@ -914,11 +914,49 @@ static void test_raw_gadget_abi(void)
     info.caps.type_bulk = 1;
     info.caps.dir_in = 1;
     info.limits.maxpacket_limit = 1024;
+    info.limits.max_streams = 4;
     yusb_udc_ep_t ep;
     CHECK(rg_unpack_eps((const uint8_t *)&info, 1, &ep, 1) == 1);
-    CHECK(ep.number == 3 && ep.bulk && ep.dir_in && !ep.dir_out && ep.maxpacket_limit == 1024);
+    CHECK(ep.number == 3 && ep.bulk && ep.dir_in && !ep.dir_out &&
+          ep.maxpacket_limit == 1024 && ep.max_streams == 4);
     puts("raw_gadget.h checked");
 #endif
+    /* ADR 0037 SuperSpeed raw_gadget ABI constants & packing helpers */
+    CHECK(RG_IOCTL_EP_ENABLE_SS == 0x400f5510ul);
+    CHECK(RG_IOCTL_EP_ALLOC_STREAMS == 0x40085511ul);
+    CHECK(RG_IOCTL_EP_FREE_STREAMS == 0x40045512ul);
+    CHECK(RG_IOCTL_EP_WRITE_SS == 0x400c5513ul);
+    CHECK(RG_IOCTL_EP_READ_SS == 0xc00c5514ul);
+    CHECK(RG_EP_IO_MAX_LEN == 65536u);
+    uint8_t ep_desc[7] = {7, YUSB_DT_ENDPOINT, 0x81, YUSB_XFER_BULK, 0x00, 0x04, 0};
+    uint8_t ss_comp[6] = {6, YUSB_DT_SS_ENDPOINT_COMP, 15, 4, 0, 0};
+    uint8_t enable_ss[RG_EP_ENABLE_SS_SIZE];
+    CHECK(rg_pack_ep_enable_ss(enable_ss, ep_desc, sizeof(ep_desc), ss_comp) == 0);
+    CHECK(enable_ss[2] == 0x81 && enable_ss[9] == 6 && enable_ss[10] == 0x30 && enable_ss[11] == 15);
+    uint8_t bad_comp[6] = {6, 0x29, 0, 0, 0, 0};
+    CHECK(rg_pack_ep_enable_ss(enable_ss, ep_desc, sizeof(ep_desc), bad_comp) < 0);
+    uint8_t streams_arg[RG_EP_STREAMS_SIZE];
+    rg_pack_ep_streams(streams_arg, 2, 16);
+    uint32_t s_ep = 0, s_num = 0;
+    memcpy(&s_ep, streams_arg, 4);
+    memcpy(&s_num, streams_arg + 4, 4);
+    CHECK(s_ep == 2 && s_num == 16);
+    uint8_t io_ss[RG_EP_IO_SS_SIZE + 4] = {0};
+    rg_pack_io_ss(io_ss, 1, 16384, 7, true);
+    uint16_t io_ep = 0, io_fl = 0, io_sid = 0, io_res = 99;
+    uint32_t io_len = 0;
+    memcpy(&io_ep, io_ss, 2);
+    memcpy(&io_fl, io_ss + 2, 2);
+    memcpy(&io_len, io_ss + 4, 4);
+    memcpy(&io_sid, io_ss + 8, 2);
+    memcpy(&io_res, io_ss + 10, 2);
+    CHECK(io_ep == 1 && io_fl == RG_IO_FLAGS_ZERO && io_len == 16384 && io_sid == 7 && io_res == 0);
+    uint8_t mp_out = 0;
+    CHECK(yusb_encode_max_power(900, 0x0300, &mp_out) == YUSB_OK && mp_out == 112);
+    CHECK(yusb_max_power_ma(mp_out, 0x0300) == 896);
+    CHECK(yusb_encode_max_power(901, 0x0300, &mp_out) == YUSB_ERR_RANGE);
+    CHECK(yusb_encode_max_power(500, 0x0200, &mp_out) == YUSB_OK && mp_out == 250);
+    CHECK(yusb_max_power_ma(mp_out, 0x0200) == 500);
     uint8_t init[RG_INIT_SIZE];
     CHECK(rg_pack_init(init, "dwc3-gadget", "fcc00000.usb", 3) == 0 && init[256] == 3);
     CHECK(rg_pack_init(init, "", "x", 3) < 0);
@@ -964,7 +1002,7 @@ static void test_footprints(void)
     policy.max_transfer = 4096;
     policy.in_depth_bulk = policy.in_depth_interrupt = 2;
     policy.bot_in_slots = 2;
-    policy.budget = (yusb_budget_t){4, 4, 6, false};
+    policy.budget = (yusb_budget_t){4, 4, 6, false, false};
     f = yusb_proxy_footprint(&policy, NULL);
     CHECK(f.create < 60 * 1024);
     /* A forwarded request longer than ep0_max is STALLed locally. */

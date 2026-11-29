@@ -13,6 +13,7 @@ void yusb_policy_defaults(yusb_policy_t *p)
     p->budget.max_out = 7;
     p->budget.max_number = 15;
     p->budget.iso = true;
+    p->budget.superspeed = true;
     p->in_depth_bulk = 16;
     p->in_depth_interrupt = 2;
     p->in_depth_iso = 8;
@@ -42,7 +43,10 @@ static bool depth_ok(unsigned v) { return v >= 1 && v <= 64; }
 
 int yusb_policy_check(const yusb_policy_t *p, char *why, size_t cap)
 {
-    if (p->power_ma > 500) return bad(why, cap, "power_ma must be 0..500 (USB 2 bus power)");
+    unsigned max_power = p->budget.superspeed ? YUSB_USB3_MAX_POWER_MA : YUSB_USB2_MAX_POWER_MA;
+    if (p->power_ma > max_power)
+        return bad(why, cap,
+                   p->budget.superspeed ? "power_ma must be 0..900" : "power_ma must be 0..500");
     if (p->ep0_size != 8 && p->ep0_size != 16 && p->ep0_size != 32 && p->ep0_size != 64)
         return bad(why, cap, "ep0_size must be 8, 16, 32 or 64");
     if (p->budget.max_in > 15 || p->budget.max_out > 15 || p->budget.max_number > 15)
@@ -190,6 +194,12 @@ void yusb_decide(const yusb_setup_t *setup, const yusb_presentation_t *p,
     if (request == YUSB_REQ_SET_ADDRESS) {
         if (is_in || setup->length) stall(d, "malformed standard request");
         else d->kind = YUSB_D_ACK;   /* the UDC owns addressing */
+        return;
+    }
+    if (request == YUSB_REQ_SET_ISOCH_DELAY && recipient == YUSB_RECIP_DEVICE &&
+        p->speed >= YUSB_SPEED_SUPER) {
+        if (is_in || setup->length) stall(d, "malformed standard request");
+        else d->kind = YUSB_D_ACK;
         return;
     }
     if (request == YUSB_REQ_SET_CONFIGURATION && recipient == YUSB_RECIP_DEVICE) {

@@ -173,6 +173,37 @@ int yusb_parse_config(const uint8_t *raw, size_t len, yusb_config_t *out, char *
             e->interval = body[6];
             e->raw_len = (uint8_t)(n < sizeof(e->raw) ? n : sizeof(e->raw));
             memcpy(e->raw, body, e->raw_len);
+            e->has_ss_comp = false;
+        } else if (type == YUSB_DT_SS_ENDPOINT_COMP) {
+            if (!open)
+                return fail(YUSB_ERR_DESCRIPTOR, why, cap,
+                            "SuperSpeed endpoint companion descriptor outside an endpoint");
+            yusb_alt_t *a = &out->alts[out->num_alts - 1];
+            if (out->num_endpoints == a->first_endpoint ||
+                out->endpoints[out->num_endpoints - 1].has_ss_comp)
+                return fail(YUSB_ERR_DESCRIPTOR, why, cap,
+                            "SuperSpeed endpoint companion descriptor outside an endpoint");
+            if (n < YUSB_DT_SS_EP_COMP_SIZE)
+                return fail(YUSB_ERR_DESCRIPTOR, why, cap,
+                            "short SuperSpeed endpoint companion descriptor");
+            yusb_endpoint_t *e = &out->endpoints[out->num_endpoints - 1];
+            unsigned b_max_burst = body[2];
+            unsigned bm_attr = body[3];
+            unsigned xfer = yusb_ep_type(e);
+            if (b_max_burst > 15)
+                return fail(YUSB_ERR_DESCRIPTOR, why, cap,
+                            "endpoint 0x%02x SuperSpeed bMaxBurst %u exceeds 15",
+                            e->address, b_max_burst);
+            if (xfer == YUSB_XFER_BULK && (bm_attr & 0x1fu) > 16)
+                return fail(YUSB_ERR_DESCRIPTOR, why, cap,
+                            "bulk endpoint 0x%02x SuperSpeed MaxStreams exponent %u exceeds 16",
+                            e->address, bm_attr & 0x1fu);
+            if (xfer == YUSB_XFER_ISOC && (bm_attr & 0x03u) > 2)
+                return fail(YUSB_ERR_DESCRIPTOR, why, cap,
+                            "isochronous endpoint 0x%02x SuperSpeed Mult %u exceeds 2",
+                            e->address, bm_attr & 0x03u);
+            memcpy(e->ss_comp, body, YUSB_DT_SS_EP_COMP_SIZE);
+            e->has_ss_comp = true;
         } else if (type == YUSB_DT_HID && open && n >= 9) {
             yusb_alt_t *a = &out->alts[out->num_alts - 1];
             for (size_t start = 6; start < 6 + 3u * body[5]; start += 3) {
@@ -234,12 +265,18 @@ void yusb_rewrite_device(uint8_t *raw, size_t len, unsigned ep0_size)
     if (len > 7) raw[7] = (uint8_t)ep0_size;
 }
 
+int yusb_rewrite_config_for_bcd(uint8_t *raw, size_t len, unsigned power_ma, unsigned bcd_usb)
+{
+    uint8_t encoded = 0;
+    if (len < 9 || yusb_encode_max_power(power_ma, bcd_usb, &encoded)) return YUSB_ERR_RANGE;
+    raw[7] = (uint8_t)((raw[7] | 0x80u) & ~0x60u);
+    raw[8] = encoded;
+    return YUSB_OK;
+}
+
 int yusb_rewrite_config(uint8_t *raw, size_t len, unsigned power_ma)
 {
-    if (power_ma > 500 || len < 9) return YUSB_ERR_RANGE;
-    raw[7] = (uint8_t)((raw[7] | 0x80u) & ~0x60u);
-    raw[8] = (uint8_t)((power_ma + 1) / 2);
-    return YUSB_OK;
+    return yusb_rewrite_config_for_bcd(raw, len, power_ma, 0x0200u);
 }
 
 int yusb_rewrite_bos(uint8_t *raw, size_t len)
@@ -256,39 +293,61 @@ int yusb_rewrite_bos(uint8_t *raw, size_t len)
     return YUSB_OK;
 }
 
-bool yusb_udc_ep_supports(const yusb_udc_ep_t *ep, unsigned address, unsigned type,
-                          unsigned packet_size)
+bool yusb_udc_ep_supports_ss(const yusb_udc_ep_t *ep, unsigned address, unsigned type,
+                             unsigned packet_size, unsigned max_streams_exp)
 {
     bool number = ep->number == YUSB_UDC_EP_ANY || ep->number == (address & 0x0fu);
     bool dir = (address & 0x80u) ? ep->dir_in : ep->dir_out;
     bool kind = type == YUSB_XFER_BULK ? ep->bulk : type == YUSB_XFER_INT ? ep->interrupt
               : type == YUSB_XFER_ISOC ? ep->iso : false;
-    return number && dir && kind && packet_size <= ep->maxpacket_limit;
+    return number && dir && kind && packet_size <= ep->maxpacket_limit &&
+           max_streams_exp <= ep->max_streams;
 }
 
-int yusb_check_speed(unsigned speed, char *why, size_t cap)
+bool yusb_udc_ep_supports(const yusb_udc_ep_t *ep, unsigned address, unsigned type,
+                          unsigned packet_size)
 {
-    if (speed == YUSB_SPEED_SUPER || speed == YUSB_SPEED_SUPER_PLUS)
-        return fail(YUSB_ERR_UNSUPPORTED, why, cap,
-                    "super-speed devices are unsupported (USB 2 first); attach the device "
-                    "through a USB 2 cable or hub so it enumerates at high speed");
+    return yusb_udc_ep_supports_ss(ep, address, type, packet_size, 0);
+}
+
+int yusb_check_speed_for(unsigned speed, bool superspeed, char *why, size_t cap)
+{
+    if (speed == YUSB_SPEED_SUPER || speed == YUSB_SPEED_SUPER_PLUS) {
+        if (!superspeed)
+            return fail(YUSB_ERR_UNSUPPORTED, why, cap,
+                        "super-speed devices are unsupported by this UDC budget; attach the "
+                        "device through a USB 2 cable or hub so it enumerates at high speed");
+        return YUSB_OK;
+    }
     if (speed != YUSB_SPEED_LOW && speed != YUSB_SPEED_FULL && speed != YUSB_SPEED_HIGH)
         return fail(YUSB_ERR_UNSUPPORTED, why, cap, "device speed %u is unsupported", speed);
     return YUSB_OK;
 }
 
+int yusb_check_speed(unsigned speed, char *why, size_t cap)
+{
+    return yusb_check_speed_for(speed, true, why, cap);
+}
+
+yusb_speed_t yusb_presented_speed_for(unsigned remote, bool superspeed)
+{
+    if (yusb_check_speed_for(remote, superspeed, NULL, 0)) return YUSB_SPEED_UNKNOWN;
+    if (remote == YUSB_SPEED_SUPER || remote == YUSB_SPEED_SUPER_PLUS) return (yusb_speed_t)remote;
+    return remote == YUSB_SPEED_HIGH ? YUSB_SPEED_HIGH : YUSB_SPEED_FULL;
+}
+
 yusb_speed_t yusb_presented_speed(unsigned remote)
 {
-    if (yusb_check_speed(remote, NULL, 0)) return YUSB_SPEED_UNKNOWN;
-    return remote == YUSB_SPEED_HIGH ? YUSB_SPEED_HIGH : YUSB_SPEED_FULL;
+    return yusb_presented_speed_for(remote, true);
 }
 
 int yusb_check_supported(const yusb_device_desc_t *device, const yusb_config_t *configs,
                          size_t count, unsigned speed, const yusb_budget_t *budget,
                          char *why, size_t cap)
 {
-    int rc = yusb_check_speed(speed, why, cap);
+    int rc = yusb_check_speed_for(speed, budget->superspeed, why, cap);
     if (rc) return rc;
+    bool is_ss = speed == YUSB_SPEED_SUPER || speed == YUSB_SPEED_SUPER_PLUS;
     if (device->cls == YUSB_CLASS_HUB)
         return fail(YUSB_ERR_UNSUPPORTED, why, cap,
                     "hubs are unsupported; export the device behind the hub");
@@ -333,13 +392,18 @@ int yusb_check_supported(const yusb_device_desc_t *device, const yusb_config_t *
                 if (speed == YUSB_SPEED_LOW && type == YUSB_XFER_BULK)
                     return fail(YUSB_ERR_UNSUPPORTED, why, cap,
                                 "low-speed bulk endpoints are invalid");
-                if (type == YUSB_XFER_BULK && yusb_packet_size(e->max_packet) > 512)
+                unsigned max_bulk = is_ss ? 1024u : 512u;
+                if (type == YUSB_XFER_BULK && yusb_packet_size(e->max_packet) > max_bulk)
                     return fail(YUSB_ERR_UNSUPPORTED, why, cap,
-                                "bulk endpoint 0x%02x wMaxPacketSize %u exceeds 512",
-                                e->address, yusb_packet_size(e->max_packet));
+                                "bulk endpoint 0x%02x wMaxPacketSize %u exceeds %u",
+                                e->address, yusb_packet_size(e->max_packet), max_bulk);
                 if (speed != YUSB_SPEED_HIGH && ((e->max_packet >> 11) & 3u))
                     return fail(YUSB_ERR_UNSUPPORTED, why, cap,
                                 "endpoint 0x%02x high-bandwidth bits are invalid outside high speed",
+                                e->address);
+                if (is_ss && !e->has_ss_comp)
+                    return fail(YUSB_ERR_UNSUPPORTED, why, cap,
+                                "super-speed endpoint 0x%02x lacks SuperSpeed companion descriptor",
                                 e->address);
                 if (yusb_ep_number(e) > budget->max_number)
                     return fail(YUSB_ERR_UNSUPPORTED, why, cap,
@@ -413,14 +477,16 @@ size_t yusb_missing_endpoints(const yusb_presentation_t *p, const yusb_udc_ep_t 
 {
     bool missing[256] = {false};
     size_t found = 0;
+    bool is_ss = p->speed >= YUSB_SPEED_SUPER;
     for (unsigned ci = 0; ci < p->num_configs; ++ci) {
         const yusb_config_t *c = &p->configs[ci];
         for (unsigned i = 0; i < c->num_endpoints; ++i) {
             const yusb_endpoint_t *e = &c->endpoints[i];
+            unsigned streams_exp = is_ss ? yusb_ep_ss_max_streams_exp(e) : 0u;
             bool ok = false;
             for (size_t u = 0; u < count && !ok; ++u)
-                ok = yusb_udc_ep_supports(&eps[u], e->address, yusb_ep_type(e),
-                                          yusb_packet_size(e->max_packet));
+                ok = yusb_udc_ep_supports_ss(&eps[u], e->address, yusb_ep_type(e),
+                                             yusb_packet_size(e->max_packet), streams_exp);
             if (!ok && !missing[e->address]) { missing[e->address] = true; found++; }
         }
     }
@@ -473,10 +539,10 @@ void yusb_builder_init(yusb_builder_t *b, yusb_presentation_t *p, unsigned remot
     b->ep0_size = ep0_size;
     b->budget = *budget;
     p->remote_speed = (yusb_speed_t)remote_speed;
-    p->speed = yusb_presented_speed(remote_speed);
+    p->speed = yusb_presented_speed_for(remote_speed, budget->superspeed);
     b->step = B_DEVICE;
     b->max_request = 0xffff;
-    int rc = yusb_check_speed(remote_speed, b->why, sizeof(b->why));
+    int rc = yusb_check_speed_for(remote_speed, budget->superspeed, b->why, sizeof(b->why));
     if (rc) failed(b, rc);
 }
 
@@ -515,7 +581,7 @@ static void begin_strings(yusb_builder_t *b)
 
 static void after_qualifier(yusb_builder_t *b)
 {
-    if (b->p->device.bcd_usb >= 0x0201) b->step = B_BOS_HEAD;
+    if (b->p->device.bcd_usb >= 0x0201 || b->p->speed >= YUSB_SPEED_SUPER) b->step = B_BOS_HEAD;
     else begin_strings(b);
 }
 
@@ -621,17 +687,19 @@ int yusb_builder_feed(yusb_builder_t *b, const uint8_t *data, size_t len, bool s
     yusb_presentation_t *p = b->p;
     int rc;
     switch (b->step) {
-    case B_DEVICE:
+    case B_DEVICE: {
         if (stalled)
             return failed(b, fail(YUSB_ERR_DESCRIPTOR, b->why, sizeof(b->why),
                                   "device stalled GET_DESCRIPTOR(DEVICE)"));
         rc = yusb_parse_device(data, len, &p->device, b->why, sizeof(b->why));
         if (rc) return failed(b, rc);
         if ((rc = arena_put(b, data, 18, &p->device_raw))) return failed(b, rc);
-        yusb_rewrite_device(p->arena + p->device_raw.offset, 18, b->ep0_size);
+        unsigned ep0 = p->speed >= YUSB_SPEED_SUPER ? YUSB_SS_EP0_MAX_PACKET_ENC : b->ep0_size;
+        yusb_rewrite_device(p->arena + p->device_raw.offset, 18, ep0);
         b->config = 0;
         b->step = B_CONFIG_HEAD;
         return YUSB_OK;
+    }
     case B_CONFIG_HEAD:
         if (stalled)
             return failed(b, fail(YUSB_ERR_DESCRIPTOR, b->why, sizeof(b->why),
@@ -645,7 +713,9 @@ int yusb_builder_feed(yusb_builder_t *b, const uint8_t *data, size_t len, bool s
         if (rc) return failed(b, rc);
         yusb_blob_t *blob = &p->config_raw[b->config];
         if ((rc = arena_put(b, data, len, blob))) return failed(b, rc);
-        yusb_rewrite_config(p->arena + blob->offset, len, b->power_ma);
+        unsigned max_p = p->device.bcd_usb >= 0x0300u ? YUSB_USB3_MAX_POWER_MA : YUSB_USB2_MAX_POWER_MA;
+        unsigned eff_p = b->power_ma < max_p ? b->power_ma : max_p;
+        yusb_rewrite_config_for_bcd(p->arena + blob->offset, len, eff_p, p->device.bcd_usb);
         p->num_configs = (uint8_t)++b->config;
         if (b->config < p->device.num_configurations) {
             b->step = B_CONFIG_HEAD;
@@ -660,7 +730,7 @@ int yusb_builder_feed(yusb_builder_t *b, const uint8_t *data, size_t len, bool s
                     return failed(b, fail(YUSB_ERR_NOMEM, b->why, sizeof(b->why),
                                           "interface number %u exceeds 31",
                                           p->configs[ci].alts[a].number));
-        if (p->device.bcd_usb >= 0x0200) b->step = B_QUALIFIER;
+        if (p->speed < YUSB_SPEED_SUPER && p->device.bcd_usb >= 0x0200) b->step = B_QUALIFIER;
         else after_qualifier(b);
         return YUSB_OK;
     }
@@ -678,14 +748,17 @@ int yusb_builder_feed(yusb_builder_t *b, const uint8_t *data, size_t len, bool s
         if ((rc = head(b, YUSB_DT_OTHER_SPEED_CONFIG, data, len))) return rc;
         b->step = B_OTHER_FULL;
         return YUSB_OK;
-    case B_OTHER_FULL:
+    case B_OTHER_FULL: {
         if (stalled || len != b->pending.length) return short_read(b, YUSB_DT_OTHER_SPEED_CONFIG);
         rc = yusb_parse_config(data, len, &b->scratch, b->why, sizeof(b->why));
         if (rc) return failed(b, rc);
         if ((rc = arena_put(b, data, len, &p->other_speed))) return failed(b, rc);
-        yusb_rewrite_config(p->arena + p->other_speed.offset, len, b->power_ma);
+        unsigned max_p = p->device.bcd_usb >= 0x0300u ? YUSB_USB3_MAX_POWER_MA : YUSB_USB2_MAX_POWER_MA;
+        unsigned eff_p = b->power_ma < max_p ? b->power_ma : max_p;
+        yusb_rewrite_config_for_bcd(p->arena + p->other_speed.offset, len, eff_p, p->device.bcd_usb);
         after_qualifier(b);
         return YUSB_OK;
+    }
     case B_BOS_HEAD:
         if (stalled) { begin_strings(b); return YUSB_OK; }
         if ((rc = head(b, YUSB_DT_BOS, data, len))) return rc;
@@ -693,6 +766,9 @@ int yusb_builder_feed(yusb_builder_t *b, const uint8_t *data, size_t len, bool s
         return YUSB_OK;
     case B_BOS_FULL:
         if (stalled || len != b->pending.length) return short_read(b, YUSB_DT_BOS);
+        if (len < 5 || data[0] < 5 || data[1] != YUSB_DT_BOS)
+            return failed(b, fail(YUSB_ERR_DESCRIPTOR, b->why, sizeof(b->why),
+                                  "BOS descriptor is malformed"));
         if (data[0] <= len && (rc = check_tlv(data + data[0], len - data[0], b->why, sizeof(b->why))))
             return failed(b, rc);
         if ((rc = arena_put(b, data, len, &p->bos))) return failed(b, rc);

@@ -22,7 +22,7 @@ from tests.usbsim.harness import Transport, make_rig
 from tests.usbsim.native import ExportServer, NativeRig, make_native_rig, wait_for
 
 from yoke.usb import usbip
-from yoke.usb.ch9 import Setup
+from yoke.usb.ch9 import Setup, Speed
 from yoke.usb.client import (
     ImportRejectedError,
     UsbipConnection,
@@ -136,8 +136,12 @@ def test_reference_proxy_presents_the_export_core() -> None:
 
 
 @contextmanager
-def native_to(exporter: ExportServer, *options: str) -> Iterator[NativeRig]:
-    rig = make_native_rig(Loopback(), options=options, present=False)
+def native_to(
+    exporter: ExportServer, *options: str, host_speed: Speed = Speed.HIGH
+) -> Iterator[NativeRig]:
+    rig = make_native_rig(
+        Loopback(), options=options, host_speed=host_speed, present=False
+    )
     try:
         rig.address = exporter.address
         rig.present()
@@ -237,3 +241,20 @@ def test_import_offer_bytes_are_ignored_by_the_reference_decoder() -> None:
     record[248:256] = b"YX\x01\x03\x00\x40\x00\x00"
     assert usbip.DeviceInfo.unpack(bytes(record)).path == "/sys/x"
     assert struct.unpack(">2sBB", bytes(record[248:252])) == (b"YX", 1, 3)
+
+
+def test_superspeed_export_bot_disk_end_to_end() -> None:
+    """C11 yusb-export-sim --superspeed -> C11 yoke-gadget-worker-sim at SuperSpeed."""
+    with (
+        server("--superspeed") as exporter,
+        native_to(exporter, "--max-transfer", "65536", host_speed=Speed.SUPER) as rig,
+    ):
+        assert rig.host.speed == Speed.SUPER
+        assert rig.kernel.ss_enable_calls == 2
+        storage = MassStorageHost(rig.host)
+        assert storage.read_capacity() == (8 * MIB // 512 - 1, 512)
+        payload = random.Random(30).randbytes(128 * 512)  # 64 KiB single SCSI xfer
+        storage.write10(32, payload)
+        assert exporter.read_disk(32 * 512, len(payload)) == payload
+        assert storage.read10(32, 128) == payload
+        assert rig.host.violations == []

@@ -157,7 +157,12 @@ def test_alternate_settings_of_one_interface_may_reuse_addresses() -> None:
 @pytest.mark.parametrize(
     ("speed", "device", "body", "match"),
     [
-        (Speed.SUPER, DEVICE, SIMPLE, "super-speed"),
+        (
+            Speed.SUPER,
+            DEVICE,
+            build.interface(0, endpoints=1, cls=0xFF) + build.endpoint(0x81, 2, 1024),
+            "lacks SuperSpeed companion descriptor",
+        ),
         (Speed.HIGH, build.device(vendor=1, product=1, device_class=9), SIMPLE, "hub"),
         (
             Speed.LOW,
@@ -379,7 +384,8 @@ def test_cbw_parsing_and_chunking() -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"power_ma": 600},
+        {"power_ma": 901},
+        {"power_ma": 600, "budget": UdcBudget(superspeed=False)},
         {"ep0_size": 9},
         {"in_depth_iso": 0},
         {"in_depth_iso": 65},
@@ -389,9 +395,123 @@ def test_cbw_parsing_and_chunking() -> None:
         {"max_transfer": 1000},
     ],
 )
-def test_policy_validation(kwargs: dict[str, int]) -> None:
+def test_policy_validation(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         ProxyPolicy(**kwargs)  # type: ignore[arg-type]
+
+
+def test_superspeed_companion_parsing_validation_and_presentation() -> None:
+    ss_dev = build.device(vendor=0x1209, product=0x000D, bcd_usb=0x0300, max_packet0=9)
+    comp_in = build.ss_ep_comp(max_burst=15, attributes=4)
+    comp_out = build.ss_ep_comp(max_burst=7, attributes=0)
+    comp_iso = build.ss_ep_comp(max_burst=3, attributes=2, bytes_per_interval=12288)
+    body = (
+        build.interface(0, endpoints=3, cls=0xFF)
+        + build.endpoint(0x81, ch9.XFER_BULK, 1024)
+        + comp_in
+        + build.endpoint(0x02, ch9.XFER_BULK, 1024)
+        + comp_out
+        + build.endpoint(0x83, ch9.XFER_ISOC, 1024, 1)
+        + comp_iso
+    )
+    cfg_raw = build.configuration(body, interfaces=1, max_power_ma=500, bcd_usb=0x0300)
+    cfg = parse_configuration(cfg_raw)
+    alt = cfg.alt(0, 0)
+    assert alt is not None
+    ep_in, ep_out, ep_iso = alt.endpoints
+    assert ep_in.ss_comp == comp_in and ep_in.max_burst == 15
+    assert ep_in.ss_max_streams_exp == 4 and ep_in.ss_max_streams == 16
+    assert ep_in.transfer_size == 1024
+    assert ep_out.ss_comp == comp_out and ep_out.max_burst == 7
+    assert ep_iso.ss_mult == 3 and ep_iso.transfer_size == 12288
+    check_supported(parse_device(ss_dev), [cfg], Speed.SUPER, UdcBudget())
+    check_supported(parse_device(ss_dev), [cfg], Speed.SUPER_PLUS, UdcBudget())
+
+    with pytest.raises(UnsupportedError, match="super-speed"):
+        check_supported(
+            parse_device(ss_dev), [cfg], Speed.SUPER, UdcBudget(superspeed=False)
+        )
+
+    # Validation of malformed companion descriptors
+    for bad_body, msg in (
+        (
+            build.interface(0, endpoints=0, cls=0xFF) + comp_in,
+            "outside an endpoint",
+        ),
+        (
+            build.interface(0, endpoints=1, cls=0xFF)
+            + build.endpoint(0x81, ch9.XFER_BULK, 1024)
+            + comp_in
+            + comp_in,
+            "outside an endpoint",
+        ),
+        (
+            build.interface(0, endpoints=1, cls=0xFF)
+            + build.endpoint(0x81, ch9.XFER_BULK, 1024)
+            + bytes([4, ch9.DT_SS_ENDPOINT_COMP, 0, 0]),
+            "short SuperSpeed",
+        ),
+        (
+            build.interface(0, endpoints=1, cls=0xFF)
+            + build.endpoint(0x81, ch9.XFER_BULK, 1024)
+            + build.ss_ep_comp(max_burst=16),
+            "bMaxBurst 16 exceeds 15",
+        ),
+        (
+            build.interface(0, endpoints=1, cls=0xFF)
+            + build.endpoint(0x81, ch9.XFER_BULK, 1024)
+            + build.ss_ep_comp(attributes=17),
+            "MaxStreams exponent 17 exceeds 16",
+        ),
+        (
+            build.interface(0, endpoints=1, cls=0xFF)
+            + build.endpoint(0x81, ch9.XFER_ISOC, 1024, 1)
+            + build.ss_ep_comp(attributes=3),
+            "Mult 3 exceeds 2",
+        ),
+    ):
+        with pytest.raises(DescriptorError, match=msg):
+            parse_configuration(build.configuration(bad_body, interfaces=1))
+
+    # Presentation rewrites at SuperSpeed: ep0=9, 8 mA bMaxPower, BOS, no qualifier
+    bos_raw = build.bos(build.usb2_extension(lpm=True), build.ss_usb_capability())
+    seen_requests: list[int] = []
+
+    def fetch(setup: ch9.Setup) -> bytes | None:
+        seen_requests.append(setup.descriptor_type)
+        if setup.descriptor_type == ch9.DT_DEVICE:
+            return ss_dev[: setup.length]
+        if setup.descriptor_type == ch9.DT_CONFIG:
+            return cfg_raw[: setup.length]
+        if setup.descriptor_type == ch9.DT_BOS:
+            return bos_raw[: setup.length]
+        return None
+
+    shown = build_presentation(fetch, Speed.SUPER, power_ma=900)
+    assert shown.speed == Speed.SUPER
+    assert shown.device_raw[7] == 9  # 2^9 = 512 B EP0
+    assert shown.qualifier is None and shown.other_speed is None
+    assert ch9.DT_DEVICE_QUALIFIER not in seen_requests
+    assert shown.config_raw[0][8] == 112  # 112 * 8 = 896 mA (<= 900 mA)
+    assert ch9.max_power_ma(shown.config_raw[0][8], 0x0300) == 896
+    # Companion descriptors preserved byte-for-byte in rewritten configuration
+    assert comp_in in shown.config_raw[0] and comp_out in shown.config_raw[0]
+    assert shown.bos is not None
+    # LPM bit cleared in USB 2.0 ext cap; SuperSpeed Device Capability intact
+    assert (shown.bos[5 + 3] & 0x02) == 0
+    assert build.ss_usb_capability() in shown.bos
+    # USB 3.0 900 mA policy clamps to 500 mA when presenting a USB 2.0 device
+    usb2_cfg = build.configuration(SIMPLE, interfaces=1, max_power_ma=100)
+
+    def fetch_usb2(setup: ch9.Setup) -> bytes | None:
+        if setup.descriptor_type == ch9.DT_DEVICE:
+            return DEVICE[: setup.length]
+        if setup.descriptor_type == ch9.DT_CONFIG:
+            return usb2_cfg[: setup.length]
+        return None
+
+    shown2 = build_presentation(fetch_usb2, Speed.HIGH, power_ma=900)
+    assert shown2.config_raw[0][8] == 250  # 250 * 2 = 500 mA
 
 
 def test_iso_control_routing_synch_frame_and_endpoint_halt() -> None:

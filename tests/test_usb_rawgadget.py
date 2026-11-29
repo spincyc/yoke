@@ -13,14 +13,18 @@ import errno
 import signal
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
+from tests.usbsim import build
 from tests.usbsim.udc import FakeRawGadgetKernel, dwc3_like_endpoints
+from yoke.usb import ch9
 from yoke.usb import rawgadget as rg
 from yoke.usb.ch9 import Setup, Speed
 from yoke.usb.gadget import (
     HEADROOM,
+    HEADROOM_SS,
     EventType,
     GadgetError,
     GadgetInterruptedError,
@@ -45,6 +49,11 @@ GOLDEN = {
     "USB_RAW_IOCTL_EP_SET_HALT": 0x4004550D,
     "USB_RAW_IOCTL_EP_CLEAR_HALT": 0x4004550E,
     "USB_RAW_IOCTL_EP_SET_WEDGE": 0x4004550F,
+    "USB_RAW_IOCTL_EP_ENABLE_SS": 0x400F5510,
+    "USB_RAW_IOCTL_EP_ALLOC_STREAMS": 0x40085511,
+    "USB_RAW_IOCTL_EP_FREE_STREAMS": 0x40045512,
+    "USB_RAW_IOCTL_EP_WRITE_SS": 0x400C5513,
+    "USB_RAW_IOCTL_EP_READ_SS": 0xC00C5514,
 }
 # sizeof(): usb_raw_init 257, usb_raw_event 8, usb_raw_ep_io 8,
 # usb_endpoint_descriptor 9 (packed), usb_raw_ep_info 32, usb_raw_eps_info 960;
@@ -219,3 +228,141 @@ def test_open_failures_are_gadget_errors() -> None:
     )
     with pytest.raises(GadgetError):
         backend.start(Speed.HIGH)
+
+
+def test_superspeed_structs_packing_and_eps_info_streams() -> None:
+    assert rg.SIZEOF_EP_ENABLE_SS == 15
+    assert rg.SIZEOF_EP_STREAMS == 8
+    assert rg.SIZEOF_EP_IO_SS == 12 == HEADROOM_SS
+    assert rg.USB_RAW_EP_IO_MAX_LEN == 65536
+    desc = build.endpoint(0x81, ch9.XFER_BULK, 1024)
+    comp = build.ss_ep_comp(max_burst=15, attributes=4)
+    packed_ss = rg.pack_ep_enable_ss(desc, comp)
+    assert len(packed_ss) == 15
+    u_desc, u_comp = rg.unpack_ep_enable_ss(packed_ss)
+    assert u_desc == desc + b"\0\0" and u_comp == comp
+    streams = rg.pack_ep_streams(3, 16)
+    assert rg.unpack_ep_streams(streams) == (3, 16)
+    buf = bytearray(HEADROOM_SS + 8)
+    rg.pack_ep_io_ss(buf, 2, 8, stream_id=5, zero=True)
+    assert rg.unpack_ep_io_ss(buf) == (2, 1, 8, 5, 0)
+    eps = [
+        UdcEndpoint(
+            "ep1in", 1, False, True, True, True, True, False, 1024, max_streams=4
+        )
+    ]
+    raw_eps = rg.pack_ep_info(eps)
+    assert rg.unpack_ep_info(raw_eps, 1) == eps
+
+
+def test_superspeed_enable_streams_and_large_io_against_fake_kernel() -> None:
+    kernel = FakeRawGadgetKernel(endpoints=dwc3_like_endpoints(max_streams=4))
+    backend = kernel.backend()
+    backend.start(Speed.SUPER_PLUS)
+    kernel.host_attach(Speed.SUPER_PLUS)
+    assert backend.link_speed() == Speed.SUPER_PLUS
+
+    desc_in = build.endpoint(0x81, ch9.XFER_BULK, 1024)
+    desc_out = build.endpoint(0x02, ch9.XFER_BULK, 1024)
+    comp = build.ss_ep_comp(max_burst=15, attributes=4)  # 2^4 = 16 streams
+    h_in = backend.ep_enable_ss(desc_in, comp)
+    h_out = backend.ep_enable_ss(desc_out, comp)
+    assert kernel.ss_enable_calls == 2
+    assert kernel._eps[h_in].maxburst == 16 and kernel._eps[h_in].mult == 1
+
+    # >4096 B non-EP0 transfer succeeds via regular EP_WRITE (up to 64 KiB)
+    payload = bytes(i & 0xFF for i in range(16384))
+    tx_buf = bytearray(HEADROOM + len(payload))
+    tx_buf[HEADROOM:] = payload
+    received: list[tuple[str, bytes]] = []
+
+    def host_read() -> None:
+        received.append(kernel.host_in(0x81, len(payload), 2.0))
+
+    t = threading.Thread(target=host_read)
+    t.start()
+    written = backend.ep_write(h_in, tx_buf, len(payload), False)
+    t.join(2)
+    assert written == len(payload)
+    assert received == [("ok", payload)]
+
+    # Allocate and exercise SuperSpeed bulk streams (EP_ALLOC_STREAMS, WRITE/READ_SS)
+    assert backend.ep_alloc_streams(h_in, 8) == 8
+    assert backend.ep_alloc_streams(h_out, 8) == 8
+    # Legacy stream-0 write fails while streams are allocated
+    with pytest.raises(GadgetError) as bad_stream0:
+        backend.ep_write(h_in, bytearray(HEADROOM + 16), 16, False)
+    assert bad_stream0.value.errno == errno.EINVAL
+    # Out-of-range stream_id rejected
+    with pytest.raises(GadgetError) as bad_sid:
+        backend.ep_write_ss(h_in, bytearray(HEADROOM_SS + 16), 16, False, stream_id=9)
+    assert bad_sid.value.errno == errno.EINVAL
+
+    stream_payload = b"STREAM-5-PAYLOAD" * 64
+    sbuf = bytearray(HEADROOM_SS + len(stream_payload))
+    sbuf[HEADROOM_SS:] = stream_payload
+    s_recv: list[tuple[str, bytes]] = []
+
+    def host_read_stream() -> None:
+        s_recv.append(kernel.host_in(0x81, len(stream_payload), 2.0, stream_id=5))
+
+    t2 = threading.Thread(target=host_read_stream)
+    t2.start()
+    assert backend.ep_write_ss(
+        h_in, sbuf, len(stream_payload), False, stream_id=5
+    ) == len(stream_payload)
+    t2.join(2)
+    assert s_recv == [("ok", stream_payload)]
+
+    rbuf = bytearray(HEADROOM_SS + len(stream_payload))
+    t3 = threading.Thread(
+        target=lambda: kernel.host_out(0x02, stream_payload, 2.0, stream_id=3)
+    )
+    t3.start()
+    got = backend.ep_read_ss(h_out, rbuf, len(stream_payload), stream_id=3)
+    t3.join(2)
+    assert got == len(stream_payload)
+    assert bytes(rbuf[HEADROOM_SS : HEADROOM_SS + got]) == stream_payload
+
+    backend.ep_free_streams(h_in)
+    backend.ep_free_streams(h_out)
+    backend.ep_disable(h_in)
+    backend.ep_disable(h_out)
+    assert kernel._eps[h_in].comp_desc is None and kernel._eps[h_in].num_streams == 0
+    backend.close()
+
+
+def test_unpatched_kernel_enotty_surfaces_clear_diagnostic() -> None:
+    kernel = FakeRawGadgetKernel(supports_ss_ioctls=False)
+    backend = kernel.backend()
+    backend.start(Speed.SUPER)
+    desc = build.endpoint(0x81, ch9.XFER_BULK, 1024)
+    comp = build.ss_ep_comp(max_burst=15)
+    with pytest.raises(GadgetError, match="ADR 0037") as exc:
+        backend.ep_enable_ss(desc, comp)
+    assert exc.value.errno == errno.ENOTTY
+    backend.close()
+
+
+def test_linux_612_superspeed_patch_and_buildroot_wiring() -> None:
+    root = Path(__file__).resolve().parents[1]
+    patch = (
+        root / "firmware/zero3e/board/yoke-zero3e/patches/linux/"
+        "0001-usb-gadget-raw-gadget-add-superspeed-support.patch"
+    )
+    text = patch.read_text()
+    for symbol in (
+        "USB_RAW_EP_IO_MAX_LEN",
+        "USB_RAW_IOCTL_EP_ENABLE_SS",
+        "USB_RAW_IOCTL_EP_ALLOC_STREAMS",
+        "USB_RAW_IOCTL_EP_FREE_STREAMS",
+        "USB_RAW_IOCTL_EP_WRITE_SS",
+        "USB_RAW_IOCTL_EP_READ_SS",
+        "USB_SPEED_SUPER_PLUS",
+    ):
+        assert symbol in text, f"missing {symbol} in Linux 6.12.6 patch"
+    defconfig = (root / "firmware/zero3e/configs/yoke_zero3e_defconfig").read_text()
+    assert (
+        'BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_YOKE_ZERO3E_PATH)/board/yoke-zero3e/patches"'
+        in defconfig
+    )

@@ -46,6 +46,8 @@ yusb_speed_t yusb_speed_from_name(const char *text, size_t len);
 #define YUSB_REQ_GET_INTERFACE 10u
 #define YUSB_REQ_SET_INTERFACE 11u
 #define YUSB_REQ_SYNCH_FRAME 12u
+#define YUSB_REQ_SET_SEL 0x30u
+#define YUSB_REQ_SET_ISOCH_DELAY 0x31u
 
 /* Feature selectors and the hub port reset the USB/IP stub interprets */
 #define YUSB_FEATURE_ENDPOINT_HALT 0u
@@ -66,6 +68,23 @@ yusb_speed_t yusb_speed_from_name(const char *text, size_t len);
 #define YUSB_DT_DEVICE_CAPABILITY 16u
 #define YUSB_DT_HID 0x21u
 #define YUSB_DT_HID_REPORT 0x22u
+#define YUSB_DT_SS_ENDPOINT_COMP 0x30u
+#define YUSB_DT_SSP_ISOC_ENDPOINT_COMP 0x31u
+#define YUSB_DT_SS_EP_COMP_SIZE 6u
+
+/* BOS Device Capability types (USB 3.0 Table 9-14) */
+#define YUSB_CAP_TYPE_EXT 0x02u
+#define YUSB_CAP_TYPE_SS 0x03u
+#define YUSB_CAP_TYPE_SSP 0x0au
+
+/* SuperSpeed EP0 max packet size encoding (USB 3.0 §9.6.1: 2^9 = 512 bytes) */
+#define YUSB_SS_EP0_MAX_PACKET_ENC 9u
+#define YUSB_SS_EP0_PACKET_SIZE 512u
+
+/* Bus power limits (USB 2.0: 500 mA in 2 mA units; USB 3.0: 900 mA in 8 mA units) */
+#define YUSB_USB2_MAX_POWER_MA 500u
+#define YUSB_USB3_MAX_POWER_MA 900u
+#define YUSB_USB3_MAX_POWER_UNITS 112u /* 112 * 8 mA = 896 mA <= 900 mA */
 
 /* Endpoint transfer types (bmAttributes & 3) */
 #define YUSB_XFER_CONTROL 0u
@@ -143,6 +162,34 @@ static inline unsigned yusb_packet_size(unsigned max_packet) { return max_packet
 static inline unsigned yusb_transfer_size(unsigned max_packet)
 {
     return (max_packet & 0x7ffu) * (1u + ((max_packet >> 11) & 3u));
+}
+
+/* SuperSpeed Endpoint Companion descriptor helpers (USB 3.0 Table 9-22). */
+static inline unsigned yusb_ss_max_streams_exp(unsigned comp_attr) { return comp_attr & 0x1fu; }
+static inline unsigned yusb_ss_max_streams(unsigned comp_attr)
+{
+    unsigned exp = yusb_ss_max_streams_exp(comp_attr);
+    return exp ? (1u << exp) : 0u;
+}
+static inline unsigned yusb_ss_mult(unsigned comp_attr) { return 1u + (comp_attr & 3u); }
+
+/* Configuration descriptor bMaxPower unit conversion (USB 2.0: 2 mA, USB 3.0: 8 mA). */
+static inline unsigned yusb_max_power_ma(unsigned b_max_power, unsigned bcd_usb)
+{
+    return b_max_power * (bcd_usb >= 0x0300u ? 8u : 2u);
+}
+
+static inline int yusb_encode_max_power(unsigned power_ma, unsigned bcd_usb, uint8_t *out)
+{
+    if (bcd_usb >= 0x0300u) {
+        if (power_ma > YUSB_USB3_MAX_POWER_MA) return YUSB_ERR_RANGE;
+        unsigned units = (power_ma + 7u) / 8u;
+        *out = (uint8_t)(units > YUSB_USB3_MAX_POWER_UNITS ? YUSB_USB3_MAX_POWER_UNITS : units);
+        return YUSB_OK;
+    }
+    if (power_ma > YUSB_USB2_MAX_POWER_MA) return YUSB_ERR_RANGE;
+    *out = (uint8_t)((power_ma + 1u) / 2u);
+    return YUSB_OK;
 }
 
 /* The positive urb->interval Linux usb_fill_int_urb would use; 0 for bulk

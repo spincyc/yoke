@@ -21,6 +21,8 @@ typedef struct {
 
 struct simdev {
     yusb_hc_ops_t ops;
+    yusb_speed_t speed;
+    size_t packet;
     uint8_t *disk;
     size_t size;
     bool claimed;
@@ -44,14 +46,39 @@ struct simdev {
     uint8_t sense_key, asc;
 };
 
-static const uint8_t device_desc[18] = {
+static const uint8_t device_desc_hs[18] = {
     18, 1, 0x00, 0x02, 0, 0, 0, 64, VENDOR & 0xff, VENDOR >> 8, PRODUCT & 0xff, PRODUCT >> 8,
     0x00, 0x01, 1, 2, 3, 1,
 };
+static const uint8_t device_desc_ss[18] = {
+    18, 1, 0x00, 0x03, 0, 0, 0, 9, VENDOR & 0xff, VENDOR >> 8, PRODUCT & 0xff, PRODUCT >> 8,
+    0x00, 0x01, 1, 2, 3, 1,
+};
 static const uint8_t qualifier_desc[10] = {10, 6, 0x00, 0x02, 0, 0, 0, 64, 1, 0};
+static const uint8_t bos_desc_ss[22] = {
+    /* BOS header (5 bytes, wTotalLength = 22, bNumDeviceCaps = 2) */
+    5, YUSB_DT_BOS, 22, 0, 2,
+    /* USB 2.0 Extension Device Capability (7 bytes, LPM bit set to test stripping) */
+    7, YUSB_DT_DEVICE_CAPABILITY, YUSB_CAP_TYPE_EXT, 0x02, 0x00, 0x00, 0x00,
+    /* SuperSpeed USB Device Capability (10 bytes: FS/HS/SS supported, U1=10us, U2=200us) */
+    10, YUSB_DT_DEVICE_CAPABILITY, YUSB_CAP_TYPE_SS, 0x00, 0x0e, 0x00, 0x01, 0x0a, 0xc8, 0x00,
+};
 
-static size_t config_desc(uint8_t *out, bool other_speed)
+static size_t config_desc(const simdev_t *dev, uint8_t *out, bool other_speed)
 {
+    if (dev->speed >= YUSB_SPEED_SUPER) {
+        if (other_speed) return 0;
+        const uint8_t d[44] = {
+            9, 2, 44, 0, 1, 1, 0, 0x80, 63, /* 63 * 8 mA = 504 mA */
+            9, 4, 0, 0, 2, 0x08, 0x06, 0x50, 0,
+            7, 5, 0x81, 2, 0x00, 0x04, 0,
+            6, YUSB_DT_SS_ENDPOINT_COMP, 15, 0, 0, 0,
+            7, 5, 0x02, 2, 0x00, 0x04, 0,
+            6, YUSB_DT_SS_ENDPOINT_COMP, 15, 0, 0, 0,
+        };
+        memcpy(out, d, sizeof(d));
+        return sizeof(d);
+    }
     unsigned mp = other_speed ? 64 : PACKET;
     const uint8_t d[32] = {
         9, other_speed ? 7 : 2, 32, 0, 1, 1, 0, 0x80, 50,
@@ -109,7 +136,7 @@ static void pump_in(simdev_t *d)
         const uint8_t *src;
         size_t packet;
         if (d->in_pos < d->in_len) {
-            packet = d->in_len - d->in_pos < PACKET ? d->in_len - d->in_pos : PACKET;
+            packet = d->in_len - d->in_pos < d->packet ? d->in_len - d->in_pos : d->packet;
             src = d->in_data + d->in_pos;
         } else if (d->zlp) {
             packet = 0;
@@ -132,7 +159,7 @@ static void pump_in(simdev_t *d)
         if (d->in_pos < d->in_len) d->in_pos += packet;
         else if (d->zlp) d->zlp = false;
         else { d->csw_pending = false; d->phase = P_CBW; }
-        if (packet < PACKET || fill == urb->length) {
+        if (packet < d->packet || fill == urb->length) {
             complete(d, urb, 0, fill);
             pop_in(d);
         }
@@ -174,7 +201,7 @@ static void respond(simdev_t *d, size_t n, bool ok)
     size_t send = n < d->expected ? n : d->expected;
     d->in_len = send;
     d->in_pos = 0;
-    d->zlp = send < d->expected && send % PACKET == 0 && send;
+    d->zlp = send < d->expected && send % d->packet == 0 && send;
     csw(d, d->expected - (uint32_t)send, ok ? 0 : 1);
 }
 
@@ -343,11 +370,22 @@ static int control(simdev_t *d, yusb_xurb_t *urb)
     }
     if (s->request_type == 0x80 && s->request == YUSB_REQ_GET_DESCRIPTOR) {
         unsigned type = s->value >> 8, index = s->value & 0xff;
-        if (type == YUSB_DT_DEVICE) { memcpy(buf, device_desc, 18); n = 18; }
-        else if (type == YUSB_DT_CONFIG && index == 0) n = config_desc(buf, false);
-        else if (type == YUSB_DT_OTHER_SPEED_CONFIG && index == 0) n = config_desc(buf, true);
-        else if (type == YUSB_DT_DEVICE_QUALIFIER) { memcpy(buf, qualifier_desc, 10); n = 10; }
-        else if (type == YUSB_DT_STRING) n = string_desc(buf, index);
+        if (type == YUSB_DT_DEVICE) {
+            memcpy(buf, d->speed >= YUSB_SPEED_SUPER ? device_desc_ss : device_desc_hs, 18);
+            n = 18;
+        } else if (type == YUSB_DT_CONFIG && index == 0) {
+            n = config_desc(d, buf, false);
+        } else if (type == YUSB_DT_OTHER_SPEED_CONFIG && index == 0) {
+            n = config_desc(d, buf, true);
+        } else if (type == YUSB_DT_DEVICE_QUALIFIER && d->speed < YUSB_SPEED_SUPER) {
+            memcpy(buf, qualifier_desc, 10);
+            n = 10;
+        } else if (type == YUSB_DT_BOS && d->speed >= YUSB_SPEED_SUPER) {
+            memcpy(buf, bos_desc_ss, sizeof(bos_desc_ss));
+            n = sizeof(bos_desc_ss);
+        } else if (type == YUSB_DT_STRING) {
+            n = string_desc(buf, index);
+        }
         if (!n) return -YUSB_EPIPE;
     } else if (s->request_type == 0x80 && s->request == YUSB_REQ_GET_STATUS) {
         buf[0] = buf[1] = 0;
@@ -428,7 +466,7 @@ static void op_cancel(void *ctx, unsigned dev, yusb_xurb_t *urb)
     }
 }
 
-simdev_t *simdev_create(uint8_t *disk, size_t size)
+simdev_t *simdev_create_speed(uint8_t *disk, size_t size, yusb_speed_t speed)
 {
     simdev_t *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
@@ -438,6 +476,8 @@ simdev_t *simdev_create(uint8_t *disk, size_t size)
         simdev_destroy(d);
         return NULL;
     }
+    d->speed = speed;
+    d->packet = speed >= YUSB_SPEED_SUPER ? 1024u : PACKET;
     d->disk = disk;
     d->size = size;
     d->ops = (yusb_hc_ops_t){
@@ -445,6 +485,11 @@ simdev_t *simdev_create(uint8_t *disk, size_t size)
         .submit = op_submit, .cancel = op_cancel,
     };
     return d;
+}
+
+simdev_t *simdev_create(uint8_t *disk, size_t size)
+{
+    return simdev_create_speed(disk, size, YUSB_SPEED_HIGH);
 }
 
 void simdev_destroy(simdev_t *d)
@@ -464,7 +509,7 @@ void simdev_describe(const simdev_t *d, yusb_export_dev_t *dev, const char *busi
     snprintf(dev->info.busid, sizeof(dev->info.busid), "%s", busid);
     dev->info.busnum = 1;
     dev->info.devnum = 2;
-    dev->info.speed = YUSB_SPEED_HIGH;
+    dev->info.speed = d->speed;
     dev->info.vendor = VENDOR;
     dev->info.product = PRODUCT;
     dev->info.bcd_device = 0x0100;

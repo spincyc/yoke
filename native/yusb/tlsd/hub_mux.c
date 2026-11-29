@@ -237,7 +237,7 @@ int hmux_build(const hmux_child_in_t *children, size_t count, hmux_composite_t *
     /* 1. Determine presented composite speed (HIGH if any child is HIGH, else FULL). */
     yusb_speed_t comp_speed = YUSB_SPEED_FULL;
     for (size_t c = 0; c < count; ++c) {
-        yusb_speed_t ps = yusb_presented_speed(children[c].info.speed);
+        yusb_speed_t ps = yusb_presented_speed_for(children[c].info.speed, false);
         if (ps == YUSB_SPEED_UNKNOWN)
             return fail(YUSB_ERR_UNSUPPORTED, why, cap, "child %s has unsupported speed %u",
                         children[c].info.busid, (unsigned)children[c].info.speed);

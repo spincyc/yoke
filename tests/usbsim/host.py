@@ -64,7 +64,7 @@ class UsbHost:
         self,
         kernel: FakeRawGadgetKernel,
         *,
-        max_speed: Speed = Speed.HIGH,
+        max_speed: Speed = Speed.SUPER_PLUS,
         ep0_size: int = 64,
     ) -> None:
         self.kernel = kernel
@@ -171,8 +171,12 @@ class UsbHost:
 
     # --- data ---------------------------------------------------------------
 
-    def transfer_in(self, address: int, length: int, timeout: float = 5.0) -> bytes:
-        outcome, data = self.kernel.host_in(address, length, timeout)
+    def transfer_in(
+        self, address: int, length: int, timeout: float = 5.0, *, stream_id: int = 0
+    ) -> bytes:
+        outcome, data = self.kernel.host_in(
+            address, length, timeout, stream_id=stream_id
+        )
         if outcome == "stall":
             raise StallError(f"IN {address:#04x}")
         if outcome == "timeout":
@@ -182,9 +186,17 @@ class UsbHost:
         return data
 
     def transfer_out(
-        self, address: int, data: bytes, *, zlp: bool = False, timeout: float = 5.0
+        self,
+        address: int,
+        data: bytes,
+        *,
+        zlp: bool = False,
+        timeout: float = 5.0,
+        stream_id: int = 0,
     ) -> None:
-        outcome = self.kernel.host_out(address, data, timeout, zlp=zlp)
+        outcome = self.kernel.host_out(
+            address, data, timeout, zlp=zlp, stream_id=stream_id
+        )
         if outcome == "stall":
             raise StallError(f"OUT {address:#04x}")
         if outcome == "timeout":
@@ -233,7 +245,13 @@ class UsbHost:
         initial = self.get_descriptor(ch9.DT_DEVICE, 0, first)
         if initial is None or len(initial) < 8:
             raise HostProtocolError("initial device descriptor read failed")
-        self.ep0_size = initial[7] if initial[7] in (8, 16, 32, 64) else 64
+        self.ep0_size = (
+            ch9.SS_EP0_PACKET_SIZE
+            if initial[7] == ch9.SS_EP0_MAX_PACKET_ENC
+            else initial[7]
+            if initial[7] in (8, 16, 32, 64)
+            else 64
+        )
         self.reset()
         self.set_address(7)
         device = self.get_descriptor(ch9.DT_DEVICE, 0, 18)
@@ -245,7 +263,7 @@ class UsbHost:
         if profile == "windows":
             configs.append(self._read_config(0, 255))
             result.strings[(0xEE, 0)] = self.get_descriptor(ch9.DT_STRING, 0xEE, 0x12)
-        if profile == "linux" and bcd_usb >= 0x0201:
+        if profile == "linux" and (bcd_usb >= 0x0201 or self.speed >= Speed.SUPER):
             head = self.get_descriptor(ch9.DT_BOS, 0, 5)
             if head is not None:
                 total = struct.unpack_from("<H", head, 2)[0]

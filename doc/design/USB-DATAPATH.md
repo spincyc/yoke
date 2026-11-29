@@ -7,7 +7,8 @@ real-kernel VM only, 2026-11-05. No hardware has been touched. Items marked
 - [ADR 0021](../decisions/0021-userspace-usbip-client-and-raw-gadget-presentation.md): architecture;
 - [ADR 0022](../decisions/0022-gadget-worker-process-and-metadata-driver.md): process split, driver, simulation;
 - [ADR 0027](../decisions/0027-tiered-usb-product-line-and-native-c-data-path.md): tiers and the native C worker;
-- [ADR 0028](../decisions/0028-negotiated-usbip-payload-extension.md): the negotiated payload extension.
+- [ADR 0028](../decisions/0028-negotiated-usbip-payload-extension.md): the negotiated payload extension;
+- [ADR 0037](../decisions/0037-usb3-raw-gadget-superspeed.md): USB 3.0 SuperSpeed Raw Gadget kernel patch and userspace parity.
 
 ```text
 USB device ─ device-side box: stock usbipd/usbip-host (TCP 3240)
@@ -173,25 +174,52 @@ a bench item).
 
 | Field | Presented value | Reason |
 |---|---|---|
-| Device and qualifier `bMaxPacketSize0` | 64 | Raw Gadget control data is packetized by the UDC's endpoint zero ⚠ |
+| Device and qualifier `bMaxPacketSize0` | 64 (USB 1.1/2.0), 9 = 512 B (SuperSpeed) | Raw Gadget control data is packetized by the UDC's endpoint zero ⚠; USB 3.0 §9.6.1 fixes SuperSpeed `bMaxPacketSize0` to exponent 9 |
 | Configuration `bmAttributes` | D7 set, D6 (self-powered) and D5 (remote wakeup) clear | The box is bus powered by the computer (owner, 2026-11-04); Raw Gadget has no wakeup ioctl |
-| Configuration `bMaxPower` | `power_ma / 2` (default 250 = 500 mA) ⚠ | Declares the box's own draw; the peripheral is powered by the device-side box |
-| BOS USB 2.0 Extension LPM bit | clear | LPM is a property of the local UDC |
+| Configuration `bMaxPower` | `power_ma / 2` (USB 2.0, up to 500 mA) or `ceil(power_ma / 8)` (USB 3.0 `bcdUSB >= 0x0300`, up to 900 mA → 112 = 896 mA) ⚠ | Declares the box's own draw in the units defined by USB 2.0 (2 mA) or USB 3.0 (8 mA); `VBUS_DRAW` converts milliamps back to Raw Gadget's 2 mA ioctl unit |
+| `USB_DT_SS_ENDPOINT_COMP` (`0x30`) | preserved intact alongside each SuperSpeed endpoint descriptor | Required by USB 3.0 hosts and passed to `USB_RAW_IOCTL_EP_ENABLE_SS` to configure `maxburst`, `mult`, and stream capability |
+| BOS USB 2.0 Extension LPM bit | clear | LPM is a property of the local UDC; the BOS descriptor itself is cached and served at SuperSpeed (`GET_DESCRIPTOR` type `0x0F`) |
 | Low-speed devices | presented at full speed, endpoints unchanged | Every valid low-speed control/interrupt descriptor is valid at full speed with the same polling period |
 
 Rejected with a clear status:
-- super-speed devices (USB 2 first);
+- super-speed devices on Tier-1/1.5 MCUs or whenever `budget.superspeed` is false (supported on Tier-2/3 Linux with the ADR 0037 `raw_gadget` patch ⚠);
 - hubs presented directly over USB/IP (device-side hubs plugged into a
   configured port are expanded and multiplexed into a virtual composite
   device by `yoke-usbip-tlsd`, ADR 0035);
 - extra control endpoints (and isochronous endpoints when `budget.iso` is false,
   such as on Tier-1/1.5 MCU boxes, or when the UDC lacks `type_iso`);
 - low-speed bulk or low-speed isochronous endpoints;
-- full-speed isochronous endpoints with `wMaxPacketSize > 1023`;
-- endpoint counts or numbers beyond the UDC budget (configured default 7
+- full-speed isochronous endpoints with `wMaxPacketSize > 1023`, or SuperSpeed endpoints missing a valid 6-byte `USB_DT_SS_ENDPOINT_COMP` companion descriptor;
+- endpoint counts, numbers, or SuperSpeed bulk stream counts beyond the UDC budget (configured default 7
   IN and 7 OUT ⚠, refined by EPS_INFO after binding);
 - a computer link slower than the device (for example a high-speed device
-  behind a full-speed hub).
+  behind a full-speed hub, or a super-speed device on a high-speed port).
+
+### SuperSpeed (`raw_gadget` extension, ADR 0037 ⚠)
+
+Upstream Linux 6.12.6 `raw_gadget` accepts `USB_SPEED_SUPER` in `USB_RAW_IOCTL_INIT`,
+but passes `NULL` for `ep->comp_desc` (leaving `maxburst`/`mult` unconfigured for DWC3 ⚠),
+caps every `EP_WRITE`/`EP_READ` transfer at `PAGE_SIZE` (4096 B), and lacks ioctls for
+SuperSpeed bulk streams. Yoke ships an ABI-preserving Linux 6.12.6 kernel patch
+(`firmware/zero3e/board/yoke-zero3e/patches/linux/0001-usb-gadget-raw-gadget-add-superspeed-support.patch`,
+wired via `BR2_GLOBAL_PATCH_DIR` in `yoke_zero3e_defconfig`) that adds:
+
+- `USB_SPEED_SUPER_PLUS` in `USB_RAW_IOCTL_INIT`;
+- `USB_RAW_IOCTL_EP_ENABLE_SS` (`16`) taking `struct usb_raw_ep_enable_ss` (9-byte endpoint
+  descriptor + 6-byte `usb_ss_ep_comp_descriptor`), populating `ep->comp_desc`, `maxburst`,
+  and `mult`;
+- `USB_RAW_IOCTL_EP_ALLOC_STREAMS` (`17`) and `USB_RAW_IOCTL_EP_FREE_STREAMS` (`18`), plus
+  `USB_RAW_IOCTL_EP_WRITE_SS` (`19`) and `USB_RAW_IOCTL_EP_READ_SS` (`20`) carrying
+  `stream_id` (sets `req->stream_id` and `req->is_last`);
+- `USB_RAW_EP_IO_MAX_LEN` = 64 KiB via `kmalloc` for non-EP0 transfers (EP0 remains capped at
+  `PAGE_SIZE`), preserving `YUSB_HEADROOM = 8` for non-stream I/O.
+
+Existing ioctls 0–15 and USB 1.1/2.0 behavior are unchanged. When running on an unpatched
+host kernel, `EP_ENABLE_SS` fails with `ENOTTY` (or `EINVAL` on upstream 6.12.6 `raw_gadget`),
+and both the Python and C11 workers surface a clear diagnostic referencing ADR 0037 rather
+than silently misconfiguring the UDC. Note that the Radxa ZERO 3E's RK3566 OTG port is
+USB 2.0 High-Speed only ⚠; the SuperSpeed path is verified in simulation and cross-compilation
+and targets future USB 3.0 DWC3 SBCs (e.g. RK3588 / x86 UDC ⚠).
 
 ## Runtime requirements (⚠ all bench-unverified)
 

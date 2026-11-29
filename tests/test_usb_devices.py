@@ -59,7 +59,6 @@ FUNCTIONAL: dict[str, Factory] = {
 REJECTED: dict[str, Factory] = {
     "hub": HubDevice,
     "many_endpoints": ManyEndpointsDevice,
-    "super_speed": SuperSpeedDevice,
 }
 EVERY: dict[str, Factory] = {**FUNCTIONAL, **REJECTED}
 
@@ -121,6 +120,7 @@ def test_registry_names_the_functional_models() -> None:
         "stalling",
         "disconnecting",
         "iso_audio",
+        "super_speed",
     }
     assert ESHUTDOWN == 108 and EPIPE == 32 and EXDEV == 18 and EPROTO == 71
 
@@ -199,12 +199,30 @@ def test_functional_models_are_supported(name: str) -> None:
     [
         ("hub", "hub"),
         ("many_endpoints", "UDC budget"),
-        ("super_speed", "super-speed"),
     ],
 )
 def test_rejection_fixtures_are_unsupported(name: str, reason: str) -> None:
     with pytest.raises(UnsupportedError, match=reason):
         check(REJECTED[name]())
+
+
+def test_super_speed_device_model_and_budget_rejection() -> None:
+    dev = SuperSpeedDevice()
+    device = parse_device(dev.device_descriptor)
+    configs = [parse_configuration(raw) for raw in dev.config_descriptors]
+    assert (dev.speed, device.bcd_usb, device.max_packet0) == (Speed.SUPER, 0x0300, 9)
+    alt = configs[0].alt(0, 0)
+    assert alt is not None
+    assert len(alt.endpoints) == 2
+    assert all(e.packet_size == 1024 and e.max_burst == 15 for e in alt.endpoints)
+    check_supported(device, configs, dev.speed, UdcBudget())
+    with pytest.raises(UnsupportedError, match="super-speed"):
+        check_supported(device, configs, dev.speed, UdcBudget(superspeed=False))
+    # Multi-packet (>4096 B) loopback transfer on the model
+    payload = bytes((i * 13) & 0xFF for i in range(16384))
+    assert write(dev, dev.BULK_OUT, payload, zlp=True) == [(0, len(payload), b"")]
+    got = read(dev, dev.BULK_IN, len(payload) + 1024)
+    assert got == [(0, len(payload), payload)]
 
 
 def test_iso_audio_rejected_when_budget_disables_iso() -> None:

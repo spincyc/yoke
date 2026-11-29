@@ -100,8 +100,10 @@ def make_rig(
     *,
     policy: ProxyPolicy | None = None,
     transport: Transport | None = None,
-    host_speed: Speed = Speed.HIGH,
+    host_speed: Speed = Speed.SUPER_PLUS,
+    udc_max_speed: Speed = Speed.SUPER_PLUS,
     udc_handles_standard: bool = True,
+    supports_ss_ioctls: bool = True,
     sysfs_root: Path | None = None,
     service_delay: float = 0.0,
     reset_delay: float = 0.0,
@@ -117,7 +119,9 @@ def make_rig(
         unlink_mode=unlink_mode,
     )
     kernel = FakeRawGadgetKernel(
+        max_speed=udc_max_speed,
         udc_handles_standard=udc_handles_standard,
+        supports_ss_ioctls=supports_ss_ioctls,
         sysfs_root=sysfs_root,
         endpoints=udc_endpoints,
         clear_halt_cancels=clear_halt_cancels,

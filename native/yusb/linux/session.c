@@ -74,6 +74,7 @@ struct session {
     int sock, rg, abort_fd[2], tx_wake[2];
     SSL *ssl;                 /* owned exclusively by io_main once set */
     char gadget_name[128];
+    unsigned presented_speed;
     bool stopping, tx_closed, in_send, gadget, built, io_done, exit;
     bool stop_tried;          /* session_stop ran (and was unconfirmed) before */
     uint64_t service_at;      /* when the waiting service thread wakes by itself; 0 awake */
@@ -315,9 +316,28 @@ static void g_ep0_stall(void *ctx)
 static int g_ep_enable(void *ctx, const yusb_endpoint_t *ep)
 {
     session_t *s = ctx;
-    uint8_t desc[9] = {0};
-    memcpy(desc, ep->raw, ep->raw_len < sizeof(desc) ? ep->raw_len : sizeof(desc));
-    long rc = ysys()->ioctl(s->rg, RG_IOCTL_EP_ENABLE, desc);
+    long rc;
+    if (s->presented_speed >= YUSB_SPEED_SUPER && ep->has_ss_comp) {
+        uint8_t arg[RG_EP_ENABLE_SS_SIZE];
+        rc = rg_pack_ep_enable_ss(arg, ep->raw, ep->raw_len, ep->ss_comp);
+        if (!rc) rc = ysys()->ioctl(s->rg, RG_IOCTL_EP_ENABLE_SS, arg);
+        if (rc == -ENOTTY) {
+            logf_(s, LOG_ERROR,
+                  "raw-gadget EP_ENABLE_SS failed: %s (unpatched kernel lacks ADR 0037 "
+                  "raw_gadget SuperSpeed support)", strerror(ENOTTY));
+            return YUSB_ERR_UNSUPPORTED;
+        }
+        if (rc == -EINVAL) {
+            logf_(s, LOG_ERROR,
+                  "raw-gadget EP_ENABLE_SS failed: %s (invalid SuperSpeed descriptor or "
+                  "unpatched kernel lacking ADR 0037 USB_RAW_IOCTL_EP_ENABLE_SS)",
+                  strerror(EINVAL));
+        }
+    } else {
+        uint8_t desc[9] = {0};
+        memcpy(desc, ep->raw, ep->raw_len < sizeof(desc) ? ep->raw_len : sizeof(desc));
+        rc = ysys()->ioctl(s->rg, RG_IOCTL_EP_ENABLE, desc);
+    }
     if (rc >= 0 && rc >= (long)RG_EPS_MAX) return -EINVAL;
     return (int)rc;
 }
@@ -564,6 +584,7 @@ static void start_gadget(session_t *s, unsigned speed)
         return;
     }
     s->rg = fd;
+    s->presented_speed = speed;
     s->gadget = true;
     yusb_proxy_gadget_started(s->proxy, count ? eps : NULL, count, wk_now_ms());
     if (yusb_proxy_phase(s->proxy) == YUSB_PHASE_PRESENTING) s->built = true;

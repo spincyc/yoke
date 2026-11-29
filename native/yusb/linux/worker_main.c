@@ -646,7 +646,7 @@ int main(int argc, char **argv)
         case O_SOCKET: socket_path = optarg; break;
         case O_RAW: snprintf(w.cfg.raw_gadget, sizeof(w.cfg.raw_gadget), "%s", optarg); break;
         case O_DRIVER: snprintf(w.cfg.gadget_driver, sizeof(w.cfg.gadget_driver), "%s", optarg); break;
-        case O_POWER: if ((ok = number(optarg, 0, 500, &v))) w.cfg.policy.power_ma = (uint16_t)v; break;
+        case O_POWER: if ((ok = number(optarg, 0, YUSB_USB3_MAX_POWER_MA, &v))) w.cfg.policy.power_ma = (uint16_t)v; break;
         case O_MAXIN: if ((ok = number(optarg, 0, 15, &v))) w.cfg.policy.budget.max_in = (uint8_t)v; break;
         case O_MAXOUT: if ((ok = number(optarg, 0, 15, &v))) w.cfg.policy.budget.max_out = (uint8_t)v; break;
         case O_DEPTH: if ((ok = number(optarg, 1, 64, &v))) w.cfg.policy.in_depth_bulk = (uint8_t)v; break;

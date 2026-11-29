@@ -238,7 +238,7 @@ int main(void)
     pol.max_transfer = 4096;
     pol.in_depth_bulk = pol.in_depth_interrupt = 2;
     pol.bot_in_slots = 2;
-    pol.budget = (yusb_budget_t){4, 4, 6, false};
+    pol.budget = (yusb_budget_t){4, 4, 6, false, false};
     proxy_case("mcu", &pol, -1);
     pol.yx_levers = 0x01;
     proxy_case("mcu + YX fill", &pol, -1);

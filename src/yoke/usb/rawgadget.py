@@ -39,9 +39,18 @@ import struct
 from collections.abc import Callable
 from pathlib import Path
 
-from yoke.usb.ch9 import SETUP_SIZE, Setup, Speed, speed_from_name
+from yoke.usb.ch9 import (
+    DT_ENDPOINT,
+    DT_SS_ENDPOINT_COMP,
+    DT_SS_EP_COMP_SIZE,
+    SETUP_SIZE,
+    Setup,
+    Speed,
+    speed_from_name,
+)
 from yoke.usb.gadget import (
     HEADROOM,
+    HEADROOM_SS,
     EventType,
     GadgetError,
     GadgetEvent,
@@ -58,6 +67,7 @@ USB_RAW_EPS_NUM_MAX = 30
 USB_RAW_EP_NAME_MAX = 16
 USB_RAW_EP_ADDR_ANY = 0xFF
 USB_RAW_IO_FLAGS_ZERO = 0x0001
+USB_RAW_EP_IO_MAX_LEN = 64 * 1024
 
 _IOC_NONE, _IOC_WRITE, _IOC_READ = 0, 1, 2
 
@@ -70,6 +80,10 @@ SIZEOF_INIT = 2 * UDC_NAME_LENGTH_MAX + 1
 SIZEOF_EVENT = 8
 SIZEOF_EP_IO = 8
 SIZEOF_ENDPOINT_DESCRIPTOR = 9  # packed, includes the audio-only fields
+SIZEOF_SS_EP_COMP_DESCRIPTOR = DT_SS_EP_COMP_SIZE  # 6 bytes, packed
+SIZEOF_EP_ENABLE_SS = SIZEOF_ENDPOINT_DESCRIPTOR + SIZEOF_SS_EP_COMP_DESCRIPTOR
+SIZEOF_EP_STREAMS = 8
+SIZEOF_EP_IO_SS = 12
 SIZEOF_EP_INFO = 32
 SIZEOF_EPS_INFO = USB_RAW_EPS_NUM_MAX * SIZEOF_EP_INFO
 SIZEOF_U32 = 4
@@ -90,11 +104,23 @@ USB_RAW_IOCTL_EP0_STALL = _ioc(_IOC_NONE, 12, 0)
 USB_RAW_IOCTL_EP_SET_HALT = _ioc(_IOC_WRITE, 13, SIZEOF_U32)
 USB_RAW_IOCTL_EP_CLEAR_HALT = _ioc(_IOC_WRITE, 14, SIZEOF_U32)
 USB_RAW_IOCTL_EP_SET_WEDGE = _ioc(_IOC_WRITE, 15, SIZEOF_U32)
+USB_RAW_IOCTL_EP_ENABLE_SS = _ioc(_IOC_WRITE, 16, SIZEOF_EP_ENABLE_SS)
+USB_RAW_IOCTL_EP_ALLOC_STREAMS = _ioc(_IOC_WRITE, 17, SIZEOF_EP_STREAMS)
+USB_RAW_IOCTL_EP_FREE_STREAMS = _ioc(_IOC_WRITE, 18, SIZEOF_U32)
+USB_RAW_IOCTL_EP_WRITE_SS = _ioc(_IOC_WRITE, 19, SIZEOF_EP_IO_SS)
+USB_RAW_IOCTL_EP_READ_SS = _ioc(_IOC_READ | _IOC_WRITE, 20, SIZEOF_EP_IO_SS)
 
 _EVENT = struct.Struct("=II")
 _EP_IO = struct.Struct("=HHI")
+_EP_STREAMS = struct.Struct("=II")
+_EP_IO_SS = struct.Struct("=HHIHH")
 _EP_INFO = struct.Struct("=16sIIHHI")
-assert _EP_IO.size == HEADROOM and _EP_INFO.size == SIZEOF_EP_INFO
+assert (
+    _EP_IO.size == HEADROOM
+    and _EP_IO_SS.size == HEADROOM_SS == SIZEOF_EP_IO_SS
+    and _EP_STREAMS.size == SIZEOF_EP_STREAMS
+    and _EP_INFO.size == SIZEOF_EP_INFO
+)
 
 
 def pack_init(driver_name: str, device_name: str, speed: int) -> bytearray:
@@ -149,12 +175,68 @@ def unpack_event(buf: bytes | bytearray) -> tuple[int, bytes]:
 
 def endpoint_descriptor_arg(descriptor: bytes) -> bytearray:
     """The 9-byte packed ``struct usb_endpoint_descriptor`` EP_ENABLE copies."""
-    if len(descriptor) < 7 or descriptor[1] != 5:
+    if len(descriptor) < 7 or descriptor[1] != DT_ENDPOINT:
         raise ValueError("not an endpoint descriptor")
     out = bytearray(SIZEOF_ENDPOINT_DESCRIPTOR)
     head = descriptor[:SIZEOF_ENDPOINT_DESCRIPTOR]
     out[: len(head)] = head
     return out
+
+
+def pack_ep_enable_ss(descriptor: bytes, comp_descriptor: bytes) -> bytearray:
+    """Pack ``struct usb_raw_ep_enable_ss`` (9-byte ep desc + 6-byte SS comp)."""
+    if (
+        len(comp_descriptor) < SIZEOF_SS_EP_COMP_DESCRIPTOR
+        or comp_descriptor[1] != DT_SS_ENDPOINT_COMP
+    ):
+        raise ValueError("not a SuperSpeed endpoint companion descriptor")
+    out = endpoint_descriptor_arg(descriptor)
+    out.extend(comp_descriptor[:SIZEOF_SS_EP_COMP_DESCRIPTOR])
+    return out
+
+
+def unpack_ep_enable_ss(raw: bytes | bytearray) -> tuple[bytes, bytes]:
+    if len(raw) != SIZEOF_EP_ENABLE_SS:
+        raise ValueError("usb_raw_ep_enable_ss must be 15 bytes")
+    return (
+        bytes(raw[:SIZEOF_ENDPOINT_DESCRIPTOR]),
+        bytes(raw[SIZEOF_ENDPOINT_DESCRIPTOR:SIZEOF_EP_ENABLE_SS]),
+    )
+
+
+def pack_ep_streams(ep: int, num_streams: int) -> bytearray:
+    """Pack ``struct usb_raw_ep_streams``."""
+    out = bytearray(SIZEOF_EP_STREAMS)
+    _EP_STREAMS.pack_into(out, 0, ep, num_streams)
+    return out
+
+
+def unpack_ep_streams(raw: bytes | bytearray) -> tuple[int, int]:
+    if len(raw) != SIZEOF_EP_STREAMS:
+        raise ValueError("usb_raw_ep_streams must be 8 bytes")
+    ep, num_streams = _EP_STREAMS.unpack_from(raw)
+    return int(ep), int(num_streams)
+
+
+def pack_ep_io_ss(
+    buf: bytearray,
+    ep: int,
+    length: int,
+    *,
+    stream_id: int = 0,
+    zero: bool = False,
+) -> None:
+    """Write ``struct usb_raw_ep_io_ss`` into the 12-byte buffer headroom."""
+    _EP_IO_SS.pack_into(
+        buf, 0, ep, USB_RAW_IO_FLAGS_ZERO if zero else 0, length, stream_id, 0
+    )
+
+
+def unpack_ep_io_ss(
+    buf: bytes | bytearray | memoryview,
+) -> tuple[int, int, int, int, int]:
+    ep, flags, length, stream_id, reserved = _EP_IO_SS.unpack_from(buf)
+    return int(ep), int(flags), int(length), int(stream_id), int(reserved)
 
 
 def pack_ep_info(endpoints: list[UdcEndpoint]) -> bytearray:
@@ -175,7 +257,7 @@ def pack_ep_info(endpoints: list[UdcEndpoint]) -> bytearray:
             USB_RAW_EP_ADDR_ANY if ep.number is None else ep.number,
             caps,
             ep.maxpacket_limit,
-            0,
+            ep.max_streams,
             0,
         )
     return out
@@ -186,7 +268,7 @@ def unpack_ep_info(buf: bytes | bytearray, count: int) -> list[UdcEndpoint]:
         raise GadgetError(errno.EPROTO, f"EPS_INFO count {count} out of range")
     result = []
     for index in range(count):
-        name, addr, caps, limit, _streams, _reserved = _EP_INFO.unpack_from(
+        name, addr, caps, limit, streams, _reserved = _EP_INFO.unpack_from(
             buf, index * SIZEOF_EP_INFO
         )
         result.append(
@@ -200,6 +282,7 @@ def unpack_ep_info(buf: bytes | bytearray, count: int) -> list[UdcEndpoint]:
                 dir_in=bool(caps & 16),
                 dir_out=bool(caps & 32),
                 maxpacket_limit=int(limit),
+                max_streams=int(streams),
             )
         )
     return result
@@ -428,8 +511,40 @@ class RawGadgetBackend:
             USB_RAW_IOCTL_EP_ENABLE, endpoint_descriptor_arg(descriptor), "EP_ENABLE"
         )
 
+    def ep_enable_ss(self, descriptor: bytes, comp_descriptor: bytes) -> int:
+        try:
+            return self._call(
+                USB_RAW_IOCTL_EP_ENABLE_SS,
+                pack_ep_enable_ss(descriptor, comp_descriptor),
+                "EP_ENABLE_SS",
+            )
+        except GadgetError as exc:
+            if exc.errno == errno.ENOTTY:
+                raise GadgetError(
+                    errno.ENOTTY,
+                    f"{exc.strerror} (unpatched kernel lacks ADR 0037 raw_gadget "
+                    "SuperSpeed support: USB_RAW_IOCTL_EP_ENABLE_SS)",
+                ) from exc
+            if exc.errno == errno.EINVAL:
+                raise GadgetError(
+                    errno.EINVAL,
+                    f"{exc.strerror} (invalid SuperSpeed descriptor or unpatched "
+                    "kernel lacking ADR 0037 USB_RAW_IOCTL_EP_ENABLE_SS)",
+                ) from exc
+            raise
+
     def ep_disable(self, handle: int) -> None:
         self._call(USB_RAW_IOCTL_EP_DISABLE, handle, "EP_DISABLE")
+
+    def ep_alloc_streams(self, handle: int, num_streams: int) -> int:
+        return self._call(
+            USB_RAW_IOCTL_EP_ALLOC_STREAMS,
+            pack_ep_streams(handle, num_streams),
+            "EP_ALLOC_STREAMS",
+        )
+
+    def ep_free_streams(self, handle: int) -> None:
+        self._call(USB_RAW_IOCTL_EP_FREE_STREAMS, handle, "EP_FREE_STREAMS")
 
     def ep_write(self, handle: int, buf: bytearray, length: int, zero: bool) -> int:
         pack_ep_io(buf, handle, length, zero=zero)
@@ -438,6 +553,27 @@ class RawGadgetBackend:
     def ep_read(self, handle: int, buf: bytearray, length: int) -> int:
         pack_ep_io(buf, handle, length)
         return self._call(USB_RAW_IOCTL_EP_READ, buf, "EP_READ")
+
+    def ep_write_ss(
+        self,
+        handle: int,
+        buf: bytearray,
+        length: int,
+        zero: bool,
+        stream_id: int = 0,
+    ) -> int:
+        pack_ep_io_ss(buf, handle, length, stream_id=stream_id, zero=zero)
+        return self._call(USB_RAW_IOCTL_EP_WRITE_SS, buf, "EP_WRITE_SS")
+
+    def ep_read_ss(
+        self,
+        handle: int,
+        buf: bytearray,
+        length: int,
+        stream_id: int = 0,
+    ) -> int:
+        pack_ep_io_ss(buf, handle, length, stream_id=stream_id)
+        return self._call(USB_RAW_IOCTL_EP_READ_SS, buf, "EP_READ_SS")
 
     def ep_set_halt(self, handle: int) -> None:
         self._call(USB_RAW_IOCTL_EP_SET_HALT, handle, "EP_SET_HALT")

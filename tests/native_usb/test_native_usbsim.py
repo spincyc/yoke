@@ -101,13 +101,20 @@ def test_enumeration_matches_device_modulo_documented_rewrites(
         rig.host.attach()
         seen = rig.host.enumerate(profile)
         assert seen.device == expected_device(device)
+        bcd_usb = int.from_bytes(device.device_descriptor[2:4], "little")
         assert seen.configurations == [
-            expected_config(c) for c in device.config_descriptors
+            expected_config(c, bcd_usb=bcd_usb) for c in device.config_descriptors
         ]
         for (index, lang), data in seen.strings.items():
             truth = remote_answer(device, ch9.get_descriptor(3, index, 255, lang=lang))
             assert data == truth, (index, lang)
-        presented = Speed.HIGH if device.speed == Speed.HIGH else Speed.FULL
+        presented = (
+            device.speed
+            if device.speed >= Speed.SUPER
+            else Speed.HIGH
+            if device.speed == Speed.HIGH
+            else Speed.FULL
+        )
         assert seen.speed == presented == rig.kernel.link_speed
         if seen.qualifier is not None or presented == Speed.FULL:
             assert seen.qualifier is None
@@ -121,12 +128,17 @@ def test_enumeration_matches_device_modulo_documented_rewrites(
         assert set_cfg and max(r.elapsed for r in set_cfg) < ch9.DATA_STAGE_DEADLINE
         assert device.violations == [] and rig.usbipd.violations == []
         assert device.configuration == 1 and rig.kernel.usb_state == "configured"
-        assert rig.kernel.vbus_ma == 500
+        assert rig.kernel.vbus_ma == (504 if bcd_usb >= 0x0300 else 500)
         status = rig.wait_state("configured")
         assert status.detail == "" and status.link_speed == SPEED_NAME[presented]
 
 
-SPEED_NAME = {Speed.HIGH: "high-speed", Speed.FULL: "full-speed"}
+SPEED_NAME = {
+    Speed.HIGH: "high-speed",
+    Speed.FULL: "full-speed",
+    Speed.SUPER: "super-speed",
+    Speed.SUPER_PLUS: "super-speed-plus",
+}
 
 
 def test_descriptor_reads_do_not_reach_the_device_after_import() -> None:
@@ -398,7 +410,6 @@ def test_delegating_udc_standard_requests_are_handled_by_the_proxy() -> None:
     [
         (HubDevice, "hub"),
         (ManyEndpointsDevice, "UDC budget"),
-        (SuperSpeedDevice, "super-speed"),
     ],
 )
 def test_unsupported_devices_are_rejected_before_presentation(
@@ -411,6 +422,67 @@ def test_unsupported_devices_are_rejected_before_presentation(
             status.detail.startswith("unsupported device") and reason in status.detail
         )
         assert not rig.kernel.bound
+
+
+def test_super_speed_end_to_end_and_unpatched_kernel_enotty() -> None:
+    # 1. SuperSpeed enumeration, BOS, EP_ENABLE_SS, 8 mA VBUS, 16 KiB loopback
+    device = SuperSpeedDevice()
+    with native(device, options=("--power-ma", "800"), host_speed=Speed.SUPER) as rig:
+        assert rig.host.attach() == Speed.SUPER
+        seen = rig.host.enumerate("linux")
+        assert seen.speed == Speed.SUPER
+        assert seen.device[7] == ch9.SS_EP0_MAX_PACKET_ENC
+        assert seen.bos is not None and (seen.bos[5 + 3] & 0x02) == 0
+        assert seen.qualifier is None
+        assert rig.host.get_descriptor(ch9.DT_DEVICE_QUALIFIER, 0, 10) is None
+        rig.host.control(Setup(0x00, ch9.SET_ISOCH_DELAY, 40, 0, 0))
+        cfg = parse_configuration(seen.configurations[0])
+        alt = cfg.alt(0, 0)
+        assert alt is not None and all(e.max_burst == 15 for e in alt.endpoints)
+        assert rig.kernel.ss_enable_calls == 2
+        assert seen.configurations[0][8] == 100  # 100 * 8 mA = 800 mA
+        assert rig.kernel.vbus_ma == 800
+        payload = bytes((i * 31) & 0xFF for i in range(16384))
+        rig.host.transfer_out(device.BULK_OUT, payload, zlp=True)
+        echoed = rig.host.transfer_in(device.BULK_IN, len(payload) + 1024)
+        assert echoed == payload
+        assert rig.host.violations == []
+
+    # 2. SuperSpeedPlus passes through end-to-end
+    with native(
+        SuperSpeedDevice(speed=Speed.SUPER_PLUS), host_speed=Speed.SUPER_PLUS
+    ) as rig:
+        assert rig.host.attach() == Speed.SUPER_PLUS
+        seen = rig.host.enumerate("linux")
+        assert seen.speed == Speed.SUPER_PLUS
+        assert rig.kernel.ss_enable_calls == 2
+
+    # 3. Unpatched kernel (ENOTTY on EP_ENABLE_SS) reports ADR 0037 diagnostic
+    with native(
+        SuperSpeedDevice(), host_speed=Speed.SUPER, supports_ss_ioctls=False
+    ) as rig:
+        assert rig.host.attach() == Speed.SUPER
+        with pytest.raises(StallError):
+            rig.host.enumerate("linux")
+        status = rig.wait_state("rejected")
+        assert "ADR 0037" in status.detail
+
+    # 4. SuperSpeed bulk streams requirement checked against UDC max_streams
+    with native(
+        SuperSpeedDevice(max_streams_exp=4), host_speed=Speed.SUPER, present=False
+    ) as rig:
+        rig.connect()
+        status = rig.wait_state("rejected")
+        assert status.detail.startswith("UDC lacks endpoints:")
+
+    with native(
+        SuperSpeedDevice(max_streams_exp=4),
+        host_speed=Speed.SUPER,
+        udc_endpoints=dwc3_like_endpoints(max_streams=4),
+    ) as rig:
+        assert rig.host.attach() == Speed.SUPER
+        rig.host.enumerate("linux")
+        assert rig.kernel.ss_enable_calls == 2
 
 
 def test_iso_audio_full_duplex_and_udc_without_iso_rejection() -> None:

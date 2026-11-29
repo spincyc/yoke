@@ -47,8 +47,11 @@ class ProxyPolicy:
     reset_remote_on_bus_reset: bool = True
 
     def __post_init__(self) -> None:
-        if not 0 <= self.power_ma <= 500:
-            raise ValueError("power_ma must be 0..500 (USB 2 bus power)")
+        max_power = (
+            ch9.USB3_MAX_POWER_MA if self.budget.superspeed else ch9.USB2_MAX_POWER_MA
+        )
+        if not 0 <= self.power_ma <= max_power:
+            raise ValueError(f"power_ma must be 0..{max_power}")
         if self.ep0_size not in (8, 16, 32, 64):
             raise ValueError("ep0_size must be 8, 16, 32 or 64")
         for name in (
@@ -207,6 +210,14 @@ def decide(
         if setup.is_in or setup.length:
             return Stall("malformed standard request")
         return Ack()  # the UDC owns addressing; never forward
+    if (
+        request == ch9.SET_ISOCH_DELAY
+        and recipient == ch9.RECIP_DEVICE
+        and presentation.speed >= ch9.Speed.SUPER
+    ):
+        if setup.is_in or setup.length:
+            return Stall("malformed standard request")
+        return Ack()
     if request == ch9.SET_CONFIGURATION and recipient == ch9.RECIP_DEVICE:
         if setup.is_in or setup.length:
             return Stall("malformed standard request")

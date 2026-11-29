@@ -65,6 +65,13 @@ def endpoint(address: int, kind: int, max_packet: int, interval: int = 0) -> byt
     return struct.pack("<BBBBHB", 7, 5, address, kind, max_packet, interval)
 
 
+def ss_ep_comp(
+    *, max_burst: int = 0, attributes: int = 0, bytes_per_interval: int = 0
+) -> bytes:
+    """USB 3.0 SuperSpeed Endpoint Companion descriptor (type 0x30, 6 bytes)."""
+    return struct.pack("<BBBBH", 6, 0x30, max_burst, attributes, bytes_per_interval)
+
+
 def hid(report_length: int, *, country: int = 0) -> bytes:
     return struct.pack("<BBHBBBH", 9, 0x21, 0x0111, country, 1, 0x22, report_length)
 
@@ -84,8 +91,12 @@ def configuration(
     max_power_ma: int = 100,
     string: int = 0,
     other_speed: bool = False,
+    bcd_usb: int = 0x0200,
 ) -> bytes:
     total = 9 + len(body)
+    b_max_power = (
+        min((max_power_ma + 7) // 8, 112) if bcd_usb >= 0x0300 else max_power_ma // 2
+    )
     head = struct.pack(
         "<BBHBBBBB",
         9,
@@ -95,7 +106,7 @@ def configuration(
         value,
         string,
         attributes,
-        max_power_ma // 2,
+        b_max_power,
     )
     return head + body
 
@@ -116,3 +127,17 @@ def bos(*capabilities: bytes) -> bytes:
 
 def usb2_extension(lpm: bool = True) -> bytes:
     return struct.pack("<BBBI", 7, 16, 2, 0x02 if lpm else 0)
+
+
+def ss_usb_capability(
+    *,
+    attributes: int = 0,
+    speeds: int = 0x000E,
+    func_support: int = 1,
+    u1_lat: int = 10,
+    u2_lat: int = 0x07FF,
+) -> bytes:
+    """USB 3.0 SuperSpeed USB Device Capability descriptor (BOS cap type 0x03)."""
+    return struct.pack(
+        "<BBBBHBBH", 10, 16, 3, attributes, speeds, func_support, u1_lat, u2_lat
+    )

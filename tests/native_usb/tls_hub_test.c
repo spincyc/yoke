@@ -84,7 +84,7 @@ static void test_uac1_and_cdc_relocation_and_mixed_speed(void)
     yusb_config_t parsed;
     CHECK(yusb_parse_device(comp.device_desc, sizeof(comp.device_desc), &dev, why, sizeof(why)) == YUSB_OK);
     CHECK(yusb_parse_config(comp.config_desc, comp.config_len, &parsed, why, sizeof(why)) == YUSB_OK);
-    yusb_budget_t budget = {7, 7, 15, true};
+    yusb_budget_t budget = {7, 7, 15, true, true};
     CHECK(yusb_check_supported(&dev, &parsed, 1, comp.speed, &budget, why, sizeof(why)) == YUSB_OK);
 
     /* Walk synthesized TLV to verify UAC1 HEADER baInterfaceNr relocated to {2,3},

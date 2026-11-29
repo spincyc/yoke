@@ -368,8 +368,10 @@ def make_native_rig(
     device: DeviceModel,
     *,
     options: tuple[str, ...] = (),
-    host_speed: Speed = Speed.HIGH,
+    host_speed: Speed = Speed.SUPER_PLUS,
+    udc_max_speed: Speed = Speed.SUPER_PLUS,
     udc_handles_standard: bool = True,
+    supports_ss_ioctls: bool = True,
     udc_endpoints: list[UdcEndpoint] | None = None,
     unlink_mode: str = "cancel",
     clear_halt_cancels: bool = True,
@@ -384,7 +386,9 @@ def make_native_rig(
         {BUSID: device}, unlink_mode=unlink_mode, service_delay=service_delay
     )
     kernel = FakeRawGadgetKernel(
+        max_speed=udc_max_speed,
         udc_handles_standard=udc_handles_standard,
+        supports_ss_ioctls=supports_ss_ioctls,
         endpoints=udc_endpoints,
         clear_halt_cancels=clear_halt_cancels,
     )

@@ -48,11 +48,47 @@ typedef struct {
     uint16_t max_packet;
     uint8_t raw[9];     /* as received, zero padded: Raw Gadget EP_ENABLE copies 9 */
     uint8_t raw_len;
+    uint8_t ss_comp[YUSB_DT_SS_EP_COMP_SIZE]; /* USB_DT_SS_ENDPOINT_COMP (6 bytes) */
+    bool has_ss_comp;
 } yusb_endpoint_t;
 
 static inline unsigned yusb_ep_number(const yusb_endpoint_t *e) { return e->address & 0x0fu; }
 static inline bool yusb_ep_is_in(const yusb_endpoint_t *e) { return e->address & 0x80u; }
 static inline unsigned yusb_ep_type(const yusb_endpoint_t *e) { return e->attributes & 3u; }
+static inline unsigned yusb_ep_max_burst(const yusb_endpoint_t *e)
+{
+    return e->has_ss_comp ? e->ss_comp[2] : 0u;
+}
+static inline unsigned yusb_ep_ss_max_streams_exp(const yusb_endpoint_t *e)
+{
+    return (e->has_ss_comp && yusb_ep_type(e) == YUSB_XFER_BULK)
+         ? yusb_ss_max_streams_exp(e->ss_comp[3]) : 0u;
+}
+static inline unsigned yusb_ep_ss_mult(const yusb_endpoint_t *e)
+{
+    return (e->has_ss_comp && yusb_ep_type(e) == YUSB_XFER_ISOC)
+         ? yusb_ss_mult(e->ss_comp[3]) : 1u;
+}
+static inline unsigned yusb_ep_bytes_per_interval(const yusb_endpoint_t *e)
+{
+    return e->has_ss_comp ? (unsigned)(e->ss_comp[4] | ((unsigned)e->ss_comp[5] << 8)) : 0u;
+}
+static inline unsigned yusb_ep_transfer_size(const yusb_endpoint_t *e)
+{
+    if (e->has_ss_comp) {
+        unsigned pkt = yusb_packet_size(e->max_packet);
+        if (!pkt) return 0u;
+        unsigned type = yusb_ep_type(e);
+        if (type == YUSB_XFER_ISOC || type == YUSB_XFER_INT) {
+            unsigned max_interval = pkt * (yusb_ep_max_burst(e) + 1u) * yusb_ep_ss_mult(e);
+            unsigned bpi = yusb_ep_bytes_per_interval(e);
+            if (bpi) return bpi < max_interval ? bpi : max_interval;
+            return max_interval;
+        }
+        return pkt;
+    }
+    return yusb_transfer_size(e->max_packet);
+}
 
 typedef struct {
     uint8_t number;
@@ -114,6 +150,7 @@ int yusb_desc_check_tlv(const uint8_t *raw, size_t len);
 /* In-place presentation rewrites. */
 void yusb_rewrite_device(uint8_t *raw, size_t len, unsigned ep0_size);
 int yusb_rewrite_config(uint8_t *raw, size_t len, unsigned power_ma);
+int yusb_rewrite_config_for_bcd(uint8_t *raw, size_t len, unsigned power_ma, unsigned bcd_usb);
 int yusb_rewrite_bos(uint8_t *raw, size_t len);
 
 /* Non-control endpoints the UDC exposes at once (⚠ RK3566 unmeasured).
@@ -124,6 +161,7 @@ typedef struct {
     uint8_t max_out;
     uint8_t max_number;
     bool iso;                 /* ADR 0033: allow isochronous endpoints (Tier-2) */
+    bool superspeed;          /* ADR 0037: allow SuperSpeed devices (Tier-2/3 Linux) */
 } yusb_budget_t;
 
 /* One UDC endpoint as Raw Gadget EPS_INFO reports it. */
@@ -131,16 +169,21 @@ typedef struct {
     uint8_t number;           /* YUSB_UDC_EP_ANY: configurable address */
     bool control, iso, bulk, interrupt, dir_in, dir_out;
     uint16_t maxpacket_limit;
+    uint16_t max_streams;     /* exponent n (actual stream count is 2^n; 0 = none) */
 } yusb_udc_ep_t;
 #define YUSB_UDC_EP_ANY 0xffu
 bool yusb_udc_ep_supports(const yusb_udc_ep_t *ep, unsigned address, unsigned type,
                           unsigned packet_size);
+bool yusb_udc_ep_supports_ss(const yusb_udc_ep_t *ep, unsigned address, unsigned type,
+                             unsigned packet_size, unsigned max_streams_exp);
 
-/* Low/full speed present at full speed, high at high; else UNKNOWN. */
+/* Low/full speed present at full speed, high/super pass through; else UNKNOWN. */
 yusb_speed_t yusb_presented_speed(unsigned remote_speed);
+yusb_speed_t yusb_presented_speed_for(unsigned remote_speed, bool superspeed);
 /* YUSB_OK or YUSB_ERR_UNSUPPORTED with the first refused property in
  * `why` (descriptors.check_supported wording). */
 int yusb_check_speed(unsigned speed, char *why, size_t cap);
+int yusb_check_speed_for(unsigned speed, bool superspeed, char *why, size_t cap);
 int yusb_check_supported(const yusb_device_desc_t *device, const yusb_config_t *configs,
                          size_t count, unsigned speed, const yusb_budget_t *budget,
                          char *why, size_t cap);

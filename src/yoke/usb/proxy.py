@@ -30,6 +30,7 @@ the gadget so the computer sees a disconnect.
 from __future__ import annotations
 
 import contextlib
+import errno
 import threading
 import time
 from collections import deque
@@ -752,12 +753,17 @@ class Proxy:
     def _unsupported_endpoints(self) -> list[str]:
         if not self._udc_endpoints:
             return []
+        is_ss = self.presentation.speed >= Speed.SUPER
         missing = []
         for config in self.presentation.configurations:
             for endpoint in config.all_endpoints():
+                streams_exp = endpoint.ss_max_streams_exp if is_ss else 0
                 if not any(
                     u.supports(
-                        endpoint.address, endpoint.transfer_type, endpoint.packet_size
+                        endpoint.address,
+                        endpoint.transfer_type,
+                        endpoint.packet_size,
+                        max_streams_exp=streams_exp,
                     )
                     for u in self._udc_endpoints
                 ):
@@ -1123,7 +1129,13 @@ class Proxy:
                     and endpoint.packet_size == 0
                 ):
                     continue
-                handle = self.backend.ep_enable(endpoint.raw)
+                if (
+                    self.presentation.speed >= Speed.SUPER
+                    and endpoint.ss_comp is not None
+                ):
+                    handle = self.backend.ep_enable_ss(endpoint.raw, endpoint.ss_comp)
+                else:
+                    handle = self.backend.ep_enable(endpoint.raw)
                 self._handles[endpoint.address] = handle
                 enabled.append(endpoint.address)
                 pump: _Pump
@@ -1234,11 +1246,18 @@ class Proxy:
             try:
                 for number in sorted(config.interfaces):
                     pumps += self._enable_interface(config, number, 0)
-                self.backend.vbus_draw(self.policy.power_ma)
+                config_idx = self.presentation.configurations.index(config)
+                presented_power = ch9.max_power_ma(
+                    self.presentation.config_raw[config_idx][8],
+                    self.presentation.device.bcd_usb,
+                )
+                self.backend.vbus_draw(presented_power)
                 self.backend.configure()
             except GadgetError as exc:
                 self._disable_endpoints(list(self._handles))
                 self._fault(f"UDC could not configure: {exc}")
+                if exc.errno == errno.ENOTTY:
+                    self.rejected = f"UDC lacks SuperSpeed raw_gadget support: {exc}"
                 self._stall("UDC endpoint enable failed")
                 return
             self._control.configuration = value

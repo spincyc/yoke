@@ -12,6 +12,7 @@ typedef struct simdev simdev_t;
 /* Completions are queued, never delivered re-entrantly: the server calls
  * simdev_drain() after each core call. */
 simdev_t *simdev_create(uint8_t *disk, size_t size);
+simdev_t *simdev_create_speed(uint8_t *disk, size_t size, yusb_speed_t speed);
 void simdev_destroy(simdev_t *d);
 const yusb_hc_ops_t *simdev_ops(simdev_t *d);
 void simdev_describe(const simdev_t *d, yusb_export_dev_t *dev, const char *busid);

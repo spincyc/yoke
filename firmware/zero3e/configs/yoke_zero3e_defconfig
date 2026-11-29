@@ -21,6 +21,7 @@ BR2_ROOTFS_USERS_TABLES="$(BR2_EXTERNAL_YOKE_ZERO3E_PATH)/board/yoke-zero3e/user
 BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_YOKE_ZERO3E_PATH)/board/yoke-zero3e/rootfs_overlay"
 BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_YOKE_ZERO3E_PATH)/board/yoke-zero3e/post-build.sh"
 BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_YOKE_ZERO3E_PATH)/board/yoke-zero3e/post-image.sh"
+BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_YOKE_ZERO3E_PATH)/board/yoke-zero3e/patches"
 
 # Mainline Linux 6.12.6 LTS (matches BR2_PACKAGE_USBIP=6.12.6 tarball)
 BR2_LINUX_KERNEL=y

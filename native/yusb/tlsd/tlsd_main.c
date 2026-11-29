@@ -858,7 +858,7 @@ static void run_composite_mux(conn_t *client, const char *up_host, uint16_t up_p
             tlogf(LOG_WARNING, "hub %s: skipping child %s: %s", req_busid, children[i], why);
             continue;
         }
-        if (yusb_presented_speed(ms->children[ok].info.speed) == YUSB_SPEED_UNKNOWN) {
+        if (yusb_presented_speed_for(ms->children[ok].info.speed, false) == YUSB_SPEED_UNKNOWN) {
             tlogf(LOG_WARNING, "hub %s: skipping child %s (unsupported speed %u)",
                   req_busid, children[i], (unsigned)ms->children[ok].info.speed);
             close(ms->children[ok].fd);
