@@ -155,7 +155,8 @@ src/yoke/
     http.py      immutable representation cache and bounded HTTP server
     client.py    bounded remote snapshot reads
     runtime.py   optional receiver/sampler worker
-    tui.py       terminal view state, rendering, and interactive shell
+    tui.py       terminal view state, plain ASCII rendering, and interactive shell
+    tui_rich.py  btop-inspired 256/8-color theme, Braille graphs, and rich renderer
     demo.py      synthetic offline samples
     cli.py       metrics/top command adapters
   config.py      per-agent TOML validation and shared PSK loading/resolution

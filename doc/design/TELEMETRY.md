@@ -32,7 +32,12 @@ and representation decisions; the Yoke schema and implementation are original.
 The TUI uses Python's optional [curses module](https://docs.python.org/3.12/library/curses.html).
 Its resource panels, histories and endpoint table are inspired by
 [btop](https://github.com/aristocratos/btop); no btop code or dependency is used.
-Sampling is separate from drawing, and terminal updates are batched.
+Interactive sessions on color terminals render a 256-color (or 8-color fallback)
+theme with rounded box frames, gradient meters, multi-row Braille waveforms
+(including a mirrored RX/TX network graph), semantic endpoint badges, and dimmed
+modal backdrops; set `NO_COLOR=1` for monochrome ASCII or `YOKE_ASCII=1` for
+ASCII box/graph chrome with color. Sampling is separate from drawing, and
+terminal updates are batched.
 
 ## Run locally
 

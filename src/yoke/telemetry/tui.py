@@ -7,6 +7,7 @@ writable (ADR 0031), and redraws cleanly on input, resize, or completion.
 
 from __future__ import annotations
 
+import locale
 import math
 import queue
 import sys
@@ -22,6 +23,12 @@ from typing import TYPE_CHECKING, Literal
 from yoke.control import drop_summary, render_inspect_text
 from yoke.telemetry.collector import DebugContext
 from yoke.telemetry.model import DeviceSnapshot, Snapshot
+from yoke.telemetry.tui_rich import (
+    build_theme,
+    draw_styled,
+    render_rich,
+    supports_unicode,
+)
 
 if TYPE_CHECKING:
     import curses
@@ -392,6 +399,10 @@ class ViewState:
                 self.picker_index = min(
                     len(self.picker_candidates) - 1, self.picker_index + 1
                 )
+            elif key in ("home", "g") and self.picker_candidates:
+                self.picker_index = 0
+            elif key in ("end", "G") and self.picker_candidates:
+                self.picker_index = len(self.picker_candidates) - 1
             elif key in ("enter", "y", "Y") and self.picker_candidates:
                 choice = self.picker_candidates[self.picker_index]
                 if self.picker_role == "consumer":
@@ -426,7 +437,10 @@ class ViewState:
             if self.modal == "log" and key == "l":
                 self._close_modal()
                 return True
-            if key in ("up", "down", "j", "k") and self.modal == "inspect":
+            if (
+                key in ("up", "down", "j", "k", "home", "end", "g", "G")
+                and self.modal == "inspect"
+            ):
                 self._move_selection(key, view_snapshot)
             return True
 
@@ -441,7 +455,7 @@ class ViewState:
             if selected is not None:
                 self.selected_node_id = selected.node_id
             self.sort_index = (self.sort_index + 1) % len(SORT_KEYS)
-        elif key in ("up", "down", "j", "k"):
+        elif key in ("up", "down", "j", "k", "home", "end", "g", "G", "pgup", "pgdn"):
             self._move_selection(key, view_snapshot)
         elif key in ("i", "enter"):
             self.show_help = False
@@ -464,9 +478,19 @@ class ViewState:
         devices = self.ordered_devices(snapshot)
         selected = self.selected_device(snapshot)
         if selected is not None:
-            position = devices.index(selected)
-            step = 1 if key in ("down", "j") else -1
-            position = max(0, min(len(devices) - 1, position + step))
+            if key in ("home", "g"):
+                position = 0
+            elif key in ("end", "G"):
+                position = len(devices) - 1
+            else:
+                position = devices.index(selected)
+                if key == "pgdn":
+                    step = 5
+                elif key == "pgup":
+                    step = -5
+                else:
+                    step = 1 if key in ("down", "j") else -1
+                position = max(0, min(len(devices) - 1, position + step))
             self.selected_node_id = devices[position].node_id
 
 
@@ -994,27 +1018,6 @@ def render(
     return canvas.rows
 
 
-def _palette(terminal: ModuleType) -> tuple[int, int, int]:
-    """Muted green/cyan/neutral accents; visible words also carry all meaning."""
-    try:
-        if not terminal.has_colors():
-            return 0, 0, terminal.A_REVERSE
-        terminal.start_color()
-        background = -1
-        try:
-            terminal.use_default_colors()
-        except terminal.error:
-            background = terminal.COLOR_BLACK
-        colors = terminal.COLORS
-        terminal.init_pair(
-            1, 108 if colors >= 256 else terminal.COLOR_GREEN, background
-        )
-        terminal.init_pair(2, 109 if colors >= 256 else terminal.COLOR_CYAN, background)
-        return terminal.color_pair(1), terminal.color_pair(2), terminal.A_REVERSE
-    except terminal.error:
-        return 0, 0, terminal.A_REVERSE
-
-
 def _run_screen(
     screen: curses.window,
     terminal: ModuleType,
@@ -1032,7 +1035,8 @@ def _run_screen(
     latest_debug: DebugContext | None = None
     progress: SourceProgress | None = None
     next_sample = 0.0
-    green, cyan, selection = _palette(terminal)
+    theme = build_theme(terminal)
+    use_unicode = supports_unicode()
     results: queue.Queue[ActionResult] = queue.Queue(maxsize=1)
     screen.keypad(True)
     with suppress(terminal.error):
@@ -1072,24 +1076,31 @@ def _run_screen(
                 state.observe(latest)
             next_sample = time.monotonic() + interval
         height, width = screen.getmaxyx()
-        frame = render(
-            latest, width=width, height=height, state=state, debug=latest_debug
-        )
         try:
             screen.erase()
-            for row, line in enumerate(frame):
-                # Writing the lower-right cell can raise even when it succeeds.
-                limit = max(0, width - 1) if row == height - 1 else width
-                if limit == 0:
-                    continue
-                attribute = 0
-                if "COLLECTOR HOST" in line or "ENDPOINTS /" in line:
-                    attribute = green
-                elif "SELECTED ENDPOINT" in line or "NETWORK / NIC" in line:
-                    attribute = cyan
-                if line.startswith("| >"):
-                    attribute = selection
-                screen.addnstr(row, 0, line, limit, attribute)
+            if theme.rich:
+                rich_frame = render_rich(
+                    latest,
+                    width=width,
+                    height=height,
+                    state=state,
+                    debug=latest_debug,
+                    unicode_box=use_unicode,
+                )
+                draw_styled(screen, rich_frame, theme, width, height)
+            else:
+                frame = render(
+                    latest, width=width, height=height, state=state, debug=latest_debug
+                )
+                for row, line in enumerate(frame):
+                    # Writing the lower-right cell can raise even when it succeeds.
+                    limit = max(0, width - 1) if row == height - 1 else width
+                    if limit == 0:
+                        continue
+                    attribute = (
+                        theme.fallback_selection if line.startswith("| >") else 0
+                    )
+                    screen.addnstr(row, 0, line, limit, attribute)
             screen.noutrefresh()
             terminal.doupdate()
         except terminal.error:
@@ -1102,10 +1113,18 @@ def _run_screen(
         screen.timeout(wait_ms)
         key = screen.getch()
         enter_key = getattr(terminal, "KEY_ENTER", 343)
+        home_key = getattr(terminal, "KEY_HOME", -2)
+        end_key = getattr(terminal, "KEY_END", -3)
+        ppage_key = getattr(terminal, "KEY_PPAGE", -4)
+        npage_key = getattr(terminal, "KEY_NPAGE", -5)
         normalized = {
             terminal.KEY_UP: "up",
             terminal.KEY_DOWN: "down",
             enter_key: "enter",
+            home_key: "home",
+            end_key: "end",
+            ppage_key: "pgup",
+            npage_key: "pgdn",
             10: "enter",
             13: "enter",
             27: "escape",
@@ -1159,6 +1178,8 @@ def run_top(
         import curses
     except ImportError as error:
         raise RuntimeError("this Python has no curses support; use --once") from error
+    with suppress(locale.Error):
+        locale.setlocale(locale.LC_ALL, "")
 
     def _entry(screen: curses.window) -> int:
         return _run_screen(

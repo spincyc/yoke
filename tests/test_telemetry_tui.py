@@ -11,7 +11,8 @@ from typing import Any
 import pytest
 
 from yoke.telemetry import tui
-from yoke.telemetry.demo import demo_snapshot
+from yoke.telemetry.collector import DebugContext
+from yoke.telemetry.demo import demo_debug_context, demo_snapshot
 from yoke.telemetry.model import Snapshot
 from yoke.telemetry.tui import (
     HISTORY_LENGTH,
@@ -20,6 +21,12 @@ from yoke.telemetry.tui import (
     render,
     run_top,
     source_progress,
+)
+from yoke.telemetry.tui_rich import (
+    braille_graph,
+    build_theme,
+    render_ansi,
+    render_rich,
 )
 
 
@@ -462,3 +469,267 @@ def test_top_rejects_nonterminal_and_cleans_up_on_interrupt(
 def test_top_rejects_invalid_interval(interval: float) -> None:
     with pytest.raises(ValueError, match="interval"):
         run_top(lambda: demo_snapshot(0), interval)
+
+
+@pytest.mark.parametrize("unicode_box", [True, False])
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [
+        (0, 0),
+        (1, 1),
+        (20, 8),
+        (40, 12),
+        (60, 18),
+        (80, 24),
+        (100, 28),
+        (120, 36),
+        (160, 50),
+    ],
+)
+def test_rich_canvas_exact_dimensions_and_chrome(
+    width: int, height: int, unicode_box: bool
+) -> None:
+    state = ViewState(writable=True)
+    for tick in range(25):
+        snapshot = demo_snapshot(float(tick))
+        state.observe(snapshot)
+    before = copy.deepcopy(state)
+    rows = render_rich(
+        snapshot,
+        width=width,
+        height=height,
+        state=state,
+        debug=demo_debug_context(snapshot),
+        unicode_box=unicode_box,
+    )
+    assert state == before
+    assert len(rows) == height
+    plain_lines = ["".join(text for text, _ in row) for row in rows]
+    assert all(len(line) == width for line in plain_lines)
+    if not unicode_box:
+        assert all(" " <= ch <= "~" for line in plain_lines for ch in line)
+    if width >= 80 and height >= 24:
+        full_text = "\n".join(plain_lines)
+        styles = {style for row in rows for _, style in row}
+        assert "COLLECTOR HOST" in full_text
+        assert "ENDPOINTS" in full_text
+        assert "NETWORK / NIC" in full_text
+        assert {"title_cpu", "title_mem", "title_net", "title_fleet", "sel_row"} <= (
+            styles
+        )
+        if unicode_box:
+            assert "╭" in full_text and "╯" in full_text
+            assert any(0x2800 <= ord(ch) <= 0x28FF for ch in full_text)
+
+
+def test_rich_canvas_neutralizes_untrusted_controls_and_wide_cells() -> None:
+    snapshot = demo_snapshot(10)
+    poisoned = replace(
+        snapshot.devices[0],
+        name="\x1b[2J\n\r\t\x00\x7f\u202e\u0301\u754c\U0001f600",
+        driver_detail="\x1b]0;surprise\x07\nbackend",
+    )
+    host = copy.deepcopy(snapshot.host)
+    assert host is not None
+    host["node_id"] = "\x1b[31mhost\n"
+    snapshot = replace(snapshot, devices=(poisoned,), host=host)
+    debug = DebugContext(nodes={}, log=("\x1b[31m+10.0s bad\u202e\U0001f600 frame\n",))
+    forbidden = ("\x1b", "\x00", "\x07", "\u202e", "\u0301", "\u754c", "\U0001f600")
+    for modal in ("", "inspect", "log"):
+        state = ViewState(
+            source_error="bad\x1b[H\nsource",
+            action_status="ok\x1b[2J\x07",
+            modal=modal,
+        )
+        rows = render_rich(snapshot, width=120, height=32, state=state, debug=debug)
+        plain = ["".join(text for text, _ in row) for row in rows]
+        assert all(len(line) == 120 for line in plain)
+        joined = "\n".join(plain)
+        assert "?" in joined
+        assert all(token not in joined for token in forbidden)
+
+
+def test_rich_canvas_unknown_metrics_modals_and_jump_keys() -> None:
+    empty = replace(demo_snapshot(1), host=None, devices=())
+    empty_state = ViewState()
+    empty_state.observe(empty)
+    empty_rows = render_rich(empty, width=100, height=28, state=empty_state)
+    empty_text = "\n".join("".join(t for t, _ in row) for row in empty_rows)
+    assert "unknown" in empty_text
+    assert "0.0%" not in empty_text
+    assert "0B/s" not in empty_text
+    assert "Waiting for endpoint announcements" in empty_text
+
+    snapshot = demo_snapshot(15)
+    debug = demo_debug_context(snapshot)
+    state = ViewState(writable=True)
+    state.observe(snapshot)
+    ordered = state.ordered_devices(snapshot)
+    assert state.handle_key("G", snapshot)
+    assert state.selected_device(snapshot) == ordered[-1]
+    assert state.handle_key("g", snapshot)
+    assert state.selected_device(snapshot) == ordered[0]
+    assert state.handle_key("pgdn", snapshot)
+    assert state.selected_device(snapshot) == ordered[-1]
+    assert state.handle_key("pgup", snapshot)
+    assert state.selected_device(snapshot) == ordered[0]
+
+    for key in ("?", "i", "l", "p", "u"):
+        modal_state = ViewState(writable=True)
+        modal_state.observe(snapshot)
+        modal_state.selected_node_id = "usb-workstation"
+        assert modal_state.handle_key(key, snapshot)
+        for width, height in ((40, 12), (96, 26), (120, 36)):
+            rows = render_rich(
+                snapshot, width=width, height=height, state=modal_state, debug=debug
+            )
+            assert len(rows) == height
+            assert all(sum(len(t) for t, _ in row) == width for row in rows)
+            styles = {style for row in rows for _, style in row}
+            if width >= 96:
+                assert "track" in styles
+
+
+def test_braille_graph_scaling_inversion_and_unknown_handling() -> None:
+    empty_rows, has_data = braille_graph([None, None], 10, 2)
+    assert not has_data
+    assert empty_rows == [" " * 10, " " * 10]
+
+    up_rows, up_ok = braille_graph([0.1, 0.2, 0.9, 1.0], 4, 2, ceiling=1.0)
+    assert up_ok and len(up_rows) == 2 and all(len(r) == 4 for r in up_rows)
+    # Rightmost columns are lit at the top row (peak) and bottom row.
+    assert up_rows[0][-1] != " " and up_rows[1][-1] != " "
+
+    down_rows, down_ok = braille_graph([0.1, 0.2], 4, 2, ceiling=1.0, invert=True)
+    assert down_ok and len(down_rows) == 2
+    # Small inverted values hang from top row, leaving bottom row blank.
+    assert down_rows[0][-1] != " " and down_rows[1][-1] == " "
+
+    ascii_rows, ascii_ok = braille_graph([0.2, 0.8], 6, 2, unicode_box=False)
+    assert ascii_ok and len(ascii_rows) == 2
+    assert all(" " <= ch <= "~" for r in ascii_rows for ch in r)
+
+
+class _RichScreen:
+    def __init__(
+        self, keys: list[int], clock: list[float], size: tuple[int, int] = (30, 100)
+    ) -> None:
+        self.keys = iter(keys)
+        self.clock = clock
+        self.size = size
+        self.calls: list[tuple[int, int, str, int, int]] = []
+        self.frames: list[list[tuple[int, int, str, int, int]]] = []
+
+    def keypad(self, enabled: bool) -> None:
+        assert enabled
+
+    def getmaxyx(self) -> tuple[int, int]:
+        return self.size
+
+    def erase(self) -> None:
+        self.calls = []
+
+    def addnstr(self, row: int, column: int, text: str, count: int, attr: int) -> None:
+        height, width = self.size
+        assert 0 <= row < height
+        limit = width - 1 if row == height - 1 else width
+        assert column >= 0 and column + count <= limit
+        self.calls.append((row, column, text[:count], count, attr))
+
+    def noutrefresh(self) -> None:
+        self.frames.append(list(self.calls))
+
+    def timeout(self, wait: int) -> None:
+        assert 1 <= wait <= 1000
+
+    def getch(self) -> int:
+        self.clock[0] += 1
+        return next(self.keys)
+
+
+def _color_terminal(*, colors: int = 256, max_pairs: int = 256) -> ModuleType:
+    terminal = ModuleType("curses")
+    pairs: dict[int, tuple[int, int]] = {}
+
+    def init_pair(pair_id: int, fg: int, bg: int) -> None:
+        if not 1 <= pair_id < max_pairs:
+            raise _TerminalError("pair out of range")
+        pairs[pair_id] = (fg, bg)
+
+    values: dict[str, Any] = {
+        "KEY_UP": 259,
+        "KEY_DOWN": 258,
+        "KEY_HOME": 262,
+        "KEY_END": 360,
+        "KEY_PPAGE": 339,
+        "KEY_NPAGE": 338,
+        "A_REVERSE": 1 << 18,
+        "A_BOLD": 1 << 21,
+        "A_DIM": 1 << 20,
+        "COLOR_BLACK": 0,
+        "COLOR_RED": 1,
+        "COLOR_GREEN": 2,
+        "COLOR_YELLOW": 3,
+        "COLOR_BLUE": 4,
+        "COLOR_MAGENTA": 5,
+        "COLOR_CYAN": 6,
+        "COLOR_WHITE": 7,
+        "COLORS": colors,
+        "COLOR_PAIRS": max_pairs,
+        "error": _TerminalError,
+        "has_colors": lambda: True,
+        "start_color": lambda: None,
+        "use_default_colors": lambda: None,
+        "init_pair": init_pair,
+        "color_pair": lambda pid: pid << 8,
+        "curs_set": lambda _: None,
+        "doupdate": lambda: None,
+        "_pairs": pairs,
+    }
+    for key, value in values.items():
+        setattr(terminal, key, value)
+    return terminal
+
+
+def test_rich_theme_modes_and_interactive_styled_screen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("YOKE_ASCII", raising=False)
+
+    term256 = _color_terminal(colors=256, max_pairs=256)
+    theme256 = build_theme(term256)
+    assert theme256.rich
+    assert theme256.attr("title_cpu") != theme256.attr("title_mem")
+    assert theme256.attr("grad_0") != theme256.attr("grad_5")
+    assert theme256.attr("sel_row") != 0
+
+    term8 = _color_terminal(colors=8, max_pairs=64)
+    theme8 = build_theme(term8)
+    assert theme8.rich
+    assert len(term8._pairs) < 64
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert not build_theme(_color_terminal(colors=256, max_pairs=256)).rich
+    monkeypatch.delenv("NO_COLOR", raising=False)
+
+    clock = [0.0]
+    monkeypatch.setattr(tui.time, "monotonic", lambda: clock[0])
+    screen = _RichScreen([ord("j"), ord("?"), ord("?"), ord("q")], clock)
+    assert (
+        tui._run_screen(
+            screen,  # type: ignore[arg-type]
+            _color_terminal(colors=256, max_pairs=256),
+            lambda: demo_snapshot(clock[0]),
+            1.0,
+        )
+        == 0
+    )
+    assert len(screen.frames) == 4
+    used_attrs = {attr for frame in screen.frames for *_, attr in frame}
+    assert len(used_attrs) >= 12
+
+    ansi = render_ansi(
+        render_rich(demo_snapshot(12), width=100, height=28, state=ViewState())
+    )
+    assert "\x1b[" in ansi and "\x1b[0m" in ansi
