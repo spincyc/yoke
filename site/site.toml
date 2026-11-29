@@ -348,6 +348,26 @@ nav = "docs"
 parent = "engineering/research.html"
 
 [[pages]]
+source = "doc/research/SEAMLESS-PROVISIONING-AND-UPGRADES.md"
+output = "research/seamless-provisioning-and-upgrades.html"
+title = "Seamless provisioning and no-PSK upgrades"
+section = "Research"
+summary = "2026-11-29 friction audit and architecture for zero-PSK signed firmware upgrades, mDNS discovery, browser setup, and box-to-box PAKE onboarding from any host on the LAN."
+layout = "docs"
+nav = "docs"
+parent = "engineering/research.html"
+
+[[pages]]
+source = "doc/research/USB3-SINGLE-CHIP-2026.md"
+output = "research/usb3-single-chip-2026.html"
+title = "USB 3.0 single-chip silicon and compression"
+section = "Research"
+summary = "2026-11-29 evaluation of single-chip USB 3.0 passthrough silicon (RK3576, STM32MP257, RK3568, AM64x, CH569, FX3/FX10), compression over 1GbE/2.5GbE, and the Linux raw_gadget SuperSpeed path."
+layout = "docs"
+nav = "docs"
+parent = "engineering/research.html"
+
+[[pages]]
 source = "CONTRIBUTING.md"
 output = "contributing.html"
 title = "Contributing"
