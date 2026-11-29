@@ -36,10 +36,12 @@ while [ $# -gt 0 ]; do
 		shift
 		;;
 	--bundle)
+		[ $# -ge 2 ] || { echo "ota-push.sh: --bundle requires a value" >&2; exit 2; }
 		BUNDLE="$2"
 		shift 2
 		;;
 	--psk-file)
+		[ $# -ge 2 ] || { echo "ota-push.sh: --psk-file requires a value" >&2; exit 2; }
 		PSK_FILE="$2"
 		shift 2
 		;;
@@ -48,6 +50,7 @@ while [ $# -gt 0 ]; do
 		shift
 		;;
 	--port)
+		[ $# -ge 2 ] || { echo "ota-push.sh: --port requires a value" >&2; exit 2; }
 		PORT="$2"
 		shift 2
 		;;
@@ -60,10 +63,12 @@ while [ $# -gt 0 ]; do
 		shift
 		;;
 	--wait-timeout)
+		[ $# -ge 2 ] || { echo "ota-push.sh: --wait-timeout requires a value" >&2; exit 2; }
 		WAIT_TIMEOUT="$2"
 		shift 2
 		;;
 	--ssh-option)
+		[ $# -ge 2 ] || { echo "ota-push.sh: --ssh-option requires a value" >&2; exit 2; }
 		SSH_OPTS+=(-o "$2")
 		shift 2
 		;;
@@ -129,9 +134,11 @@ done
 
 if [ "$REBOOT" -eq 1 ] && [ "$WAIT" -eq 1 ]; then
 	echo "=== Waiting for upgraded host(s) to come back online ==="
+	POLL_ITERS=$(( (WAIT_TIMEOUT + 1) / 2 ))
+	[ "$POLL_ITERS" -ge 1 ] || POLL_ITERS=1
 	for target in "$@"; do
 		ok=0
-		for _ in $(seq 1 45); do
+		for _ in $(seq 1 "$POLL_ITERS"); do
 			if ssh -o BatchMode=yes -o ConnectTimeout=2 "${SSH_OPTS[@]}" "root@${target}" 'true' 2>/dev/null; then
 				ok=1
 				break
@@ -139,7 +146,7 @@ if [ "$REBOOT" -eq 1 ] && [ "$WAIT" -eq 1 ]; then
 			sleep 2
 		done
 		if [ "$ok" -ne 1 ]; then
-			echo "ota-push.sh: $target did not return over SSH within 90s" >&2
+			echo "ota-push.sh: $target did not return over SSH within ${WAIT_TIMEOUT}s" >&2
 			exit 1
 		fi
 		echo "=== [$target] Post-upgrade verification ==="

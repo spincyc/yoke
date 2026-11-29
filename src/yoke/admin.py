@@ -116,6 +116,7 @@ def validate_hostname(value: str) -> str:
 def canonical_signing_bytes(
     method: str,
     target: str,
+    boot_id: str,
     timestamp: int,
     nonce: str,
     body_sha256: str,
@@ -125,12 +126,25 @@ def canonical_signing_bytes(
         raise AdminError("body_sha256 must be 64 lowercase hex characters")
     if not _NONCE_RE.fullmatch(nonce):
         raise AdminError("nonce must be 16 to 64 hex characters")
-    if not target.startswith("/") or "\n" in target or "\r" in target:
+    if (
+        not boot_id
+        or not boot_id.isascii()
+        or len(boot_id) > 128
+        or any(ch.isspace() for ch in boot_id)
+    ):
+        raise AdminError(f"invalid boot_id: {boot_id!r}")
+    if (
+        not target.startswith("/")
+        or not target.isascii()
+        or "\n" in target
+        or "\r" in target
+    ):
         raise AdminError(f"invalid request target: {target!r}")
     return (
         f"{ADMIN_AUTH_DOMAIN}\n"
         f"{method.upper()}\n"
         f"{target}\n"
+        f"{boot_id}\n"
         f"{timestamp}\n"
         f"{nonce}\n"
         f"{body_sha256}\n"
@@ -143,13 +157,16 @@ def sign_request(
     body_sha256: str,
     psk: bytes,
     *,
+    boot_id: str,
     timestamp: int,
     nonce: str,
 ) -> str:
     """Compute the lowercase hex HMAC-SHA256 signature for an admin request."""
     if not psk:
         raise AdminError("non-empty PSK is required to sign requests")
-    payload = canonical_signing_bytes(method, target, timestamp, nonce, body_sha256)
+    payload = canonical_signing_bytes(
+        method, target, boot_id, timestamp, nonce, body_sha256
+    )
     return hmac.new(psk, payload, hashlib.sha256).hexdigest()
 
 
@@ -159,6 +176,7 @@ def build_auth_headers(
     body_sha256: str,
     psk: bytes,
     *,
+    boot_id: str,
     timestamp: int,
     nonce: str | None = None,
 ) -> dict[str, str]:
@@ -171,9 +189,11 @@ def build_auth_headers(
             target,
             body_sha256,
             psk,
+            boot_id=boot_id,
             timestamp=timestamp,
             nonce=chosen_nonce,
         )
+        headers["X-Yoke-Boot-ID"] = boot_id
         headers["X-Yoke-Timestamp"] = str(timestamp)
         headers["X-Yoke-Nonce"] = chosen_nonce
         headers["X-Yoke-Auth"] = sig
@@ -276,10 +296,25 @@ def _read_optional_text(path: Path) -> str | None:
 
 
 def _ensure_staging_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink() or not path.is_dir():
-        raise AdminError(f"staging path is not a real directory: {path}")
-    os.chmod(path, 0o700)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise AdminError(
+            f"staging path is not a safe directory: {path}: {exc}"
+        ) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise AdminError(f"staging path is not a directory: {path}")
+        if info.st_uid != os.geteuid():
+            raise AdminError(
+                f"staging directory {path} is owned by uid {info.st_uid}, "
+                f"expected {os.geteuid()}"
+            )
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def _write_hostname_file(path: Path, hostname: str) -> None:
@@ -349,7 +384,7 @@ class AdminConfig:
     config_path: Path = rename_mod.DEFAULT_CONFIG
     root: Path = rename_mod.DEFAULT_ROOT
     service: str = rename_mod.DEFAULT_SERVICE
-    staging_dir: Path = Path("/tmp/yoke-admin")
+    staging_dir: Path = Path("/run/yoke-admin")
     mode: str = "auto"
     rauc_bin: str = "/usr/bin/rauc"
     rauc_config: Path = Path("/etc/rauc/system.conf")
@@ -562,13 +597,26 @@ class _AdminBackend:
         with self._state_lock:
             return self._reboot_pending
 
-    def schedule_reboot(self) -> None:
+    def mark_reboot_pending(self) -> None:
+        with self._state_lock:
+            self._reboot_pending = True
+
+    def start_reboot_timer(self) -> None:
         def _do_reboot() -> None:
-            if self._reboot_fn is not None:
-                self._reboot_fn()
-                return
-            with contextlib.suppress(Exception):
-                self.runner.run([self.cfg.systemctl, "reboot"], timeout=30.0)
+            failed = False
+            try:
+                if self._reboot_fn is not None:
+                    self._reboot_fn()
+                else:
+                    res = self.runner.run([self.cfg.systemctl, "reboot"], timeout=30.0)
+                    if res.returncode != 0:
+                        failed = True
+            except Exception:
+                failed = True
+            if failed:
+                with self._state_lock:
+                    self._reboot_pending = False
+                    self._reboot_timer = None
 
         with self._state_lock:
             self._reboot_pending = True
@@ -619,15 +667,17 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     def handle(self) -> None:
         if not self._backend.conn_slots.acquire(blocking=False):
+            body = b'{"error":"too many concurrent connections","schema_version":1}'
+            response = (
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
             with contextlib.suppress(OSError):
                 self.connection.settimeout(2.0)
-                self.connection.sendall(
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"Content-Type: application/json; charset=utf-8\r\n"
-                    b"Content-Length: 55\r\n"
-                    b"Connection: close\r\n\r\n"
-                    b'{"error":"too many concurrent connections","schema_version":1}'
-                )
+                self.connection.sendall(response)
             self.close_connection = True
             return
         try:
@@ -659,6 +709,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
         body = json.dumps(body_obj, sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
         )
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(5.0)
         self.send_response_only(status)
         self.send_header("Date", self.date_time_string())
         self.send_header("Content-Type", JSON_CONTENT_TYPE)
@@ -671,6 +723,11 @@ class _AdminHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+        with contextlib.suppress(OSError):
+            self.wfile.flush()
+        if status >= 400:
+            with contextlib.suppress(OSError):
+                self.connection.shutdown(socket.SHUT_WR)
 
     def _parse_content_length(self, *, max_bytes: int, allow_zero: bool) -> int:
         if self.headers.get("Transfer-Encoding") is not None:
@@ -682,7 +739,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
             if allow_zero:
                 return 0
             raise _HttpRejectError(411, "Content-Length header is required")
-        if len(values) != 1 or not values[0].isdigit():
+        if len(values) != 1 or not values[0].isascii() or not values[0].isdigit():
             raise _HttpRejectError(400, "invalid Content-Length header")
         length = int(values[0])
         if length == 0 and not allow_zero:
@@ -718,22 +775,30 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 raise _HttpRejectError(400, "X-Yoke-SHA256 header is required")
             return raw_sha
 
-        # Site-PSK HMAC authentication
+        # Site-PSK HMAC authentication (bound to server boot_id + timestamp + nonce)
         if raw_sha is None:
             raise _HttpRejectError(401, "X-Yoke-SHA256 header is required")
+        raw_boot_id = self.headers.get("X-Yoke-Boot-ID")
         raw_ts = self.headers.get("X-Yoke-Timestamp")
         raw_nonce = self.headers.get("X-Yoke-Nonce")
         raw_auth = self.headers.get("X-Yoke-Auth")
-        if not raw_ts or not raw_nonce or not raw_auth:
+        if not raw_boot_id or not raw_ts or not raw_nonce or not raw_auth:
             raise _HttpRejectError(
                 401,
                 "missing authentication headers "
-                "(X-Yoke-Timestamp, X-Yoke-Nonce, X-Yoke-Auth)",
+                "(X-Yoke-Boot-ID, X-Yoke-Timestamp, X-Yoke-Nonce, X-Yoke-Auth)",
             )
+        raw_boot_id = raw_boot_id.strip()
         raw_ts = raw_ts.strip()
         raw_nonce = raw_nonce.strip()
         raw_auth = raw_auth.strip().lower()
-        if not re.fullmatch(r"-?\d+", raw_ts):
+        if not hmac.compare_digest(raw_boot_id, self._backend.cfg.boot_id):
+            raise _HttpRejectError(
+                401,
+                "X-Yoke-Boot-ID does not match this endpoint boot",
+                extra={"boot_id": self._backend.cfg.boot_id},
+            )
+        if not raw_ts.isascii() or not re.fullmatch(r"-?\d+", raw_ts):
             raise _HttpRejectError(401, "invalid X-Yoke-Timestamp")
         timestamp = int(raw_ts)
         now = self._backend.clock()
@@ -749,7 +814,13 @@ class _AdminHandler(BaseHTTPRequestHandler):
             raise _HttpRejectError(401, "invalid X-Yoke-Auth")
 
         expected = sign_request(
-            method, target, raw_sha, psk, timestamp=timestamp, nonce=raw_nonce
+            method,
+            target,
+            raw_sha,
+            psk,
+            boot_id=raw_boot_id,
+            timestamp=timestamp,
+            nonce=raw_nonce,
         )
         if not hmac.compare_digest(raw_auth, expected):
             raise _HttpRejectError(401, "invalid request signature")
@@ -769,7 +840,10 @@ class _AdminHandler(BaseHTTPRequestHandler):
             if left <= 0:
                 raise _HttpRejectError(408, "request body read timed out")
             self.connection.settimeout(min(left, 30.0))
-            chunk = self.rfile.read(min(remaining, STREAM_CHUNK_BYTES))
+            try:
+                chunk = self.rfile.read1(min(remaining, STREAM_CHUNK_BYTES))
+            except TimeoutError as exc:
+                raise _HttpRejectError(408, "request body read timed out") from exc
             if not chunk:
                 raise _HttpRejectError(400, "truncated request body")
             chunks.append(chunk)
@@ -808,7 +882,10 @@ class _AdminHandler(BaseHTTPRequestHandler):
                     if left <= 0:
                         raise _HttpRejectError(408, "upload timed out")
                     self.connection.settimeout(min(left, 30.0))
-                    chunk = self.rfile.read(min(remaining, STREAM_CHUNK_BYTES))
+                    try:
+                        chunk = self.rfile.read1(min(remaining, STREAM_CHUNK_BYTES))
+                    except TimeoutError as exc:
+                        raise _HttpRejectError(408, "upload timed out") from exc
                     if not chunk:
                         raise _HttpRejectError(400, "truncated upload body")
                     hasher.update(chunk)
@@ -857,6 +934,14 @@ class _AdminHandler(BaseHTTPRequestHandler):
         if media_type != expected:
             raise _HttpRejectError(415, f"Content-Type must be {expected}")
 
+    def _parse_request_target(self) -> tuple[str, str]:
+        if not self.path.isascii():
+            raise _HttpRejectError(400, "request target must be ASCII")
+        split = urlsplit(self.path)
+        if split.fragment:
+            raise _HttpRejectError(400, "request target must not contain a fragment")
+        return split.path, split.query
+
     def _dispatch_guarded(self, fn: Callable[[], None]) -> None:
         try:
             fn()
@@ -864,6 +949,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
             self._send_json(exc.status, {"error": exc.message, **exc.extra})
         except (AdminError, rename_mod.RenameError, UpdateError) as exc:
             self._send_json(400, {"error": str(exc)})
+        except TimeoutError:
+            self._send_json(408, {"error": "request timed out"})
         except OSError as exc:
             self._send_json(500, {"error": f"I/O failure: {exc}"})
 
@@ -872,8 +959,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         def _run() -> None:
             self._parse_content_length(max_bytes=0, allow_zero=True)
-            split = urlsplit(self.path)
-            if split.path == "/v1/status" and not split.query:
+            path, query = self._parse_request_target()
+            if path == "/v1/status" and not query:
                 self._send_json(200, self._backend.status_payload())
                 return
             self._send_json(404, {"error": "not found"})
@@ -887,13 +974,13 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         def _run() -> None:
-            split = urlsplit(self.path)
-            if split.path == "/v1/firmware":
-                self._handle_put_firmware(split.query)
-            elif split.path == "/v1/release":
-                self._handle_put_release(split.query)
-            elif split.path == "/v1/config":
-                self._handle_put_config(split.query)
+            path, query = self._parse_request_target()
+            if path == "/v1/firmware":
+                self._handle_put_firmware(query)
+            elif path == "/v1/release":
+                self._handle_put_release(query)
+            elif path == "/v1/config":
+                self._handle_put_config(query)
             else:
                 self._send_json(404, {"error": "not found"})
 
@@ -938,18 +1025,21 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 )
             rauc_after = self._backend._rauc_status()
             if reboot:
-                self._backend.schedule_reboot()
-                self._send_json(
-                    202,
-                    {
-                        "action": "firmware",
-                        "status": "pending-reboot",
-                        "sha256": digest,
-                        "bytes": length,
-                        "reboot": True,
-                        "rauc": rauc_after,
-                    },
-                )
+                self._backend.mark_reboot_pending()
+                try:
+                    self._send_json(
+                        202,
+                        {
+                            "action": "firmware",
+                            "status": "pending-reboot",
+                            "sha256": digest,
+                            "bytes": length,
+                            "reboot": True,
+                            "rauc": rauc_after,
+                        },
+                    )
+                finally:
+                    self._backend.start_reboot_timer()
             else:
                 self._send_json(
                     200,
@@ -1038,6 +1128,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
                             "release": bundle.release,
                             "sha256": bundle.sha256,
                             "remote": stage_json,
+                            "remote_status": self._backend._updater_status(),
                         },
                     )
                     return
@@ -1050,18 +1141,21 @@ class _AdminHandler(BaseHTTPRequestHandler):
                     if act_res.returncode == 0
                     else (400 if act_res.returncode == 2 else 500)
                 )
-                self._send_json(
-                    status_code,
-                    {
-                        "action": "release",
-                        "step": "activate",
-                        "dry_run": False,
-                        "exit_code": act_res.returncode,
-                        "release": bundle.release,
-                        "sha256": bundle.sha256,
-                        "remote": act_json,
-                    },
-                )
+                act_payload: dict[str, Any] = {
+                    "action": "release",
+                    "step": "activate",
+                    "dry_run": False,
+                    "exit_code": act_res.returncode,
+                    "release": bundle.release,
+                    "sha256": bundle.sha256,
+                    "remote": act_json,
+                }
+                if act_res.returncode != 0 and act_json is None:
+                    act_payload["error"] = (
+                        f"updater activate failed ({act_res.returncode}): "
+                        f"{act_res.output[-512:].strip()}"
+                    )
+                self._send_json(status_code, act_payload)
             finally:
                 with contextlib.suppress(FileNotFoundError):
                     tmp_path.unlink()
@@ -1196,8 +1290,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         def _run() -> None:
-            split = urlsplit(self.path)
-            if split.path != "/v1/reboot" or split.query:
+            path, query = self._parse_request_target()
+            if path != "/v1/reboot" or query:
                 self._send_json(404, {"error": "not found"})
                 return
             length = self._parse_content_length(
@@ -1212,11 +1306,14 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 deadline_seconds=STATUS_DEADLINE_SECONDS,
             )
             with self._acquire_mutation("reboot"):
-                self._backend.schedule_reboot()
-                self._send_json(
-                    202,
-                    {"action": "reboot", "status": "pending-reboot"},
-                )
+                self._backend.mark_reboot_pending()
+                try:
+                    self._send_json(
+                        202,
+                        {"action": "reboot", "status": "pending-reboot"},
+                    )
+                finally:
+                    self._backend.start_reboot_timer()
 
         self._dispatch_guarded(_run)
 
@@ -1461,18 +1558,30 @@ def _stream_file_put(
             conn.putheader(key, value)
         conn.endheaders()
         sent = 0
+        early_send_error: OSError | None = None
         with path.open("rb") as fh:
             while True:
                 chunk = fh.read(STREAM_CHUNK_BYTES)
                 if not chunk:
                     break
-                conn.send(chunk)
+                try:
+                    conn.send(chunk)
+                except (BrokenPipeError, ConnectionResetError) as exc:
+                    # Server may reject pre-body (401/409/413/503) and close;
+                    # read the HTTP error response if one was sent.
+                    early_send_error = exc
+                    break
                 sent += len(chunk)
-        if sent != length:
+        if early_send_error is None and sent != length:
             raise AdminError(f"file size changed while uploading {path}")
-        resp = conn.getresponse()
-        raw = resp.read(256 * 1024)
-        status = resp.status
+        try:
+            resp = conn.getresponse()
+            raw = resp.read(256 * 1024)
+            status = resp.status
+        except (OSError, http.client.HTTPException) as resp_exc:
+            if early_send_error is not None:
+                raise early_send_error from resp_exc
+            raise
     except (OSError, http.client.HTTPException) as exc:
         raise AdminError(
             f"HTTP PUT http://{host}:{port}{target} failed: {exc}"
@@ -1497,9 +1606,34 @@ def _pick_timestamp(
     local_now = int(clock())
     if status_payload is not None:
         server_time = status_payload.get("server_time")
-        if isinstance(server_time, int) and abs(local_now - server_time) > 60:
+        # Step backward only (RTC-less box behind wall clock); never let an
+        # unauthenticated status response forge a future-dated signature.
+        if type(server_time) is int and 0 <= server_time < local_now - 60:
             return server_time
     return local_now
+
+
+def _preflight_mutation(
+    host: str,
+    port: int,
+    before: dict[str, Any],
+    *,
+    psk: bytes,
+) -> str:
+    """Validate target auth/busy state and return its verified boot_id."""
+    auth_mode = before.get("authentication")
+    if auth_mode in {"unconfigured", "invalid-psk"}:
+        detail = before.get("authentication_detail", auth_mode)
+        raise AdminError(f"{host}:{port} cannot accept writes: {detail}")
+    if auth_mode == "site-psk" and not psk:
+        raise AdminError(f"{host}:{port} requires a site PSK; pass --psk-file FILE")
+    if before.get("busy"):
+        op = before.get("operation", "unknown")
+        raise AdminError(f"{host}:{port} is busy (409): operation={op!r}")
+    boot_id = before.get("boot_id")
+    if not isinstance(boot_id, str) or not boot_id:
+        raise AdminError(f"{host}:{port} status response missing boot_id")
+    return boot_id
 
 
 def http_status(
@@ -1549,6 +1683,7 @@ def http_flash(
     expected_sha256: str | None = None,
     reboot: bool = True,
     wait: bool = True,
+    dry_run: bool = False,
     wait_timeout: float = 150.0,
     poll_interval: float = 2.0,
     clock: Callable[[], float] = time.time,
@@ -1572,17 +1707,35 @@ def http_flash(
         raise AdminError(
             f"{host}:{resolved_port} is in mode {before.get('mode')!r}, not 'rauc'"
         )
-    if before.get("authentication") == "site-psk" and not psk:
-        raise AdminError(
-            f"{host}:{resolved_port} requires a site PSK; pass --psk-file FILE"
-        )
-    before_boot_id = before.get("boot_id")
+    before_boot_id = _preflight_mutation(host, resolved_port, before, psk=psk)
     slot_before, _ = _booted_slot_status(before)
     version_before = before.get("firmware_version")
+    if reboot and wait and slot_before is None:
+        raise AdminError(
+            f"{host}:{resolved_port} did not report a booted RAUC slot; "
+            "refusing unverified reboot wait"
+        )
+    if dry_run:
+        return 0, {
+            "schema_version": 1,
+            "action": "flash",
+            "status": "dry-run",
+            "dry_run": True,
+            "target": f"{host}:{resolved_port}",
+            "bundle": str(bundle),
+            "sha256": digest,
+            "bytes": size,
+            "reboot": reboot,
+            "version_before": version_before,
+            "slot_before": slot_before,
+            "before": before,
+        }
 
     url_target = "/v1/firmware" if reboot else "/v1/firmware?reboot=0"
     ts = _pick_timestamp(before, clock)
-    headers = build_auth_headers("PUT", url_target, digest, psk, timestamp=ts)
+    headers = build_auth_headers(
+        "PUT", url_target, digest, psk, boot_id=before_boot_id, timestamp=ts
+    )
     code, resp = _stream_file_put(
         host, resolved_port, url_target, bundle, size, headers=headers
     )
@@ -1621,12 +1774,15 @@ def http_flash(
             continue
         last_status = current
         cur_boot_id = current.get("boot_id")
-        cur_slot, cur_boot_status = _booted_slot_status(current)
-        if before_boot_id is not None and cur_boot_id == before_boot_id:
+        if not isinstance(cur_boot_id, str) or not cur_boot_id:
+            pause(poll_interval)
+            continue
+        if cur_boot_id == before_boot_id:
             pause(poll_interval)
             continue
         saw_reboot = True
-        if slot_before is not None and cur_slot == slot_before:
+        cur_slot, cur_boot_status = _booted_slot_status(current)
+        if cur_slot == slot_before:
             result.update(
                 {
                     "status": "rolled-back",
@@ -1640,7 +1796,11 @@ def http_flash(
             )
             return 3, result
         health_confirmed = current.get("health_confirmed")
-        if cur_boot_status == "good" and health_confirmed is not False:
+        if (
+            cur_slot is not None
+            and cur_boot_status == "good"
+            and health_confirmed is True
+        ):
             result.update(
                 {
                     "status": "healthy",
@@ -1648,7 +1808,7 @@ def http_flash(
                     "version_after": current.get("firmware_version"),
                     "slot_after": cur_slot,
                     "boot_status": cur_boot_status,
-                    "health_confirmed": health_confirmed,
+                    "health_confirmed": True,
                     "after": current,
                 }
             )
@@ -1661,7 +1821,7 @@ def http_flash(
             "saw_reboot": saw_reboot,
             "after": last_status,
             "error": (
-                f"{host}:{resolved_port} did not mark new slot good within "
+                f"{host}:{resolved_port} did not confirm new slot health within "
                 f"{wait_timeout:g}s"
             ),
         }
@@ -1688,13 +1848,12 @@ def http_upgrade_release(
     digest, size = _sha256_file(artifact, max_bytes=MAX_RELEASE_BYTES)
     assert digest == bundle.sha256
     before = http_status(f"{host}:{resolved_port}", timeout=CLIENT_TIMEOUT_SECONDS)
-    if before.get("authentication") == "site-psk" and not psk:
-        raise AdminError(
-            f"{host}:{resolved_port} requires a site PSK; pass --psk-file FILE"
-        )
+    boot_id = _preflight_mutation(host, resolved_port, before, psk=psk)
     url_target = "/v1/release?dry_run=1" if dry_run else "/v1/release"
     ts = _pick_timestamp(before, clock)
-    headers = build_auth_headers("PUT", url_target, digest, psk, timestamp=ts)
+    headers = build_auth_headers(
+        "PUT", url_target, digest, psk, boot_id=boot_id, timestamp=ts
+    )
     code, resp = _stream_file_put(
         host, resolved_port, url_target, artifact, size, headers=headers
     )
@@ -1750,10 +1909,7 @@ def http_rename(
         raise AdminError("specify at least one config field or --hostname")
 
     before = http_status(f"{host}:{resolved_port}", timeout=CLIENT_TIMEOUT_SECONDS)
-    if before.get("authentication") == "site-psk" and not psk:
-        raise AdminError(
-            f"{host}:{resolved_port} requires a site PSK; pass --psk-file FILE"
-        )
+    boot_id = _preflight_mutation(host, resolved_port, before, psk=psk)
     raw_body = json.dumps(body_obj, sort_keys=True, separators=(",", ":")).encode(
         "utf-8"
     )
@@ -1761,7 +1917,9 @@ def http_rename(
     ts = _pick_timestamp(before, clock)
     headers = {
         "Content-Type": JSON_CONTENT_TYPE,
-        **build_auth_headers("PUT", "/v1/config", digest, psk, timestamp=ts),
+        **build_auth_headers(
+            "PUT", "/v1/config", digest, psk, boot_id=boot_id, timestamp=ts
+        ),
     }
     code, resp = _request_json(
         host,
@@ -1792,13 +1950,12 @@ def http_reboot(
     """Request an orderly reboot over LAN HTTP."""
     host, resolved_port = parse_admin_target(target, default_port=port)
     before = http_status(f"{host}:{resolved_port}", timeout=CLIENT_TIMEOUT_SECONDS)
-    if before.get("authentication") == "site-psk" and not psk:
-        raise AdminError(
-            f"{host}:{resolved_port} requires a site PSK; pass --psk-file FILE"
-        )
+    boot_id = _preflight_mutation(host, resolved_port, before, psk=psk)
     empty_sha = hashlib.sha256(b"").hexdigest()
     ts = _pick_timestamp(before, clock)
-    headers = build_auth_headers("POST", "/v1/reboot", empty_sha, psk, timestamp=ts)
+    headers = build_auth_headers(
+        "POST", "/v1/reboot", empty_sha, psk, boot_id=boot_id, timestamp=ts
+    )
     code, resp = _request_json(
         host, resolved_port, "POST", "/v1/reboot", headers=headers, body=b""
     )
@@ -1875,6 +2032,12 @@ def format_admin_status_text(payload: dict[str, Any]) -> str:
 def format_flash_text(result: dict[str, Any]) -> str:
     target = result.get("target", "?")
     status = result.get("status", "?")
+    if status == "dry-run":
+        return (
+            f"dry-run: would flash {target} "
+            f"({result.get('version_before')} [slot {result.get('slot_before')}], "
+            f"{result.get('bytes', 0)} bytes)"
+        )
     if result.get("rolled_back"):
         return f"flash {target}: ROLLED BACK ({result.get('error', '')})"
     if status == "healthy":

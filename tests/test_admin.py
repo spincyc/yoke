@@ -266,6 +266,7 @@ def test_auth_failures_clock_skew_replay_and_fail_closed(tmp_path: Path) -> None
         rauc_config=rauc_conf,
         staging_dir=tmp_path / "staging",
         reboot_delay=0.05,
+        boot_id="boot-auth-1",
     )
     payload = b"signed-rauc-bundle-bytes"
     digest = hashlib.sha256(payload).hexdigest()
@@ -290,6 +291,30 @@ def test_auth_failures_clock_skew_replay_and_fail_closed(tmp_path: Path) -> None
         assert code == 401
         assert "X-Yoke-SHA256" in body["error"]
 
+        # Wrong boot_id (cross-host / cross-reboot replay) -> 401
+        wrong_boot_headers = {
+            "Content-Type": admin.OCTET_CONTENT_TYPE,
+            **admin.build_auth_headers(
+                "PUT",
+                "/v1/firmware?reboot=0",
+                digest,
+                VALID_PSK,
+                boot_id="other-host-boot",
+                timestamp=int(now[0]),
+                nonce="00" * 16,
+            ),
+        }
+        code, body = admin._request_json(
+            host,
+            port,
+            "PUT",
+            "/v1/firmware?reboot=0",
+            headers=wrong_boot_headers,
+            body=payload,
+        )
+        assert code == 401
+        assert body["boot_id"] == "boot-auth-1"
+
         # Bad signature -> 401
         bad_headers = {
             "Content-Type": admin.OCTET_CONTENT_TYPE,
@@ -298,6 +323,7 @@ def test_auth_failures_clock_skew_replay_and_fail_closed(tmp_path: Path) -> None
                 "/v1/firmware?reboot=0",
                 digest,
                 b"b" * 64,
+                boot_id="boot-auth-1",
                 timestamp=int(now[0]),
                 nonce="11" * 16,
             ),
@@ -321,6 +347,7 @@ def test_auth_failures_clock_skew_replay_and_fail_closed(tmp_path: Path) -> None
                 "/v1/firmware?reboot=0",
                 digest,
                 VALID_PSK,
+                boot_id="boot-auth-1",
                 timestamp=int(now[0]) - 1000,
                 nonce="22" * 16,
             ),
@@ -344,6 +371,7 @@ def test_auth_failures_clock_skew_replay_and_fail_closed(tmp_path: Path) -> None
                 "/v1/firmware",
                 digest,
                 VALID_PSK,
+                boot_id="boot-auth-1",
                 timestamp=int(now[0]),
                 nonce="33" * 16,
             ),
@@ -366,6 +394,7 @@ def test_auth_failures_clock_skew_replay_and_fail_closed(tmp_path: Path) -> None
                 "/v1/firmware?reboot=0",
                 digest,
                 VALID_PSK,
+                boot_id="boot-auth-1",
                 timestamp=int(now[0]),
                 nonce="44" * 16,
             ),
@@ -400,6 +429,7 @@ def test_auth_failures_clock_skew_replay_and_fail_closed(tmp_path: Path) -> None
                 "/v1/firmware?reboot=0",
                 digest,
                 VALID_PSK,
+                boot_id="boot-auth-1",
                 timestamp=int(now[0]),
                 nonce="55" * 16,
             ),
@@ -946,14 +976,182 @@ def test_cli_flash_admin_and_http_rename(
         assert out["after"]["name"] == "Renamed Over HTTP"
 
 
+def test_cold_review_hardening_regressions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Future-timestamp oracle is refused (_pick_timestamp steps backward only)
+    assert (
+        admin._pick_timestamp({"server_time": 2_000_000_000}, lambda: 1_795_000_000.0)
+        == 1_795_000_000
+    )
+    assert (
+        admin._pick_timestamp({"server_time": 1_773_000_000}, lambda: 1_795_000_000.0)
+        == 1_773_000_000
+    )
+
+    psk_path = _make_psk(tmp_path)
+    cfg_path, _ = _make_endpoint_files(tmp_path, psk_path)
+    rauc_conf = tmp_path / "system.conf"
+    rauc_conf.write_text("[system]\n")
+    install_calls = [0]
+    reboot_fail = [True]
+
+    def handle_cmd(cmd: list[str], _timeout: float) -> RunResult:
+        if "rauc" in cmd[0] and cmd[1] == "status":
+            return RunResult(0, _rauc_json("A"))
+        if "rauc" in cmd[0] and cmd[1] == "install":
+            install_calls[0] += 1
+            return RunResult(0, "ok")
+        if "systemctl" in cmd[0] and "reboot" in cmd:
+            return RunResult(1 if reboot_fail[0] else 0, "reboot refused")
+        if "systemctl" in cmd[0]:
+            return RunResult(0, "")
+        raise AssertionError(cmd)
+
+    srv_cfg = admin.AdminConfig(
+        listen="127.0.0.1",
+        port=0,
+        psk_file=psk_path,
+        config_path=cfg_path,
+        rauc_config=rauc_conf,
+        staging_dir=tmp_path / "staging",
+        reboot_delay=0.02,
+        boot_id="boot-hardening-1",
+    )
+    large_bundle = tmp_path / "large.raucb"
+    large_bundle.write_bytes(b"X" * (8 * 1024 * 1024))
+
+    with admin.AdminServer(srv_cfg, runner=FakeRunner(handle_cmd)) as server:
+        host, port = server.address
+        target = f"{host}:{port}"
+
+        # 2. Large (8 MiB) streaming rejection preserves HTTP 401 JSON diagnostic
+        with pytest.raises(admin.AdminError, match=r"HTTP 401.*signature"):
+            admin.http_flash(target, large_bundle, psk=b"z" * 64, reboot=False)
+        assert install_calls[0] == 0
+
+        # 3. yoke upgrade --bundle --dry-run does NOT flash or reboot
+        rc = cli.main(
+            [
+                "upgrade",
+                target,
+                "--bundle",
+                str(large_bundle),
+                "--psk-file",
+                str(psk_path),
+                "--dry-run",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        dry_out = json.loads(capsys.readouterr().out)
+        assert dry_out["status"] == "dry-run"
+        assert install_calls[0] == 0
+
+        # 4. Non-ASCII Content-Length and non-ASCII/fragment path return clean 400
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.putrequest("PUT", "/v1/config")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", "\xb2")
+            conn.endheaders()
+            resp = conn.getresponse()
+            assert resp.status == 400
+            resp.read()
+        finally:
+            conn.close()
+
+        code, body = admin._request_json(
+            host,
+            port,
+            "PUT",
+            "/v1/firmware#frag",
+            headers={"Content-Type": admin.OCTET_CONTENT_TYPE},
+            body=b"abc",
+        )
+        assert code == 400
+        assert "fragment" in body["error"]
+
+        # 5. Failed systemctl reboot clears _reboot_pending (no permanent 409 wedge)
+        rc, _ = admin.http_reboot(target, psk=VALID_PSK)
+        assert rc == 0
+        time.sleep(0.15)
+        assert admin.http_status(target)["busy"] is False
+        reboot_fail[0] = False
+        rc, _ = admin.http_reboot(target, psk=VALID_PSK)
+        assert rc == 0
+
+
+def test_http_flash_requires_health_confirmed_true(tmp_path: Path) -> None:
+    psk_path = _make_psk(tmp_path)
+    rauc_conf = tmp_path / "system.conf"
+    rauc_conf.write_text("[system]\n")
+    bundle = tmp_path / "fw.raucb"
+    bundle.write_bytes(b"payload")
+    state = {"booted": "A"}
+
+    def handle_cmd(cmd: list[str], _timeout: float) -> RunResult:
+        if "rauc" in cmd[0] and cmd[1] == "status":
+            return RunResult(0, _rauc_json(state["booted"]))
+        if "rauc" in cmd[0] and cmd[1] == "install":
+            return RunResult(0, "ok")
+        if "systemctl" in cmd[0] and "yoke-rauc-good.service" in cmd:
+            # Simulate transient systemctl failure -> health_confirmed is None
+            raise admin.UpdateError("systemctl timed out")
+        raise AssertionError(cmd)
+
+    srv_cfg = admin.AdminConfig(
+        listen="127.0.0.1",
+        port=0,
+        psk_file=psk_path,
+        config_path=tmp_path / "absent.toml",
+        rauc_config=rauc_conf,
+        staging_dir=tmp_path / "staging",
+        reboot_delay=0.02,
+        boot_id="boot-1",
+    )
+    server_ref: list[admin.AdminServer] = []
+
+    def sim_reboot() -> None:
+        state["booted"] = "B"
+        srv = server_ref[0]
+        object.__setattr__(srv._backend.cfg, "boot_id", "boot-2")
+        with srv._backend._state_lock:
+            srv._backend._reboot_pending = False
+
+    with admin.AdminServer(
+        srv_cfg, runner=FakeRunner(handle_cmd), reboot_fn=sim_reboot
+    ) as server:
+        server_ref.append(server)
+        rc, res = admin.http_flash(
+            server.url,
+            bundle,
+            psk=VALID_PSK,
+            wait_timeout=0.35,
+            poll_interval=0.05,
+            pause=time.sleep,
+        )
+        # Must NOT fail open as healthy when health_confirmed is None
+        assert rc == 1
+        assert res["status"] == "timeout"
+
+
 # -- ZERO 3E firmware & systemd unit regression checks -----------------------
 
 
 def test_zero3e_firmware_units_and_mark_good_invariants() -> None:
     admin_unit = (ROOT / "examples/yoke-admin.service").read_text(encoding="utf-8")
     assert "Type=notify" in admin_unit
+    assert "RuntimeDirectory=yoke-admin" in admin_unit
+    assert "RuntimeDirectoryMode=0700" in admin_unit
     assert "yoke.cli admin serve" in admin_unit
+    assert "--staging-dir /run/yoke-admin" in admin_unit
     assert "--expose" in admin_unit
+
+    rauc_conf = (
+        ROOT / "firmware/zero3e/board/yoke-zero3e/rootfs_overlay/etc/rauc/system.conf"
+    ).read_text(encoding="utf-8")
+    assert "use-bundle-signing-time=true" in rauc_conf
 
     mark_good = (
         ROOT
@@ -967,6 +1165,8 @@ def test_zero3e_firmware_units_and_mark_good_invariants() -> None:
     assert "wait_active yoke-usbip-admission.service" not in mark_good
     assert "wait_active yoke-usbip-admission.path" in mark_good
     assert "/run/yoke-admission/status.json" in mark_good
+    assert "rauc status mark-bad" in mark_good
+    assert "rollback_if_fallback_bootable" in mark_good
 
     post_build = (ROOT / "firmware/zero3e/board/yoke-zero3e/post-build.sh").read_text(
         encoding="utf-8"

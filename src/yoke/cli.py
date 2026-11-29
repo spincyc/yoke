@@ -698,6 +698,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=150.0,
         help="seconds to wait per device for reboot and slot health (default: 150)",
     )
+    flash.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate bundle and check target status without flashing",
+    )
+    flash.add_argument(
+        "--continue-on-error",
+        action="store_true",
+        help="continue flashing remaining targets even after a failure or rollback",
+    )
     flash.add_argument("--json", action="store_true", help="emit a JSON result")
 
     admin_cmd = sub.add_parser(
@@ -749,8 +759,8 @@ def build_parser() -> argparse.ArgumentParser:
     admin_serve.add_argument(
         "--staging-dir",
         type=Path,
-        default=Path("/tmp/yoke-admin"),
-        help="private directory for streaming uploads (default: /tmp/yoke-admin)",
+        default=Path("/run/yoke-admin"),
+        help="private directory for streaming uploads (default: /run/yoke-admin)",
     )
     admin_serve.add_argument(
         "--rauc", default="/usr/bin/rauc", help="rauc executable path"
@@ -1017,6 +1027,7 @@ def main(argv: list[str] | None = None) -> int:
                     expected_sha256=args.sha256,
                     reboot=not bool(args.no_reboot),
                     wait=not bool(args.no_wait),
+                    dry_run=bool(args.dry_run),
                     wait_timeout=float(args.wait_timeout),
                 )
                 if args.json:
@@ -1066,11 +1077,14 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             psk, warn = _resolve_admin_client_psk(args)
-            if warn is not None:
-                _err(warn)
-            results: list[dict[str, object]] = []
-            worst = 0
-            for raw_target in args.targets:
+        except (admin_mod.AdminError, OSError, ValueError) as exc:
+            return _command_error(args, 2, str(exc))
+        if warn is not None:
+            _err(warn)
+        results: list[dict[str, object]] = []
+        worst = 0
+        for raw_target in args.targets:
+            try:
                 code, payload = admin_mod.http_flash(
                     str(raw_target),
                     args.bundle,
@@ -1079,17 +1093,30 @@ def main(argv: list[str] | None = None) -> int:
                     expected_sha256=args.sha256,
                     reboot=not bool(args.no_reboot),
                     wait=not bool(args.no_wait),
+                    dry_run=bool(args.dry_run),
                     wait_timeout=float(args.wait_timeout),
                 )
-                results.append(payload)
-                if code != 0 and (worst == 0 or code > worst):
-                    worst = code
-                if not args.json:
-                    _out(admin_mod.format_flash_text(payload))
-        except (admin_mod.AdminError, OSError, ValueError) as exc:
-            return _command_error(args, 2, str(exc))
+            except (admin_mod.AdminError, OSError, ValueError) as exc:
+                if len(args.targets) == 1:
+                    return _command_error(args, 2, str(exc))
+                code = 2
+                payload = {
+                    "schema_version": 1,
+                    "action": "flash",
+                    "target": str(raw_target),
+                    "status": "error",
+                    "error": str(exc),
+                }
+                _err(f"flash {raw_target}: {exc}")
+            results.append(payload)
+            if code != 0 and (worst == 0 or code > worst):
+                worst = code
+            if not args.json and payload.get("status") != "error":
+                _out(admin_mod.format_flash_text(payload))
+            if code != 0 and not args.continue_on_error:
+                break
         if args.json:
-            if len(results) == 1:
+            if len(args.targets) == 1:
                 _out(_json(results[0]))
             else:
                 _out(

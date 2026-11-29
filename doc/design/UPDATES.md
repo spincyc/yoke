@@ -151,11 +151,13 @@ releases, and rename/re-address endpoints over the LAN **without SSH access**:
 | `POST /v1/reboot` | Site-PSK HMAC (or `--open`) | Schedules an orderly host reboot (HTTP `202`) |
 
 When authenticating with the site PSK (`/etc/yoke/psk`), mutating requests send
-`X-Yoke-SHA256` (64-hex body SHA-256), `X-Yoke-Timestamp` (Unix seconds within
-`±300 s` of server time), `X-Yoke-Nonce` (unique 16–64 hex nonce), and
-`X-Yoke-Auth` (`HMAC-SHA256` over `yoke-admin-v1\nMETHOD\nTARGET\nTIMESTAMP\nNONCE\nSHA256\n`).
+`X-Yoke-SHA256` (64-hex body SHA-256), `X-Yoke-Boot-ID` (the target's current
+`boot_id` from `GET /v1/status`, binding the signature to one host and boot),
+`X-Yoke-Timestamp` (Unix seconds within `±300 s` of server time),
+`X-Yoke-Nonce` (unique 16–64 hex nonce), and `X-Yoke-Auth` (`HMAC-SHA256` over
+`yoke-admin-v1\nMETHOD\nTARGET\nBOOT_ID\nTIMESTAMP\nNONCE\nSHA256\n`).
 The server verifies authentication before reading any upload body bytes and
-streams uploads to a private `0600` staging file.
+streams uploads to a private `0600` staging file under `/run/yoke-admin`.
 
 ```sh
 # Check status without SSH or credentials

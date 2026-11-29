@@ -1,5 +1,7 @@
 #!/bin/sh
 # Mark the booted RAUC slot good only once SSH, LAN admin, and configured Yoke services are healthy.
+# If health fails and the fallback A/B slot is still bootable, mark the current slot bad and reboot
+# immediately so U-Boot rolls back cleanly without stranding the appliance.
 set -eu
 
 wait_active() {
@@ -29,23 +31,53 @@ wait_admission() {
 	return 1
 }
 
-wait_active sshd.service
-wait_active yoke-admin.service
+rollback_if_fallback_bootable() {
+	booted=$(sed -n 's/.*rauc\.slot=\([AB]\).*/\1/p' /proc/cmdline 2>/dev/null || true)
+	case "$booted" in
+	A) other_var="BOOT_B_LEFT" ;;
+	B) other_var="BOOT_A_LEFT" ;;
+	*)
+		echo "yoke-zero3e-mark-good: cannot determine rauc.slot from /proc/cmdline; staying up" >&2
+		return 0
+		;;
+	esac
+	other_left=$(fw_printenv -n "$other_var" 2>/dev/null || echo 0)
+	case "$other_left" in
+	'' | *[!0-9]*) other_left=0 ;;
+	esac
+	if [ "$other_left" -gt 0 ]; then
+		echo "yoke-zero3e-mark-good: slot $booted unhealthy; marking bad and rebooting to fallback ($other_var=$other_left)" >&2
+		/usr/bin/rauc status mark-bad || true
+		/usr/bin/systemctl reboot --no-block || true
+	else
+		echo "yoke-zero3e-mark-good: slot $booted unhealthy and fallback exhausted ($other_var=$other_left); staying up for recovery" >&2
+	fi
+}
 
-if [ -f /data/etc/yoke/agent.toml ]; then
-	wait_active yoked.service
+check_health() {
+	wait_active sshd.service
+	wait_active yoke-admin.service
+
+	if [ -f /data/etc/yoke/agent.toml ]; then
+		wait_active yoked.service
+	fi
+
+	if [ -f /data/etc/yoke/role-computer ]; then
+		wait_active yoke-gadget.service
+	fi
+
+	if [ -f /data/etc/yoke/role-device ]; then
+		# yoke-usbip-admission.service is Type=oneshot without RemainAfterExit; verify
+		# its .path watcher is active and its status report confirmed applied=true.
+		wait_active yoke-usbip-admission.path
+		wait_admission
+		wait_active yoke-usbipd.service
+	fi
+}
+
+if check_health; then
+	exec /usr/bin/rauc status mark-good
 fi
 
-if [ -f /data/etc/yoke/role-computer ]; then
-	wait_active yoke-gadget.service
-fi
-
-if [ -f /data/etc/yoke/role-device ]; then
-	# yoke-usbip-admission.service is Type=oneshot without RemainAfterExit; verify
-	# its .path watcher is active and its status report confirmed applied=true.
-	wait_active yoke-usbip-admission.path
-	wait_admission
-	wait_active yoke-usbipd.service
-fi
-
-exec /usr/bin/rauc status mark-good
+rollback_if_fallback_bootable
+exit 1

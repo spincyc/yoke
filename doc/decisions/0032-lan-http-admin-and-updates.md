@@ -43,10 +43,13 @@ or browser-SSRF mutations by default.
      endpoint's existing Yoke site PSK (`/etc/yoke/psk`), eliminating separate
      SSH keys or TLS certificates.
    - Each authenticated request carries `X-Yoke-SHA256` (exact body SHA-256),
+     `X-Yoke-Boot-ID` (the target endpoint's current boot identifier from
+     `GET /v1/status`, preventing cross-host and cross-reboot replay),
      `X-Yoke-Timestamp` (Unix seconds within `±300 s` of server time),
      `X-Yoke-Nonce` (random per-request hex nonce rejected on replay within the
      skew window), and `X-Yoke-Auth` (HMAC-SHA256 over the domain-separated
-     canonical header string `yoke-admin-v1\nMETHOD\nPATH\nTIMESTAMP\nNONCE\nSHA256\n`).
+     canonical header string
+     `yoke-admin-v1\nMETHOD\nPATH\nBOOT_ID\nTIMESTAMP\nNONCE\nSHA256\n`).
    - The server verifies headers and HMAC **before** reading request bodies,
      then streams the body with bounded deadlines to a private `0600` staging
      file while verifying the exact byte count and SHA-256 digest.
