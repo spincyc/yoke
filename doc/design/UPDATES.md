@@ -2,7 +2,10 @@
 
 Status: normative application update contract, version 1 (ADR 0018, amended by
 [ADR 0032](../decisions/0032-lan-http-admin-and-updates.md) for LAN HTTP
-administration and RAUC firmware flashing).
+administration and RAUC firmware flashing and
+[ADR 0036](../decisions/0036-decoupled-admin-auth-signed-ota-and-onboarding.md)
+for decoupled authentication, zero-PSK signed firmware upgrades, and SPAKE2+
+onboarding).
 Applies to an onboard Linux Yoke agent, including the Radxa ZERO 3E endpoint.
 For ESP32 application firmware see [ESP32-UPDATES.md](ESP32-UPDATES.md).
 
@@ -134,49 +137,51 @@ yoke rename --ssh operator@device \
   --interface 10.20.30.2 --host 10.20.30.2
 ```
 
-## LAN HTTP administration and flashing (ADR 0032)
+## LAN HTTP administration, decoupled auth, and signed flashing (ADRs 0032, 0036)
 
 Linux endpoints running `yoke-admin.service` (baked into the Buildroot Radxa
-ZERO 3E A/B appliance image on TCP port `9755`, and available for mutable Linux
-hosts in `examples/yoke-admin.service`) expose a stdlib-only HTTP admin API so
-operators can inspect status, flash signed `.raucb` bundles, install `.tar`
-releases, and rename/re-address endpoints over the LAN **without SSH access**:
+ZERO 3E A/B appliance image on TCP port `9755`, and installable on mutable Linux
+hosts via `packaging/zero3e/install.sh ... --with-admin`) expose a stdlib-only
+HTTP admin API and interactive Web UI so any device on the household LAN can
+inspect status, flash signed `.raucb` bundles **without needing `/etc/yoke/psk`**,
+onboard new boxes over RFC 9383 SPAKE2+, and manage configuration with a
+household passphrase (or site PSK):
 
 | Endpoint | Auth | Behavior |
 |---|---|---|
-| `GET /` | None (read-only) | Strictly read-only, CSP-locked HTML status page displaying Yoke version, firmware version, role, A/B slot or release state, endpoint summary (never secrets), and a link to `/v1/status` |
-| `GET /v1/status` | None (read-only) | Returns `yoke_version`, `firmware_version`, update mode (`rauc` or `updater`), hostname, role, `boot_id`, `health_confirmed`, endpoint summary (never secrets), RAUC or `updater.py` status, `server_time`, and active auth mode |
-| `PUT /v1/firmware[?reboot=0\|1]` | Site-PSK HMAC (or `--open`) | On RAUC appliances (`Content-Type: application/octet-stream`): streams a signed `.raucb` bundle, verifies exact SHA-256 and RAUC CMS signature, installs into the inactive A/B slot, and schedules reboot (default `reboot=1`, HTTP `202`) |
-| `PUT /v1/release[?dry_run=0\|1]` | Site-PSK HMAC (or `--open`) | On mutable Linux hosts: verifies `X-Yoke-SHA256` and ADR 0018 bundle structure, then runs `/opt/yoke/updater.py stage` (and `activate` unless `dry_run=1`) |
-| `PUT /v1/config` | Site-PSK HMAC (or `--open`) | Validates and applies `yoke.rename.RenameSpec` via `rename_local` (with automatic service rollback) and optional persistent `hostname` updates |
-| `POST /v1/reboot` | Site-PSK HMAC (or `--open`) | Schedules an orderly host reboot (HTTP `202`) |
+| `GET /`, `GET /assets/admin.js` | None (CSP-locked) | Interactive household dashboard showing Yoke version, firmware version, role, A/B slot state, setup wizard, signed `.raucb` upload/pull, rename, box-to-box enrollment, and fleet scan (zero inline JS, zero external origins, zero secrets) |
+| `GET /v1/status` | None (read-only) | Returns `yoke_version`, `firmware_version`, `mode`, `setup_mode`, `signed_firmware_open`, `password_configured`, `presence_active`, `hostname`, `role`, `boot_id`, `health_confirmed`, endpoint summary (never secrets), RAUC/updater status, and `server_time` |
+| `GET /v1/usb/devices`, `GET /v1/fleet` | None (read-only) | Enumerates local non-hub USB devices (for setup) and LAN appliances discovered via `_yoke._tcp.local` mDNS |
+| `PUT /v1/firmware[?reboot=0\|1&allow_downgrade=0\|1]` | Signed RAUC keyring (`X-Yoke-CSRF: 1`), or operator session / PSK / presence | Streams a signed `.raucb` bundle, verifies its CMS/X.509 signature (`rauc info --keyring=...`) and monotonic anti-rollback floor (`/data/rauc/min-version`), installs into the inactive A/B slot, and schedules reboot (HTTP `202`) |
+| `POST /v1/firmware/pull[?reboot=0\|1&dry_run=0\|1]` | Signed RAUC keyring (`X-Yoke-CSRF: 1`), or operator session / PSK / presence | SSRF-safe signed channel pull from the configured `--release-url` only; streams via `rauc install <bundle_url>` |
+| `POST /v1/auth/login`, `POST /v1/auth/logout`, `POST /v1/auth/password` | Passphrase (`scrypt`) / Operator | Issues and revokes `HttpOnly; SameSite=Strict` session cookies and Bearer tokens; rate-limited against brute force |
+| `GET /v1/pake/params`, `POST /v1/pake/start`, `POST /v1/pake/finish` | 8-digit setup PIN (`setup_mode` only) | RFC 9383 SPAKE2+ (P-256) handshake; rotates PIN automatically after 5 failed attempts |
+| `POST /v1/setup/init`, `POST /v1/setup/join`, `POST /v1/enroll` | SPAKE2+ session / Presence / Operator | Generates a fresh PSK on-device (`init`) or transfers the site PSK and household auth hash directly box-to-box (`enroll` → `join`) without exposing `/etc/yoke/psk` to any workstation |
+| `PUT /v1/release[?dry_run=0\|1]` | Operator (Passphrase session, PSK HMAC, presence, or `--open`) | On mutable Linux hosts: verifies `X-Yoke-SHA256` and ADR 0018 bundle structure, then runs `/opt/yoke/updater.py stage` and `activate` |
+| `PUT /v1/config` | Operator (Passphrase session, PSK HMAC, presence, or `--open`) | Validates and applies `yoke.rename.RenameSpec` via `rename_local` (with automatic service rollback) and optional persistent `hostname` updates |
+| `POST /v1/reboot` | Operator (Passphrase session, PSK HMAC, presence, or `--open`) | Schedules an orderly host reboot (HTTP `202`) |
 
-When authenticating with the site PSK (`/etc/yoke/psk`), mutating requests send
-`X-Yoke-SHA256` (64-hex body SHA-256), `X-Yoke-Boot-ID` (the target's current
-`boot_id` from `GET /v1/status`, binding the signature to one host and boot),
-`X-Yoke-Timestamp` (Unix seconds within `±300 s` of server time),
-`X-Yoke-Nonce` (unique 16–64 hex nonce), and `X-Yoke-Auth` (`HMAC-SHA256` over
-`yoke-admin-v1\nMETHOD\nTARGET\nBOOT_ID\nTIMESTAMP\nNONCE\nSHA256\n`).
-The server verifies authentication before reading any upload body bytes and
-streams uploads to a private `0600` staging file under `/run/yoke-admin`.
+All mutating requests enforce strict `Host` header validation (anti-DNS-rebinding)
+and `X-Yoke-CSRF: 1` for cookie, presence, and keyless signed-firmware calls.
+ADR 0032 site-PSK HMAC headers remain fully supported for automated scripts.
 
 ```sh
-# Check status without SSH or credentials
-yoke admin status 10.0.7.31
+# Discover all Yoke appliances on the LAN via mDNS (_yoke._tcp)
+yoke discover
 
-# Flash one or more Radxa ZERO 3E appliances over LAN HTTP (no SSH)
-yoke flash 10.0.7.31 10.0.5.246 --bundle yoke-zero3e.raucb --psk-file /etc/yoke/psk
+# Flash one or ALL discovered ZERO 3E boxes from any laptop (NO /etc/yoke/psk needed!)
+yoke flash yoke-a3f1.local --bundle yoke-zero3e.raucb
+yoke flash --all --bundle yoke-zero3e.raucb
 
-# Or via yoke upgrade
-yoke upgrade 10.0.7.31 --bundle yoke-zero3e.raucb --psk-file /etc/yoke/psk
+# Trigger SSRF-safe signed release-channel pull
+yoke flash --all --pull
 
-# Upgrade a mutable Linux host over LAN HTTP
-yoke upgrade 10.20.30.2 --http --artifact yoke-2026.11.28-r1.tar \
-  --sha256 APPROVED_SHA256 --psk-file /etc/yoke/psk
+# Initialize the first box (generates /etc/yoke/psk on-device) and enroll a second box box-to-box
+yoke enroll yoke-a3f1.local --pin 1234-5678 --role computer --node-id desk-usb --passphrase "household-secret"
+yoke enroll yoke-b904.local --from yoke-a3f1.local --pin 8765-4321 --role device --node-id lounge-usb --passphrase "household-secret"
 
-# Rename / re-address over LAN HTTP without SSH
-yoke rename --http 10.0.5.246 --psk-file /etc/yoke/psk \
-  --interface 0.0.0.0 --host 10.0.5.246 --name "Desk USB"
+# Rename or reboot with household passphrase (no workstation PSK needed)
+yoke rename --http yoke-b904.local --passphrase "household-secret" --name "Lounge USB" --host auto
 ```
 
 Staging verifies first, reserves a fresh release directory, checks the

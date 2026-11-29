@@ -1240,3 +1240,503 @@ def test_zero3e_firmware_units_and_mark_good_invariants() -> None:
     assert os.access(ROOT / "firmware/zero3e/ota-push.sh", os.X_OK)
     assert 'TRANSPORT="http"' in ota_push
     assert "--ssh" in ota_push
+
+
+# -- ADR 0036: Decoupled auth, signed no-PSK OTA, anti-rollback & SPAKE2+ ----
+
+
+def test_signed_firmware_upgrade_without_psk_anti_rollback_and_cooldown(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ca_cert = tmp_path / "ca.cert.pem"
+    ca_cert.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
+    local_ca = tmp_path / "local-ca.cert.pem"
+    local_ca.write_text(
+        "-----BEGIN CERTIFICATE-----\nLOCAL\n-----END CERTIFICATE-----\n"
+    )
+    rauc_conf = tmp_path / "system.conf"
+    rauc_conf.write_text(f"[system]\n[keyring]\npath={ca_cert}\n")
+    fw_ver = tmp_path / "fw-version"
+    fw_ver.write_text("2026.11.28-r1\n")
+    min_ver = tmp_path / "min-version"
+    bundle = tmp_path / "fw-new.raucb"
+    bundle.write_bytes(b"signed-rauc-v2")
+
+    info_version = ["2026.11.29-r1"]
+    now = [1_800_000_000.0]
+    seen_keyrings: list[str] = []
+
+    def handle_cmd(cmd: list[str], _timeout: float) -> RunResult:
+        if "rauc" in cmd[0] and cmd[1] == "status":
+            return RunResult(0, _rauc_json("A"))
+        if "rauc" in cmd[0] and cmd[1] == "info":
+            for arg in cmd:
+                if arg.startswith("--keyring="):
+                    seen_keyrings.append(Path(arg.split("=", 1)[1]).read_text())
+            return RunResult(
+                0,
+                json.dumps(
+                    {
+                        "compatible": "yoke-radxa-zero-3e",
+                        "version": info_version[0],
+                    }
+                ),
+            )
+        if "rauc" in cmd[0] and cmd[1] == "install":
+            return RunResult(0, "ok")
+        if "systemctl" in cmd[0]:
+            return RunResult(0, "")
+        raise AssertionError(cmd)
+
+    # Notice: NO PSK file exists yet (brand-new unprovisioned appliance!)
+    srv_cfg = admin.AdminConfig(
+        listen="127.0.0.1",
+        port=0,
+        psk_file=tmp_path / "absent-psk",
+        config_path=tmp_path / "absent.toml",
+        rauc_config=rauc_conf,
+        local_ca_file=local_ca,
+        firmware_version_file=fw_ver,
+        min_version_file=min_ver,
+        staging_dir=tmp_path / "staging",
+        firmware_cooldown_seconds=10.0,
+        scrypt_n=1024,
+    )
+    with admin.AdminServer(
+        srv_cfg,
+        runner=FakeRunner(handle_cmd),
+        clock=lambda: now[0],
+        hostname_fn=lambda: "yoke-a3f1",
+    ) as server:
+        status = admin.http_status(server.url)
+        assert status["signed_firmware_open"] is True
+        assert status["setup_mode"] is True
+
+        # 1. Host header DNS-rebinding attack rejected with 403
+        host, port = server.address
+        code, body = admin._request_json(
+            host,
+            port,
+            "PUT",
+            "/v1/firmware?reboot=0",
+            headers={
+                "Host": "evil.example:9755",
+                "Content-Type": admin.OCTET_CONTENT_TYPE,
+                "X-Yoke-CSRF": "1",
+            },
+            body=b"signed-rauc-v2",
+        )
+        assert code == 403
+        assert "DNS-rebinding" in body["error"]
+
+        # 2. Missing X-Yoke-CSRF rejected with 403 on keyless signed firmware path
+        code, body = admin._request_json(
+            host,
+            port,
+            "PUT",
+            "/v1/firmware?reboot=0",
+            headers={"Content-Type": admin.OCTET_CONTENT_TYPE},
+            body=b"signed-rauc-v2",
+        )
+        assert code == 403
+        assert "X-Yoke-CSRF" in body["error"]
+
+        # 3. Valid newer signed bundle flashes WITHOUT PSK and uses combined CA keyring!
+        rc, res = admin.http_flash(server.url, bundle, psk=b"", reboot=False)
+        assert rc == 0
+        assert res["status"] == "installed"
+        assert res["response"]["auth_kind"] == "signed-firmware"
+        assert (
+            seen_keyrings and "LOCAL" in seen_keyrings[0] and "FAKE" in seen_keyrings[0]
+        )
+        assert min_ver.read_text().strip() == "2026.11.29-r1"
+
+        # 4. Immediate second unauthenticated attempt is rate-limited (429)
+        with pytest.raises(admin.AdminError, match="HTTP 429"):
+            admin.http_flash(server.url, bundle, psk=b"", reboot=False)
+
+        # 5. After cooldown, re-flashing equal/older version hits anti-rollback (409)
+        now[0] += 15.0
+        info_version[0] = "2026.11.28-r1"
+        with pytest.raises(admin.AdminError, match="HTTP 409"):
+            admin.http_flash(server.url, bundle, psk=b"", reboot=False)
+
+        # 6. CLI `yoke flash` succeeds WITHOUT --psk-file when bundle is newer!
+        now[0] += 15.0
+        info_version[0] = "2026.11.30-r1"
+        rc = cli.main(
+            [
+                "flash",
+                f"{host}:{port}",
+                "--bundle",
+                str(bundle),
+                "--no-reboot",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["status"] == "installed"
+
+
+def test_household_passphrase_session_presence_pull_and_webui_js(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    psk_path = _make_psk(tmp_path)
+    cfg_path, _ = _make_endpoint_files(tmp_path, psk_path)
+    ca_cert = tmp_path / "ca.cert.pem"
+    ca_cert.write_text("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n")
+    rauc_conf = tmp_path / "system.conf"
+    rauc_conf.write_text(f"[system]\n[keyring]\npath={ca_cert}\n")
+    fw_ver = tmp_path / "fw-version"
+    fw_ver.write_text("2026.11.28-r1\n")
+    auth_file = tmp_path / "admin-auth.json"
+    presence_file = tmp_path / "presence-until"
+    svc = FakeService(active=True)
+
+    pulled_urls: list[str] = []
+
+    def handle_cmd(cmd: list[str], _timeout: float) -> RunResult:
+        if "rauc" in cmd[0] and cmd[1] == "status":
+            return RunResult(0, _rauc_json("A"))
+        if "rauc" in cmd[0] and cmd[1] == "install":
+            pulled_urls.append(cmd[-1])
+            return RunResult(0, "streamed ok")
+        if "systemctl" in cmd[0]:
+            return RunResult(0, "")
+        raise AssertionError(cmd)
+
+    # Set password via CLI
+    assert (
+        cli.main(
+            [
+                "admin",
+                "set-password",
+                "--auth-file",
+                str(auth_file),
+                "--passphrase",
+                "correct-horse-battery",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    now = [1_800_000_000.0]
+    manifest = json.dumps(
+        {
+            "version": "2026.11.30-r1",
+            "bundle_url": "https://releases.example.test/yoke-zero3e-2026.11.30-r1.raucb",
+        }
+    ).encode("utf-8")
+
+    srv_cfg = admin.AdminConfig(
+        listen="127.0.0.1",
+        port=0,
+        psk_file=psk_path,
+        config_path=cfg_path,
+        rauc_config=rauc_conf,
+        firmware_version_file=fw_ver,
+        min_version_file=tmp_path / "min-version",
+        auth_file=auth_file,
+        presence_file=presence_file,
+        release_channel_url="https://releases.example.test/latest.json",
+        staging_dir=tmp_path / "staging",
+        firmware_cooldown_seconds=0.0,
+        scrypt_n=1024,
+    )
+    with admin.AdminServer(
+        srv_cfg,
+        runner=FakeRunner(handle_cmd),
+        service_factory=lambda: svc,
+        clock=lambda: now[0],
+        url_fetch_fn=lambda _url, _t: manifest,
+    ) as server:
+        host, port = server.address
+
+        # 1. Static /assets/admin.js is served with JS content-type
+        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        try:
+            conn.request("GET", "/assets/admin.js")
+            resp = conn.getresponse()
+            js_body = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert resp.getheader("Content-Type") == admin.JS_CONTENT_TYPE
+            assert "X-Yoke-CSRF" in js_body
+        finally:
+            conn.close()
+
+        # 2. Login via passphrase sets HttpOnly SameSite=Strict cookie + returns Bearer
+        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        try:
+            body_bytes = json.dumps({"passphrase": "correct-horse-battery"}).encode()
+            conn.request(
+                "POST",
+                "/v1/auth/login",
+                body=body_bytes,
+                headers={
+                    "Content-Type": admin.JSON_CONTENT_TYPE,
+                    "X-Yoke-CSRF": "1",
+                },
+            )
+            resp = conn.getresponse()
+            login_data = json.loads(resp.read().decode("utf-8"))
+            cookie = resp.getheader("Set-Cookie") or ""
+            assert resp.status == 200
+            assert login_data["authenticated"] is True
+            assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
+            token = login_data["token"]
+        finally:
+            conn.close()
+
+        # Cookie auth without X-Yoke-CSRF is rejected (403)
+        cookie_pair = cookie.split(";", 1)[0]
+        code, _ = admin._request_json(
+            host,
+            port,
+            "PUT",
+            "/v1/config",
+            headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+            body=json.dumps({"name": "No CSRF"}).encode(),
+        )
+        assert code == 403
+
+        # Rename using household passphrase (NO workstation PSK!)
+        rc, res = admin.http_rename(
+            server.url,
+            RenameSpec(name="Household Renamed"),
+            passphrase="correct-horse-battery",
+        )
+        assert rc == 0
+        assert res["after"]["name"] == "Household Renamed"
+
+        # Logout revokes Bearer token
+        code, _ = admin._request_json(
+            host,
+            port,
+            "POST",
+            "/v1/auth/logout",
+            headers={"Authorization": f"Bearer {token}", "X-Yoke-CSRF": "1"},
+            body=b"",
+        )
+        assert code == 200
+        with pytest.raises(admin.AdminError, match="HTTP 401"):
+            admin.http_rename(
+                server.url, RenameSpec(name="After Logout"), bearer_token=token
+            )
+
+        # 3. Physical-presence unlock allows config update without password/PSK
+        assert (
+            cli.main(
+                [
+                    "admin",
+                    "unlock",
+                    "--seconds",
+                    "120",
+                    "--presence-file",
+                    str(presence_file),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        now[0] = time.time()
+        rc, res = admin.http_rename(server.url, RenameSpec(name="Presence Renamed"))
+        assert rc == 0
+        assert res["after"]["name"] == "Presence Renamed"
+
+        # 4. SSRF-safe signed firmware pull refuses attacker URL overrides (400)
+        code, body = admin._request_json(
+            host,
+            port,
+            "POST",
+            "/v1/firmware/pull?reboot=0",
+            headers={"Content-Type": "application/json", "X-Yoke-CSRF": "1"},
+            body=json.dumps({"url": "http://169.254.169.254/evil.raucb"}).encode(),
+        )
+        assert code == 400
+        assert "no URL overrides" in body["error"]
+
+        # Valid pull streams from configured channel URL
+        rc, pull_res = admin.http_pull_firmware(server.url, reboot=False)
+        assert rc == 0
+        assert pull_res["status"] == "installed"
+        assert pulled_urls == [
+            "https://releases.example.test/yoke-zero3e-2026.11.30-r1.raucb"
+        ]
+        # Second pull is now up-to-date due to advanced anti-rollback floor
+        rc, pull_again = admin.http_pull_firmware(server.url, reboot=False)
+        assert rc == 0
+        assert pull_again["status"] == "up-to-date"
+
+
+def test_spake2_first_box_init_and_box_to_box_enrollment(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Box A: brand-new unprovisioned appliance
+    box_a_dir = tmp_path / "box-a"
+    box_a_dir.mkdir()
+    (box_a_dir / "roles").mkdir()
+    box_a_pin_file = box_a_dir / "setup-pin"
+    cfg_a = admin.AdminConfig(
+        listen="127.0.0.1",
+        port=0,
+        psk_file=box_a_dir / "psk",
+        config_path=box_a_dir / "agent.toml",
+        state_file=box_a_dir / "state.json",
+        auth_file=box_a_dir / "admin-auth.json",
+        setup_pin_file=box_a_pin_file,
+        role_dir=box_a_dir / "roles",
+        staging_dir=box_a_dir / "staging",
+        scrypt_n=1024,
+    )
+
+    # Box B: second brand-new unprovisioned appliance (device role with fake sysfs USB)
+    box_b_dir = tmp_path / "box-b"
+    box_b_dir.mkdir()
+    (box_b_dir / "roles").mkdir()
+    usb_sysfs = box_b_dir / "usb-sysfs"
+    (usb_sysfs / "1-1.2").mkdir(parents=True)
+    (usb_sysfs / "1-1.2" / "idVendor").write_text("046d\n")
+    (usb_sysfs / "1-1.2" / "idProduct").write_text("c52b\n")
+    (usb_sysfs / "1-1.2" / "bDeviceClass").write_text("00\n")
+    box_b_pin_file = box_b_dir / "setup-pin"
+    cfg_b = admin.AdminConfig(
+        listen="127.0.0.1",
+        port=0,
+        psk_file=box_b_dir / "psk",
+        config_path=box_b_dir / "agent.toml",
+        state_file=box_b_dir / "state.json",
+        auth_file=box_b_dir / "admin-auth.json",
+        setup_pin_file=box_b_pin_file,
+        role_dir=box_b_dir / "roles",
+        usb_sysfs_root=usb_sysfs,
+        staging_dir=box_b_dir / "staging",
+        scrypt_n=1024,
+    )
+
+    with admin.AdminServer(cfg_a) as srv_a, admin.AdminServer(cfg_b) as srv_b:
+        # Step 1: Status shows setup_mode=True and generates 8-digit setup PIN
+        st_a = admin.http_status(srv_a.url)
+        assert st_a["setup_mode"] is True
+        pin_a = box_a_pin_file.read_text(encoding="utf-8").strip()
+        assert len(pin_a) == 9 and pin_a[4] == "-"
+
+        # Wrong PIN fails 5 times -> auto-rotates setup PIN!
+        for _ in range(5):
+            with pytest.raises(admin.AdminError, match="HTTP 401"):
+                admin.http_setup_init_spake2(
+                    srv_a.url,
+                    pin="0000-0000" if pin_a != "0000-0000" else "9999-9999",
+                    role="computer",
+                    node_id="desk-usb",
+                    passphrase="shared-household-pass",
+                )
+        rotated_pin_a = box_a_pin_file.read_text(encoding="utf-8").strip()
+        assert rotated_pin_a != pin_a
+
+        # Step 2: Init Box A via CLI `yoke enroll` (generates PSK strictly on-device)
+        rc = cli.main(
+            [
+                "enroll",
+                srv_a.url,
+                "--pin",
+                rotated_pin_a,
+                "--role",
+                "computer",
+                "--node-id",
+                "desk-usb",
+                "--name",
+                "Desk Computer",
+                "--passphrase",
+                "shared-household-pass",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        init_out = json.loads(capsys.readouterr().out)
+        assert init_out["status"] == "provisioned"
+        assert "psk" not in json.dumps(init_out)
+        assert not box_a_pin_file.exists()
+        assert (box_a_dir / "state.json").is_file()
+        psk_a = (box_a_dir / "psk").read_text(encoding="utf-8").strip()
+        assert len(psk_a) == 64
+
+        # Step 3: Box A enrolls Box B directly box-to-box via household passphrase
+        st_b = admin.http_status(srv_b.url)
+        assert st_b["setup_mode"] is True
+        pin_b = box_b_pin_file.read_text(encoding="utf-8").strip()
+
+        # GET /v1/usb/devices on Box B discovers 1-1.2
+        hb, pb = srv_b.address
+        code, usb_resp = admin._request_json(hb, pb, "GET", "/v1/usb/devices")
+        assert code == 200
+        assert [d["busid"] for d in usb_resp["devices"]] == ["1-1.2"]
+
+        rc = cli.main(
+            [
+                "enroll",
+                srv_b.url,
+                "--from",
+                srv_a.url,
+                "--pin",
+                pin_b,
+                "--role",
+                "device",
+                "--node-id",
+                "lounge-usb",
+                "--name",
+                "Lounge USB",
+                "--passphrase",
+                "shared-household-pass",
+                "--json",
+            ]
+        )
+        assert rc == 0
+        join_out = json.loads(capsys.readouterr().out)
+        assert join_out["status"] == "provisioned"
+        assert join_out["busids"] == ["1-1.2"]
+        assert join_out["host"] == "auto"
+        assert "psk" not in json.dumps(join_out)
+
+        # Box B now holds the same site PSK as Box A and accepts the same passphrase
+        psk_b = (box_b_dir / "psk").read_text(encoding="utf-8").strip()
+        assert psk_b == psk_a
+        assert (box_b_dir / "state.json").is_file()
+        login_b = admin.http_login(srv_b.url, "shared-household-pass")
+        assert login_b["authenticated"] is True
+
+
+def test_cli_agent_commission_only_creates_and_preserves_state(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    psk_path = _make_psk(tmp_path)
+    state_path = tmp_path / "state.json"
+    cfg_path = tmp_path / "agent.toml"
+    cfg_path.write_text(
+        'node_id = "comm-only"\n'
+        'role = "consumer"\n'
+        'kind = "usb"\n'
+        f'psk_file = "{psk_path}"\n'
+        f'state_file = "{state_path}"\n'
+        'interface = "0.0.0.0"\n\n'
+        "[driver]\n"
+        'type = "sim"\n',
+        encoding="utf-8",
+    )
+    assert not state_path.exists()
+    assert cli.main(["agent", "--config", str(cfg_path), "--commission-only"]) == 0
+    out1 = capsys.readouterr().out
+    assert "commissioned" in out1
+    first_state = statefile.load(state_path, allow_missing=False)
+    assert first_state.seq > 0
+
+    # Running a second time preserves existing state unchanged
+    assert cli.main(["agent", "--config", str(cfg_path), "--commission-only"]) == 0
+    out2 = capsys.readouterr().out
+    assert "unchanged" in out2
+    second_state = statefile.load(state_path, allow_missing=False)
+    assert second_state == first_state

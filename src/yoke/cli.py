@@ -10,9 +10,11 @@ socket, reads the real clock, and prints.
 from __future__ import annotations
 
 import argparse
+import getpass
 import importlib
 import json
 import math
+import os
 import secrets as secrets
 import socket as socket_mod
 import sys
@@ -442,6 +444,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="one-time permission to create missing state; never resets existing state",
     )
     agent_mode.add_argument(
+        "--commission-only",
+        action="store_true",
+        help="create missing state cleanly and exit without opening sockets (ADR 0036)",
+    )
+    agent_mode.add_argument(
         "--rebase-sequence",
         action="store_true",
         help="with the agent stopped and the clock confirmed correct, recover "
@@ -492,6 +499,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="sub_psk_file",
         default=None,
         help=f"PSK file for --http (default: {DEFAULT_PSK_PATH})",
+    )
+    rename.add_argument(
+        "--passphrase",
+        default=None,
+        help="household admin passphrase for --http (or set YOKE_PASSPHRASE)",
     )
     rename.add_argument(
         "--open",
@@ -607,6 +619,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"PSK file for LAN HTTP auth (default: {DEFAULT_PSK_PATH})",
     )
     upgrade.add_argument(
+        "--passphrase",
+        default=None,
+        help="household admin passphrase for LAN HTTP auth (or set YOKE_PASSPHRASE)",
+    )
+    upgrade.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="with --bundle: override anti-rollback floor (requires operator auth)",
+    )
+    upgrade.add_argument(
         "--open",
         dest="sub_open",
         action="store_true",
@@ -662,15 +684,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     flash.add_argument(
         "targets",
-        nargs="+",
+        nargs="*",
         metavar="TARGET",
-        help="one or more appliance hostnames or IPs (e.g. 10.0.7.31 10.0.5.246)",
+        help="appliance hostnames or IPs (or use --all for mDNS discovery)",
     )
     flash.add_argument(
+        "--all",
+        dest="flash_all",
+        action="store_true",
+        help="discover all LAN appliances via mDNS (_yoke._tcp) and flash each",
+    )
+    flash_src = flash.add_mutually_exclusive_group(required=True)
+    flash_src.add_argument(
         "--bundle",
         type=Path,
-        required=True,
-        help="signed RAUC .raucb firmware bundle",
+        default=None,
+        help="signed RAUC .raucb bundle (no PSK needed when keyring is active)",
+    )
+    flash_src.add_argument(
+        "--pull",
+        action="store_true",
+        help="pull the latest signed release from each box's configured channel",
     )
     flash.add_argument(
         "--sha256",
@@ -687,7 +721,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--psk-file",
         dest="sub_psk_file",
         default=None,
-        help=f"PSK file for LAN HTTP auth (default: {DEFAULT_PSK_PATH})",
+        help=f"optional PSK file for HTTP auth (default: {DEFAULT_PSK_PATH})",
+    )
+    flash.add_argument(
+        "--passphrase",
+        default=None,
+        help="optional household admin passphrase (or set YOKE_PASSPHRASE)",
+    )
+    flash.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="override monotonic anti-rollback floor (requires operator auth)",
     )
     flash.add_argument(
         "--open",
@@ -723,9 +767,89 @@ def build_parser() -> argparse.ArgumentParser:
     )
     flash.add_argument("--json", action="store_true", help="emit a JSON result")
 
+    disc = sub.add_parser(
+        "discover",
+        help="discover Yoke appliances on the LAN via mDNS (_yoke._tcp, ADR 0036)",
+    )
+    disc.add_argument(
+        "--timeout",
+        type=float,
+        default=2.0,
+        help="mDNS discovery window in seconds (default: 2.0)",
+    )
+    disc.add_argument(
+        "--no-probe",
+        action="store_true",
+        help="skip HTTP /v1/status enrichment for discovered boxes",
+    )
+    disc.add_argument("--json", action="store_true", help="emit a JSON result")
+
+    enroll = sub.add_parser(
+        "enroll",
+        help="provision a new box over SPAKE2+ using its 8-digit setup PIN (ADR 0036)",
+    )
+    enroll.add_argument("target", help="new unprovisioned appliance host or IP[:port]")
+    enroll.add_argument(
+        "--pin", required=True, help="8-digit setup PIN from the new appliance"
+    )
+    enroll.add_argument(
+        "--role",
+        choices=("computer", "device"),
+        required=True,
+        help="appliance role: computer (USB gadget) or device (USB/IP producer)",
+    )
+    enroll.add_argument("--node-id", required=True, help="YWP/1 node_id for the box")
+    enroll.add_argument("--name", default=None, help="human display name")
+    enroll.add_argument(
+        "--from",
+        dest="from_box",
+        default=None,
+        metavar="EXISTING_BOX",
+        help="already-provisioned box that will push the site PSK box-to-box",
+    )
+    enroll.add_argument(
+        "--busid",
+        action="append",
+        default=[],
+        help="USB busid for device role (repeatable; defaults to auto)",
+    )
+    enroll.add_argument(
+        "--host",
+        default="auto",
+        help="USB/IP driver host for device role (default: auto)",
+    )
+    enroll.add_argument(
+        "--hostname",
+        default=None,
+        help="optional persistent Linux hostname to set on the new box",
+    )
+    enroll.add_argument(
+        "--passphrase",
+        default=None,
+        help="household passphrase (for first-box init or authenticating --from box)",
+    )
+    enroll.add_argument(
+        "--psk-file",
+        dest="sub_psk_file",
+        default=None,
+        help="optional site PSK file (for authenticating --from box or direct join)",
+    )
+    enroll.add_argument(
+        "--admin-port",
+        type=int,
+        default=9755,
+        help="LAN HTTP admin port (default: 9755)",
+    )
+    enroll.add_argument(
+        "--restart",
+        action="store_true",
+        help="start yoked on the new box immediately after provisioning",
+    )
+    enroll.add_argument("--json", action="store_true", help="emit a JSON result")
+
     admin_cmd = sub.add_parser(
         "admin",
-        help="LAN HTTP administration daemon and status/reboot commands (ADR 0032)",
+        help="LAN HTTP admin daemon and status/reboot commands (ADRs 0032, 0036)",
     )
     admin_sub = admin_cmd.add_subparsers(dest="admin_command", required=True)
     admin_serve = admin_sub.add_parser(
@@ -782,6 +906,41 @@ def build_parser() -> argparse.ArgumentParser:
         "--systemctl", default="/usr/bin/systemctl", help="systemctl executable path"
     )
     admin_serve.add_argument(
+        "--signed-firmware-policy",
+        choices=("auto", "open", "session", "psk"),
+        default="auto",
+        help="policy for unauthenticated signed RAUC bundles (default: auto)",
+    )
+    admin_serve.add_argument(
+        "--release-url",
+        default=None,
+        help="configured HTTPS/HTTP URL for SSRF-safe signed firmware pull manifests",
+    )
+    admin_serve.add_argument(
+        "--auth-file",
+        type=Path,
+        default=None,
+        help="household auth store path (default: /etc/yoke/admin-auth.json)",
+    )
+    admin_serve.add_argument(
+        "--min-version-file",
+        type=Path,
+        default=Path("/data/rauc/min-version"),
+        help="monotonic anti-rollback firmware version floor path",
+    )
+    admin_serve.add_argument(
+        "--local-ca",
+        type=Path,
+        default=Path("/data/rauc/local-ca.cert.pem"),
+        help="optional operator-provisioned RAUC CA PEM path",
+    )
+    admin_serve.add_argument(
+        "--firmware-cooldown",
+        type=float,
+        default=15.0,
+        help="minimum seconds between unauthenticated signed firmware attempts",
+    )
+    admin_serve.add_argument(
         "--psk-file",
         dest="sub_psk_file",
         default=None,
@@ -823,12 +982,71 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"PSK file for LAN HTTP auth (default: {DEFAULT_PSK_PATH})",
     )
     admin_reboot.add_argument(
+        "--passphrase",
+        default=None,
+        help="household admin passphrase (or set YOKE_PASSPHRASE)",
+    )
+    admin_reboot.add_argument(
         "--open",
         dest="sub_open",
         action="store_true",
         help="send unauthenticated LAN HTTP request (isolated --open labs only)",
     )
     admin_reboot.add_argument("--json", action="store_true", help="emit a JSON result")
+
+    admin_setpw = admin_sub.add_parser(
+        "set-password",
+        help="set or update the local household admin passphrase (ADR 0036)",
+    )
+    admin_setpw.add_argument(
+        "--auth-file",
+        type=Path,
+        default=Path("/etc/yoke/admin-auth.json"),
+        help="auth store path (default: /etc/yoke/admin-auth.json)",
+    )
+    admin_setpw.add_argument(
+        "--passphrase",
+        default=None,
+        help="passphrase (min 8 chars; prompts interactively if omitted)",
+    )
+
+    admin_unlock = admin_sub.add_parser(
+        "unlock",
+        help="open a temporary local physical-presence admin window (ADR 0036)",
+    )
+    admin_unlock.add_argument(
+        "--seconds",
+        type=int,
+        default=120,
+        help="duration in seconds (1..3600, default: 120)",
+    )
+    admin_unlock.add_argument(
+        "--presence-file",
+        type=Path,
+        default=Path("/run/yoke-admin/presence-until"),
+        help="presence marker file (default: /run/yoke-admin/presence-until)",
+    )
+
+    admin_pull = admin_sub.add_parser(
+        "pull",
+        help="trigger a signed release-channel firmware pull on TARGET",
+    )
+    admin_pull.add_argument("target", help="target hostname or IP[:port]")
+    admin_pull.add_argument(
+        "--admin-port",
+        type=int,
+        default=9755,
+        help="LAN HTTP admin port (default: 9755)",
+    )
+    admin_pull.add_argument("--no-reboot", action="store_true")
+    admin_pull.add_argument("--no-wait", action="store_true")
+    admin_pull.add_argument("--dry-run", action="store_true")
+    admin_pull.add_argument("--allow-downgrade", action="store_true")
+    admin_pull.add_argument("--wait-timeout", type=float, default=150.0)
+    admin_pull.add_argument("--psk-file", dest="sub_psk_file", default=None)
+    admin_pull.add_argument("--passphrase", default=None)
+    admin_pull.add_argument("--open", dest="sub_open", action="store_true")
+    admin_pull.add_argument("--json", action="store_true")
     simulate = sub.add_parser(
         "simulate", help="run deterministic offline failure scenarios"
     )
@@ -846,13 +1064,33 @@ def _out(line: str) -> None:
 
 
 def _cmd_agent(
-    config_path: str, *, commission: bool = False, rebase: bool = False
+    config_path: str,
+    *,
+    commission: bool = False,
+    commission_only: bool = False,
+    rebase: bool = False,
 ) -> int:
     try:
         cfg = config.load(Path(config_path))
     except config.ConfigError as exc:
         _err(str(exc))
         return 2
+    if commission_only:
+        from yoke import statefile
+        from yoke.net.runner import commission_state
+
+        try:
+            _out(commission_state(cfg))
+        except statefile.StateError as exc:
+            _err(f"yoke agent: {exc}")
+            return 4
+        except config.ConfigError as exc:
+            _err(str(exc))
+            return 2
+        except OSError as exc:
+            _err(f"agent I/O failed: {exc}")
+            return 3
+        return 0
     if rebase:
         from yoke import statefile
         from yoke.net.runner import rebase_sequence
@@ -907,17 +1145,39 @@ def _merge_psk_args(args: argparse.Namespace) -> tuple[str | None, bool]:
     return psk_file, open_mode
 
 
-def _resolve_admin_client_psk(args: argparse.Namespace) -> tuple[bytes, str | None]:
+def _resolve_admin_credentials(
+    args: argparse.Namespace, *, allow_keyless: bool = False
+) -> tuple[bytes, str | None, str | None]:
+    """Return ``(psk_bytes, passphrase, warning)`` for LAN HTTP admin clients.
+
+    When ``allow_keyless`` is True (signed RAUC firmware operations or local
+    presence windows), missing ``/etc/yoke/psk`` does not fail locally so the
+    client can authenticate via signed-bundle verification or presence unlock.
+    """
     psk_file, open_mode = _merge_psk_args(args)
+    passphrase: str | None = getattr(args, "passphrase", None)
+    if passphrase is None:
+        env_pw = os.environ.get("YOKE_PASSPHRASE")
+        if env_pw:
+            passphrase = env_pw
     if open_mode:
-        return b"", OPEN_MODE_WARNING
-    psk, warning = resolve_psk(psk_file)
-    if not psk:
-        raise ValueError(
-            f"no PSK: pass --psk-file FILE (default {DEFAULT_PSK_PATH}), or "
-            "--open to send UNAUTHENTICATED LAN HTTP admin requests"
-        )
-    return psk, warning
+        return b"", None, OPEN_MODE_WARNING
+    if psk_file is not None:
+        psk, warning = resolve_psk(psk_file)
+        return psk, passphrase, warning
+    if passphrase is not None:
+        return b"", passphrase, None
+    # Try default PSK silently if it exists on this host
+    if DEFAULT_PSK_PATH.exists():
+        psk, warning = resolve_psk(None)
+        if psk:
+            return psk, None, warning
+    if allow_keyless:
+        return b"", None, None
+    raise ValueError(
+        f"no credentials: pass --passphrase, --psk-file FILE "
+        f"(default {DEFAULT_PSK_PATH}), or --open for unauthenticated requests"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -927,8 +1187,109 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_agent(
             str(args.config),
             commission=bool(args.commission),
+            commission_only=bool(args.commission_only),
             rebase=bool(args.rebase_sequence),
         )
+    if command == "discover":
+        from yoke import discover as discover_mod
+
+        try:
+            devices = discover_mod.discover_mdns(
+                timeout=float(args.timeout),
+                interface=str(args.interface),
+                probe_status=not bool(args.no_probe),
+            )
+        except (discover_mod.DiscoveryError, OSError, ValueError) as exc:
+            return _command_error(args, 2, str(exc))
+        if args.json:
+            _out(
+                _json(
+                    {
+                        "schema_version": 1,
+                        "yoke_version": __version__,
+                        "devices": [d.to_dict() for d in devices],
+                    }
+                )
+            )
+        else:
+            _out(discover_mod.format_discovered_table(devices))
+        return 0
+    if command == "enroll":
+        from yoke import admin as admin_mod
+
+        try:
+            busids = list(args.busid) if args.busid else None
+            if args.from_box is not None:
+                psk, passphrase, warn = _resolve_admin_credentials(
+                    args, allow_keyless=True
+                )
+                if warn is not None:
+                    _err(warn)
+                payload = admin_mod.http_enroll_from_box(
+                    str(args.from_box),
+                    str(args.target),
+                    pin=str(args.pin),
+                    role=str(args.role),
+                    node_id=str(args.node_id),
+                    name=args.name,
+                    busids=busids,
+                    host_addr=str(args.host),
+                    hostname=args.hostname,
+                    restart=bool(args.restart),
+                    psk=psk,
+                    passphrase=passphrase,
+                    port=int(args.admin_port),
+                )
+            elif args.sub_psk_file is not None or args.psk_file is not None:
+                psk_file, _ = _merge_psk_args(args)
+                psk_bytes, _ = resolve_psk(psk_file)
+                passphrase = args.passphrase or os.environ.get("YOKE_PASSPHRASE")
+                payload = admin_mod.http_join_box_spake2(
+                    str(args.target),
+                    pin=str(args.pin),
+                    psk_hex=psk_bytes.decode("ascii"),
+                    role=str(args.role),
+                    node_id=str(args.node_id),
+                    name=args.name,
+                    busids=busids,
+                    host=str(args.host),
+                    passphrase=passphrase,
+                    hostname=args.hostname,
+                    restart=bool(args.restart),
+                    port=int(args.admin_port),
+                )
+            else:
+                passphrase = args.passphrase or os.environ.get("YOKE_PASSPHRASE")
+                if not passphrase:
+                    return _command_error(
+                        args,
+                        2,
+                        "first-box site initialization requires --passphrase "
+                        "(or pass --from EXISTING_BOX to join an existing site)",
+                    )
+                payload = admin_mod.http_setup_init_spake2(
+                    str(args.target),
+                    pin=str(args.pin),
+                    role=str(args.role),
+                    node_id=str(args.node_id),
+                    passphrase=passphrase,
+                    name=args.name,
+                    busids=busids,
+                    host_addr=str(args.host),
+                    hostname=args.hostname,
+                    restart=bool(args.restart),
+                    port=int(args.admin_port),
+                )
+        except (admin_mod.AdminError, OSError, ValueError) as exc:
+            return _command_error(args, 2, str(exc))
+        if args.json:
+            _out(_json(payload))
+        else:
+            _out(
+                f"enrolled {payload.get('target', args.target)}: "
+                f"node_id={payload.get('node_id')} role={payload.get('role')}"
+            )
+        return 0
     if command == "usbip-admission":
         from yoke.drivers.shellcmd import SubprocessRunner
         from yoke.drivers.usbip import apply_admission
@@ -975,7 +1336,9 @@ def main(argv: list[str] | None = None) -> int:
                 else None
             )
             if args.http is not None:
-                psk, warn = _resolve_admin_client_psk(args)
+                psk, passphrase, warn = _resolve_admin_credentials(
+                    args, allow_keyless=True
+                )
                 if warn is not None:
                     _err(warn)
                 code, payload = admin_mod.http_rename(
@@ -983,6 +1346,7 @@ def main(argv: list[str] | None = None) -> int:
                     spec,
                     hostname=args.hostname,
                     psk=psk,
+                    passphrase=passphrase,
                     port=int(args.admin_port),
                     restart=not bool(args.no_restart),
                     dry_run=bool(args.dry_run),
@@ -1036,18 +1400,22 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             if args.bundle is not None:
-                psk, warn = _resolve_admin_client_psk(args)
+                psk, passphrase, warn = _resolve_admin_credentials(
+                    args, allow_keyless=not bool(args.allow_downgrade)
+                )
                 if warn is not None:
                     _err(warn)
                 code, payload = admin_mod.http_flash(
                     str(args.target),
                     args.bundle,
                     psk=psk,
+                    passphrase=passphrase,
                     port=int(args.admin_port),
                     expected_sha256=args.sha256,
                     reboot=not bool(args.no_reboot),
                     wait=not bool(args.no_wait),
                     dry_run=bool(args.dry_run),
+                    allow_downgrade=bool(args.allow_downgrade),
                     wait_timeout=float(args.wait_timeout),
                 )
                 if args.json:
@@ -1058,7 +1426,9 @@ def main(argv: list[str] | None = None) -> int:
             if not args.sha256:
                 return _command_error(args, 2, "--sha256 is required with --artifact")
             if args.http:
-                psk, warn = _resolve_admin_client_psk(args)
+                psk, passphrase, warn = _resolve_admin_credentials(
+                    args, allow_keyless=True
+                )
                 if warn is not None:
                     _err(warn)
                 code, payload = admin_mod.http_upgrade_release(
@@ -1066,6 +1436,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.artifact,
                     str(args.sha256),
                     psk=psk,
+                    passphrase=passphrase,
                     port=int(args.admin_port),
                     dry_run=bool(args.dry_run),
                 )
@@ -1094,36 +1465,70 @@ def main(argv: list[str] | None = None) -> int:
         return code
     if command == "flash":
         from yoke import admin as admin_mod
+        from yoke import discover as discover_mod
 
         try:
-            psk, warn = _resolve_admin_client_psk(args)
+            psk, passphrase, warn = _resolve_admin_credentials(
+                args, allow_keyless=not bool(args.allow_downgrade)
+            )
         except (admin_mod.AdminError, OSError, ValueError) as exc:
             return _command_error(args, 2, str(exc))
         if warn is not None:
             _err(warn)
+        flash_targets: list[str] = [str(t) for t in args.targets]
+        if args.flash_all:
+            discovered = discover_mod.discover_mdns(
+                timeout=2.0, interface=str(args.interface), probe_status=False
+            )
+            for dev in discovered:
+                spec_t = f"{dev.primary_address}:{dev.port}"
+                if spec_t not in flash_targets:
+                    flash_targets.append(spec_t)
+        if not flash_targets:
+            return _command_error(
+                args,
+                2,
+                "no flash targets specified (pass TARGET ... or --all for mDNS)",
+            )
         results: list[dict[str, object]] = []
         worst = 0
-        for raw_target in args.targets:
+        for raw_target in flash_targets:
             try:
-                code, payload = admin_mod.http_flash(
-                    str(raw_target),
-                    args.bundle,
-                    psk=psk,
-                    port=int(args.admin_port),
-                    expected_sha256=args.sha256,
-                    reboot=not bool(args.no_reboot),
-                    wait=not bool(args.no_wait),
-                    dry_run=bool(args.dry_run),
-                    wait_timeout=float(args.wait_timeout),
-                )
+                if args.pull:
+                    code, payload = admin_mod.http_pull_firmware(
+                        raw_target,
+                        psk=psk,
+                        passphrase=passphrase,
+                        port=int(args.admin_port),
+                        reboot=not bool(args.no_reboot),
+                        wait=not bool(args.no_wait),
+                        dry_run=bool(args.dry_run),
+                        allow_downgrade=bool(args.allow_downgrade),
+                        wait_timeout=float(args.wait_timeout),
+                    )
+                else:
+                    assert args.bundle is not None
+                    code, payload = admin_mod.http_flash(
+                        raw_target,
+                        args.bundle,
+                        psk=psk,
+                        passphrase=passphrase,
+                        port=int(args.admin_port),
+                        expected_sha256=args.sha256,
+                        reboot=not bool(args.no_reboot),
+                        wait=not bool(args.no_wait),
+                        dry_run=bool(args.dry_run),
+                        allow_downgrade=bool(args.allow_downgrade),
+                        wait_timeout=float(args.wait_timeout),
+                    )
             except (admin_mod.AdminError, OSError, ValueError) as exc:
-                if len(args.targets) == 1:
+                if len(flash_targets) == 1:
                     return _command_error(args, 2, str(exc))
                 code = 2
                 payload = {
                     "schema_version": 1,
                     "action": "flash",
-                    "target": str(raw_target),
+                    "target": raw_target,
                     "status": "error",
                     "error": str(exc),
                 }
@@ -1136,7 +1541,7 @@ def main(argv: list[str] | None = None) -> int:
             if code != 0 and not args.continue_on_error:
                 break
         if args.json:
-            if len(args.targets) == 1:
+            if len(flash_targets) == 1:
                 _out(_json(results[0]))
             else:
                 _out(
@@ -1152,6 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
         return worst
     if command == "admin":
         from yoke import admin as admin_mod
+        from yoke import admin_auth
 
         admin_sub = str(args.admin_command)
         try:
@@ -1172,6 +1578,12 @@ def main(argv: list[str] | None = None) -> int:
                     mode=str(args.mode),
                     rauc_bin=str(args.rauc),
                     systemctl=str(args.systemctl),
+                    signed_firmware_policy=str(args.signed_firmware_policy),
+                    release_channel_url=args.release_url,
+                    auth_file=args.auth_file,
+                    min_version_file=args.min_version_file,
+                    local_ca_file=args.local_ca,
+                    firmware_cooldown_seconds=float(args.firmware_cooldown),
                 )
                 return admin_mod.run_admin_server(cfg, emit_err=_err)
             if admin_sub == "status":
@@ -1184,18 +1596,65 @@ def main(argv: list[str] | None = None) -> int:
                     _out(admin_mod.format_admin_status_text(payload))
                 return 0
             if admin_sub == "reboot":
-                psk, warn = _resolve_admin_client_psk(args)
+                psk, passphrase, warn = _resolve_admin_credentials(
+                    args, allow_keyless=True
+                )
                 if warn is not None:
                     _err(warn)
                 code, payload = admin_mod.http_reboot(
-                    str(args.target), psk=psk, port=int(args.admin_port)
+                    str(args.target),
+                    psk=psk,
+                    passphrase=passphrase,
+                    port=int(args.admin_port),
                 )
                 if args.json:
                     _out(_json(payload))
                 else:
                     _out(f"reboot {payload.get('target', args.target)}: pending-reboot")
                 return code
-        except (admin_mod.AdminError, OSError, ValueError) as exc:
+            if admin_sub == "set-password":
+                pw = args.passphrase
+                if pw is None:
+                    pw = getpass.getpass("New household passphrase (min 8 chars): ")
+                    confirm = getpass.getpass("Confirm household passphrase: ")
+                    if pw != confirm:
+                        return _command_error(args, 2, "passphrases do not match")
+                store = admin_auth.AdminAuthStore(args.auth_file, boot_id="local-cli")
+                store.set_password(pw)
+                _out(f"updated household passphrase store at {args.auth_file}")
+                return 0
+            if admin_sub == "unlock":
+                until = admin_auth.write_presence_unlock(
+                    args.presence_file, int(args.seconds), now=time.time()
+                )
+                _out(
+                    f"physical-presence unlock active for {args.seconds}s "
+                    f"(until {until}, file={args.presence_file})"
+                )
+                return 0
+            if admin_sub == "pull":
+                psk, passphrase, warn = _resolve_admin_credentials(
+                    args, allow_keyless=not bool(args.allow_downgrade)
+                )
+                if warn is not None:
+                    _err(warn)
+                code, payload = admin_mod.http_pull_firmware(
+                    str(args.target),
+                    psk=psk,
+                    passphrase=passphrase,
+                    port=int(args.admin_port),
+                    reboot=not bool(args.no_reboot),
+                    wait=not bool(args.no_wait),
+                    dry_run=bool(args.dry_run),
+                    allow_downgrade=bool(args.allow_downgrade),
+                    wait_timeout=float(args.wait_timeout),
+                )
+                if args.json:
+                    _out(_json(payload))
+                else:
+                    _out(admin_mod.format_flash_text(payload))
+                return code
+        except (admin_mod.AdminError, admin_auth.AuthError, OSError, ValueError) as exc:
             return _command_error(args, 2, str(exc))
         return 2
     if command == "simulate":

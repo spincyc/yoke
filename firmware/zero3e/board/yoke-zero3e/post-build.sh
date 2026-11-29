@@ -16,6 +16,7 @@ rm -f "$TARGET_DIR"/etc/ssh/ssh_host_*
 
 # Ensure helper scripts are executable and on default non-interactive SSH PATH (/usr/bin).
 chmod 0755 \
+	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-clock-floor" \
 	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-init-data" \
 	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-mark-good" \
 	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-provision" \
@@ -76,6 +77,7 @@ for u in yoke-data-init.service var-lib-yoke.mount; do
 done
 
 enable_unit_in network-online.target systemd-networkd-wait-online.service
+enable_unit_in timers.target yoke-clock-floor.timer
 
 for u in \
 	sshd.service \

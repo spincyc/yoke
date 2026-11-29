@@ -1601,3 +1601,35 @@ def test_hub_discovery_agent_bind_and_replug_after_empty(tmp_path: Path) -> None
 
     driver.unbind()
     assert fake.commands("unbind") == [("usbip", "unbind", "-b", "1-1.2")]
+
+
+def test_usbip_bind_driver_auto_host_resolves_dynamically(tmp_path: Path) -> None:
+    resolved_ip = ["10.0.5.246"]
+    driver = UsbipBindDriver(
+        UsbipTranscript(),
+        host="auto",
+        port=3240,
+        busids=["1-1"],
+        admission=NftablesAdmission(
+            port=3240,
+            request_path=tmp_path / "req.json",
+            status_path=tmp_path / "status.json",
+        ),
+        host_resolver=lambda: resolved_ip[0],
+    )
+    assert driver.describe() == {
+        "host": "10.0.5.246",
+        "port": 3240,
+        "busids": ["1-1"],
+    }
+    # Simulating a DHCP lease change updates describe() immediately
+    resolved_ip[0] = "10.0.5.250"
+    assert driver.describe() == {
+        "host": "10.0.5.250",
+        "port": 3240,
+        "busids": ["1-1"],
+    }
+    # Loopback / invalid resolved address fails closed
+    resolved_ip[0] = "127.0.0.1"
+    with pytest.raises(DriverError, match="invalid IPv4"):
+        driver.describe()

@@ -1,0 +1,8 @@
+[Unit]
+Description=Persist Yoke monotonic clock floor for RTC-less boots
+Requires=data.mount yoke-data-init.service
+After=data.mount yoke-data-init.service time-sync.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/yoke-zero3e-clock-floor save

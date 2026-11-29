@@ -1,0 +1,5 @@
+[Service]
+Name=%H
+Type=_yoke._tcp
+Port=9755
+TxtText=api=v1

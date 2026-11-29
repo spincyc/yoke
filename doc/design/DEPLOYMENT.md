@@ -128,16 +128,18 @@ pairing state.
 
 ## First commissioning and state recovery
 
-After provisioning the config/key and state directory, run once in the
-foreground as the service account:
+After provisioning the config/key and state directory, run once as the service
+account:
 
 ```
-sudo -u yoke /opt/yoke/current/venv/bin/python -m yoke.cli agent --commission \
+sudo -u yoke /opt/yoke/current/venv/bin/python -m yoke.cli agent --commission-only \
     --config /etc/yoke/agent.toml
 ```
 
-Confirm the startup announce, then stop it and start the service. Commission
-only with a synchronized clock: a fresh identity's first sequence floor
+`--commission-only` creates the missing durable state file cleanly under the
+state lock and exits immediately without opening sockets (ADR 0036). You may
+also use `--commission` in the foreground to commission and immediately run the
+agent. Commission only with a synchronized clock: a fresh identity's first sequence floor
 comes from the wall clock, while later restarts are anchored to durable
 state and can advance at most 60 s from the clock (ADR 0023). The
 commissioning option permits an absent state file to be created through
@@ -212,8 +214,8 @@ from the distribution on the device-side box. Then, from the checkout:
 
 ```
 sudo packaging/zero3e/install.sh device --node-id usb-dev \
-    --host 10.20.30.2 --busid 1-1          # this box's control-VLAN IPv4
-sudo packaging/zero3e/install.sh computer  # on the computer-side box
+    --host auto --busid 1-1 --with-admin      # DHCP-resilient host + LAN admin daemon
+sudo packaging/zero3e/install.sh computer --with-admin
 ```
 
 The installer creates the `yoke` account and directories, installs the

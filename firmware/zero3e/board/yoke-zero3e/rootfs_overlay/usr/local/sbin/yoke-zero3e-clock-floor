@@ -1,0 +1,51 @@
+#!/bin/sh
+# Persist a monotonic Unix-epoch clock floor on /data for RTC-less ZERO 3E boxes (ADR 0036).
+# Usage: yoke-zero3e-clock-floor [save|restore]
+set -eu
+
+ROOT="${YOKE_INIT_ROOT:-}"
+FLOOR_FILE="${YOKE_CLOCK_FLOOR_FILE:-$ROOT/data/etc/yoke/clock-floor}"
+MIN_SANE_EPOCH=1700000000
+
+cmd="${1:-save}"
+now="$(date -u +%s)"
+
+case "$cmd" in
+save)
+	if [ "$now" -lt "$MIN_SANE_EPOCH" ]; then
+		exit 0
+	fi
+	prev=0
+	if [ -r "$FLOOR_FILE" ]; then
+		raw="$(tr -d ' \t\r\n' <"$FLOOR_FILE")"
+		case "$raw" in
+		'' | *[!0-9]*) prev=0 ;;
+		*) prev="$raw" ;;
+		esac
+	fi
+	if [ "$now" -gt "$prev" ]; then
+		mkdir -p "$(dirname -- "$FLOOR_FILE")"
+		printf '%s\n' "$now" >"${FLOOR_FILE}.tmp"
+		chmod 0644 "${FLOOR_FILE}.tmp"
+		mv -f "${FLOOR_FILE}.tmp" "$FLOOR_FILE"
+	fi
+	;;
+restore)
+	if [ ! -r "$FLOOR_FILE" ]; then
+		exit 0
+	fi
+	raw="$(tr -d ' \t\r\n' <"$FLOOR_FILE")"
+	case "$raw" in
+	'' | *[!0-9]*) exit 0 ;;
+	esac
+	if [ "$raw" -ge "$MIN_SANE_EPOCH" ] && [ "$now" -lt "$raw" ]; then
+		if [ -z "$ROOT" ]; then
+			date -u -s "@$raw" >/dev/null 2>&1 || true
+		fi
+	fi
+	;;
+*)
+	echo "usage: $0 [save|restore]" >&2
+	exit 2
+	;;
+esac

@@ -669,6 +669,48 @@ async def _run_agent_locked(cfg: AgentConfig, notifier: SystemdNotifier) -> None
         await close_task
 
 
+def commission_state(
+    cfg: AgentConfig,
+    *,
+    wall_clock: Callable[[], float] = time.time,
+    monotonic: Callable[[], float] = time.monotonic,
+    save_state: SaveStateFn = statefile.save,
+) -> str:
+    """Create missing commissioned state cleanly and exit without opening sockets.
+
+    Holds the state lease so it refuses while the agent runs. Existing valid
+    state is preserved unchanged; corrupt or non-regular state raises
+    :class:`~yoke.statefile.StateError` rather than being overwritten (ADR 0036).
+    """
+    with statefile.lock(cfg.state_file):
+        if cfg.state_file.exists() or cfg.state_file.is_symlink():
+            existing = statefile.load(cfg.state_file, allow_missing=False)
+            return (
+                f"state already commissioned at {cfg.state_file} "
+                f"(seq={existing.seq}); unchanged"
+            )
+        build_driver(cfg)
+        mono_now = monotonic()
+        node = Node(
+            cfg.node,
+            state=PersistedState(),
+            now=mono_now,
+            wall_time=wall_clock(),
+            media=None,
+            seed=_stable_seed(cfg.node.node_id),
+        )
+        persisted: PersistedState | None = None
+        for effect in node.start(mono_now):
+            if isinstance(effect, Persist):
+                save_state(cfg.state_file, effect.state)
+                persisted = effect.state
+        if persisted is None:
+            raise StateError(
+                f"{cfg.state_file}: startup produced no durable state reservation"
+            )
+    return f"commissioned {cfg.state_file} (seq={persisted.seq})"
+
+
 def rebase_sequence(
     cfg: AgentConfig,
     *,

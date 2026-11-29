@@ -1,38 +1,167 @@
 #!/bin/sh
-# Initialize persistent /data directories and SSH keys on first boot.
+# Initialize persistent /data directories, unique MAC-derived hostname,
+# monotonic clock floor, SSH keys, and optional headless SD-card setup (ADR 0036).
 set -eu
 
+ROOT="${YOKE_INIT_ROOT:-}"
+NET_SYSFS="${YOKE_NET_SYSFS:-/sys/class/net}"
+BOOT_SETUP_DIR="${YOKE_BOOT_DIR:-}"
+PYTHON_BIN="${YOKE_PYTHON:-/opt/yoke/current/venv/bin/python}"
+PROVISION_BIN="${YOKE_PROVISION_BIN:-/usr/local/sbin/yoke-zero3e-provision}"
+CLOCK_FLOOR_BIN="${YOKE_CLOCK_FLOOR_BIN:-/usr/local/sbin/yoke-zero3e-clock-floor}"
+
 # Ensure /data root is traversable by non-root yoke user (genimage mktemp defaults to 0700).
-chmod 0755 /data
+mkdir -p "$ROOT/data"
+chmod 0755 "$ROOT/data"
 
-mkdir -p /data/etc/yoke /data/etc/udev /data/var/lib/yoke /data/ssh /data/rauc
-mkdir -p /var/lib/yoke /var/empty
+mkdir -p "$ROOT/data/etc/yoke" "$ROOT/data/etc/udev" "$ROOT/data/var/lib/yoke" "$ROOT/data/ssh" "$ROOT/data/rauc"
+mkdir -p "$ROOT/var/lib/yoke" "$ROOT/var/empty"
 
-chmod 0755 /data/etc /data/etc/yoke /data/etc/udev /data/var /data/var/lib /data/rauc /var/empty
-chown yoke:yoke /data/var/lib/yoke
-chmod 0700 /data/var/lib/yoke
+chmod 0755 "$ROOT/data/etc" "$ROOT/data/etc/yoke" "$ROOT/data/etc/udev" \
+	"$ROOT/data/var" "$ROOT/data/var/lib" "$ROOT/data/rauc" "$ROOT/var/empty"
+if [ -z "$ROOT" ]; then
+	chown yoke:yoke /data/var/lib/yoke
+fi
+chmod 0700 "$ROOT/data/var/lib/yoke"
 
-chown root:root /data/ssh
-chmod 0700 /data/ssh
-if [ ! -f /data/ssh/ssh_host_ed25519_key ]; then
+# Restore monotonic clock floor early on RTC-less boots so TLS/RAUC/YWP clocks never regress.
+if [ -x "$CLOCK_FLOOR_BIN" ]; then
+	YOKE_INIT_ROOT="$ROOT" "$CLOCK_FLOOR_BIN" restore || true
+fi
+
+if [ -z "$ROOT" ]; then
+	chown root:root /data/ssh
+fi
+chmod 0700 "$ROOT/data/ssh"
+if [ -z "$ROOT" ] && [ ! -f /data/ssh/ssh_host_ed25519_key ]; then
 	/usr/bin/ssh-keygen -t ed25519 -N '' -f /data/ssh/ssh_host_ed25519_key
 fi
-chown root:root /data/ssh/ssh_host_ed25519_key
-chmod 0600 /data/ssh/ssh_host_ed25519_key
-
-if [ ! -f /data/ssh/authorized_keys ] && [ -f /usr/share/yoke-zero3e/initial-authorized-keys ]; then
-	cp /usr/share/yoke-zero3e/initial-authorized-keys /data/ssh/authorized_keys
-fi
-if [ -f /data/ssh/authorized_keys ]; then
-	chown root:root /data/ssh/authorized_keys
-	chmod 0600 /data/ssh/authorized_keys
+if [ -f "$ROOT/data/ssh/ssh_host_ed25519_key" ]; then
+	if [ -z "$ROOT" ]; then
+		chown root:root /data/ssh/ssh_host_ed25519_key
+	fi
+	chmod 0600 "$ROOT/data/ssh/ssh_host_ed25519_key"
 fi
 
-if [ ! -f /data/etc/udev/70-yoke-usbip-bind.rules ]; then
-	printf '# Managed by yoke-zero3e-provision (device role)\n' >/data/etc/udev/70-yoke-usbip-bind.rules
-	chmod 0644 /data/etc/udev/70-yoke-usbip-bind.rules
+if [ ! -f "$ROOT/data/ssh/authorized_keys" ] && [ -f "$ROOT/usr/share/yoke-zero3e/initial-authorized-keys" ]; then
+	cp "$ROOT/usr/share/yoke-zero3e/initial-authorized-keys" "$ROOT/data/ssh/authorized_keys"
+fi
+if [ -f "$ROOT/data/ssh/authorized_keys" ]; then
+	if [ -z "$ROOT" ]; then
+		chown root:root /data/ssh/authorized_keys
+	fi
+	chmod 0600 "$ROOT/data/ssh/authorized_keys"
 fi
 
-if [ -s /data/etc/hostname ]; then
+if [ ! -f "$ROOT/data/etc/udev/70-yoke-usbip-bind.rules" ]; then
+	printf '# Managed by yoke-zero3e-provision (device role)\n' >"$ROOT/data/etc/udev/70-yoke-usbip-bind.rules"
+	chmod 0644 "$ROOT/data/etc/udev/70-yoke-usbip-bind.rules"
+fi
+
+# Derive a collision-free unique hostname (yoke-<last4-mac>) on first boot (ADR 0036).
+if [ ! -s "$ROOT/data/etc/hostname" ]; then
+	mac_suffix=""
+	for iface_dir in "$NET_SYSFS/eth0" "$NET_SYSFS"/end* "$NET_SYSFS"/en* "$NET_SYSFS"/*; do
+		[ -r "$iface_dir/address" ] || continue
+		base="$(basename -- "$iface_dir")"
+		[ "$base" != "lo" ] || continue
+		raw_mac="$(tr -d ':\r\n ' <"$iface_dir/address" | tr 'A-F' 'a-f')"
+		case "$raw_mac" in
+		000000000000 | '') continue ;;
+		esac
+		if [ "${#raw_mac}" -ge 4 ]; then
+			mac_suffix="$(printf '%s' "$raw_mac" | sed 's/.*\(....\)$/\1/')"
+			break
+		fi
+	done
+	if [ -n "$mac_suffix" ]; then
+		printf 'yoke-%s\n' "$mac_suffix" >"$ROOT/data/etc/hostname"
+	else
+		printf 'yoke-zero3e\n' >"$ROOT/data/etc/hostname"
+	fi
+	chmod 0644 "$ROOT/data/etc/hostname"
+fi
+
+if [ -z "$ROOT" ] && [ -s /data/etc/hostname ]; then
 	hostname -F /data/etc/hostname || true
+fi
+
+# Optional headless first-boot pre-configuration via /boot/yoke-setup.toml (ADR 0036).
+if [ ! -f "$ROOT/data/etc/yoke/agent.toml" ]; then
+	mounted_boot=""
+	setup_file=""
+	if [ -n "$BOOT_SETUP_DIR" ] && [ -r "$BOOT_SETUP_DIR/yoke-setup.toml" ]; then
+		setup_file="$BOOT_SETUP_DIR/yoke-setup.toml"
+	elif [ -z "$ROOT" ] && [ -b /dev/disk/by-partlabel/yoke-boot ]; then
+		mounted_boot="$(mktemp -d /tmp/yoke-boot.XXXXXX)"
+		if mount -o ro /dev/disk/by-partlabel/yoke-boot "$mounted_boot" 2>/dev/null; then
+			if [ -r "$mounted_boot/yoke-setup.toml" ]; then
+				setup_file="$mounted_boot/yoke-setup.toml"
+			fi
+		else
+			rmdir "$mounted_boot" 2>/dev/null || true
+			mounted_boot=""
+		fi
+	fi
+
+	if [ -n "$setup_file" ] && [ -x "$PYTHON_BIN" ] && [ -x "$PROVISION_BIN" ]; then
+		"$PYTHON_BIN" - "$setup_file" "$PROVISION_BIN" "$ROOT" <<'PY' || true
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+setup_path, prov_bin, root = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+data = tomllib.loads(setup_path.read_text(encoding="utf-8"))
+role = data.get("role")
+node_id = data.get("node_id")
+if role not in ("computer", "device") or not isinstance(node_id, str) or not node_id:
+    sys.exit(0)
+
+env = dict(os.environ)
+if root:
+    env["YOKE_PROVISION_ROOT"] = root
+
+hostname = data.get("hostname")
+if isinstance(hostname, str) and hostname.strip():
+    subprocess.run([prov_bin, "hostname", hostname.strip()], env=env, check=False)
+
+argv = [prov_bin, role, "--node-id", node_id]
+name = data.get("name")
+if isinstance(name, str) and name.strip():
+    argv.extend(["--name", name.strip()])
+iface = data.get("interface")
+if isinstance(iface, str) and iface.strip():
+    argv.extend(["--interface", iface.strip()])
+if role == "device":
+    host = data.get("host", "auto")
+    argv.extend(["--host", str(host)])
+    busids = data.get("busids")
+    if isinstance(busids, list) and busids:
+        for b in busids:
+            argv.extend(["--busid", str(b)])
+    else:
+        argv.extend(["--busid", "auto"])
+psk = data.get("psk")
+if isinstance(psk, str) and psk.strip():
+    argv.extend(["--psk", psk.strip()])
+subprocess.run(argv, env=env, check=False)
+
+passphrase = data.get("passphrase")
+if isinstance(passphrase, str) and len(passphrase) >= 8:
+    auth_file = Path(root + "/data/etc/yoke/admin-auth.json") if root else Path("/data/etc/yoke/admin-auth.json")
+    subprocess.run(
+        [sys.executable, "-m", "yoke.cli", "admin", "set-password",
+         "--auth-file", str(auth_file), "--passphrase", passphrase],
+        env=env,
+        check=False,
+    )
+PY
+	fi
+
+	if [ -n "$mounted_boot" ]; then
+		umount "$mounted_boot" 2>/dev/null || true
+		rmdir "$mounted_boot" 2>/dev/null || true
+	fi
 fi

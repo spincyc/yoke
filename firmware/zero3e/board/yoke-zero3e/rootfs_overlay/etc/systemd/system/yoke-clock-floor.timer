@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly monotonic clock-floor snapshot for RTC-less ZERO 3E boxes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+Unit=yoke-clock-floor.service
+
+[Install]
+WantedBy=timers.target

@@ -15,7 +15,10 @@ SCRATCH_ROOT="$REPO_ROOT/.scratch"
 BUILDROOT_DIR="${BUILDROOT_DIR:-$SCRATCH_ROOT/zero3e-br/buildroot-2026.02.3}"
 OUTPUT_DIR="${OUTPUT_DIR:-$SCRATCH_ROOT/zero3e-br/output}"
 DL_DIR="${DL_DIR:-$SCRATCH_ROOT/zero3e-br/dl}"
-KEY_DIR="${KEY_DIR:-$SCRATCH_ROOT/zero3e-keys}"
+LEGACY_KEY_DIR="$SCRATCH_ROOT/zero3e-keys"
+DEFAULT_KEY_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/yoke/zero3e-keys"
+KEY_DIR_EXPLICIT="${KEY_DIR:+1}"
+KEY_DIR="${KEY_DIR:-$DEFAULT_KEY_DIR}"
 
 MODE="all"
 SSH_KEYS="${YOKE_SSH_AUTHORIZED_KEYS:-}"
@@ -82,14 +85,25 @@ if [ -z "$VERSION" ]; then
 	VERSION="$(date -u +%Y.%m.%d)-${GIT_REV}"
 fi
 
-# Generate a local operator RAUC signing keypair in .scratch/zero3e-keys/ if not supplied.
+# Store local operator RAUC signing keypair persistently outside .scratch/ (ADR 0036)
+# so `wt tidy` never destroys the signing key for already-deployed appliances.
 if [ -z "${YOKE_RAUC_CERT:-}" ] || [ -z "${YOKE_RAUC_KEY:-}" ]; then
 	mkdir -p "$KEY_DIR"
 	chmod 0700 "$KEY_DIR"
 	YOKE_RAUC_CERT="$KEY_DIR/ca.cert.pem"
 	YOKE_RAUC_KEY="$KEY_DIR/ca.key.pem"
+	if [ -z "$KEY_DIR_EXPLICIT" ] \
+		&& [ ! -f "$YOKE_RAUC_KEY" ] \
+		&& [ -f "$LEGACY_KEY_DIR/ca.key.pem" ] \
+		&& [ -f "$LEGACY_KEY_DIR/ca.cert.pem" ]; then
+		echo "Migrating legacy RAUC signing keypair from $LEGACY_KEY_DIR to $KEY_DIR..."
+		cp "$LEGACY_KEY_DIR/ca.key.pem" "$YOKE_RAUC_KEY"
+		cp "$LEGACY_KEY_DIR/ca.cert.pem" "$YOKE_RAUC_CERT"
+		chmod 0600 "$YOKE_RAUC_KEY"
+		chmod 0644 "$YOKE_RAUC_CERT"
+	fi
 	if [ ! -f "$YOKE_RAUC_CERT" ] || [ ! -f "$YOKE_RAUC_KEY" ]; then
-		echo "Generating local RAUC signing keypair in $KEY_DIR (keep private, never commit)..."
+		echo "Generating persistent RAUC signing keypair in $KEY_DIR (keep private, never commit)..."
 		openssl req -x509 -newkey rsa:4096 -nodes \
 			-keyout "$YOKE_RAUC_KEY" \
 			-out "$YOKE_RAUC_CERT" \

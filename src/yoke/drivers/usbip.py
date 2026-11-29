@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import socket
 import stat
 import tempfile
 import time
@@ -957,6 +958,30 @@ class UsbipAdmission(Protocol):
     def status(self) -> tuple[NodeState | None, str]: ...
 
 
+def detect_local_ipv4() -> str:
+    """Resolve this host's primary non-loopback IPv4 address for ``host = "auto"``."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # RFC 5737 TEST-NET-1: UDP connect picks egress route without sending bytes.
+        sock.connect(("192.0.2.1", 9))
+        candidate = str(sock.getsockname()[0])
+    except OSError:
+        candidate = ""
+    finally:
+        sock.close()
+    if candidate:
+        try:
+            return _admissible_ipv4(candidate)
+        except ValueError:
+            pass
+    try:
+        return _admissible_ipv4(socket.gethostbyname(socket.gethostname()))
+    except (OSError, ValueError) as exc:
+        raise DriverError(
+            "usbip driver.host='auto': cannot detect a non-loopback IPv4 address"
+        ) from exc
+
+
 class UsbipBindDriver:
     """Prove export readiness for explicitly configured devices.
 
@@ -967,7 +992,8 @@ class UsbipBindDriver:
     With ``bindings="external"`` binding belongs to root provisioning (udev
     and ``yoke-usbip-bind@.service``) and this driver never runs ``usbip
     bind``/``unbind`` (ADR 0024). ``admission`` restricts new data sessions to
-    the consumers the control plane admitted.
+    the consumers the control plane admitted. Passing ``host="auto"`` resolves
+    the host's primary non-loopback IPv4 dynamically on ``describe()`` (ADR 0036).
     """
 
     def __init__(
@@ -986,17 +1012,25 @@ class UsbipBindDriver:
         clock: Callable[[], float] = time.monotonic,
         daemon_probe_interval: float = DAEMON_PROBE_INTERVAL,
         daemon_retry_interval: float = DAEMON_RETRY_INTERVAL,
+        host_resolver: Callable[[], str] | None = None,
     ) -> None:
-        self._host, self._port, self._busids = _validate_media(
-            {"host": host, "port": port, "busids": list(busids)}
-        )
+        self._auto_host = isinstance(host, str) and host.strip().lower() == "auto"
+        self._host_resolver: Callable[[], str] = host_resolver or detect_local_ipv4
+        if self._auto_host:
+            self._host = "auto"
+            self._port = _port(port)
+            self._busids = _busids(list(busids))
+        else:
+            self._host, self._port, self._busids = _validate_media(
+                {"host": host, "port": port, "busids": list(busids)}
+            )
         self._usbipd_port = (
             _port(usbipd_port) if usbipd_port is not None else self._port
         )
         if bindings not in ("agent", "external"):
             raise DriverError(f"usbip bindings must be agent or external: {bindings!r}")
         self._admission: UsbipAdmission = admission or NoAdmission()
-        if self._admission.enforcing:
+        if self._admission.enforcing and not self._auto_host:
             try:
                 ipaddress.IPv4Address(self._host)
             except ValueError as exc:
@@ -1242,4 +1276,13 @@ class UsbipBindDriver:
             return DriverStatus(NodeState.ERROR, str(exc))
 
     def describe(self) -> Body | None:
-        return {"host": self._host, "port": self._port, "busids": list(self._busids)}
+        host = self._host
+        if self._auto_host:
+            resolved = self._host_resolver()
+            try:
+                host = _admissible_ipv4(resolved)
+            except ValueError as exc:
+                raise DriverError(
+                    f"usbip driver.host='auto': resolved invalid IPv4 {resolved!r}"
+                ) from exc
+        return {"host": host, "port": self._port, "busids": list(self._busids)}

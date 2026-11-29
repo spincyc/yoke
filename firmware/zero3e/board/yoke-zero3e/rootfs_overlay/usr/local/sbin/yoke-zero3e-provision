@@ -143,11 +143,35 @@ if [ -n "$psk" ]; then
 fi
 
 if [ "$cmd" = device ]; then
-	valid_ipv4 "$host" || fail "--host must be an IPv4 address"
-	[ -n "$busids" ] || fail "at least one --busid is required (see usbip list -l)"
+	[ -n "$host" ] || host="auto"
+	if [ "$host" != "auto" ]; then
+		valid_ipv4 "$host" || fail "--host must be 'auto' or an IPv4 address"
+	fi
+	[ -n "$busids" ] || fail "at least one --busid is required (pass --busid auto or see usbip list -l)"
+	resolved_busids=""
 	for b in $busids; do
-		matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*$' && [ ${#b} -le 31 ] || fail "invalid --busid: $b"
+		if [ "$b" = "auto" ]; then
+			found_usb=""
+			for dev in /sys/bus/usb/devices/*; do
+				[ -d "$dev" ] || continue
+				bn="$(basename -- "$dev")"
+				matches "$bn" '^[0-9]+-[0-9]+(\.[0-9]+)*$' || continue
+				[ -r "$dev/idVendor" ] || continue
+				cls="$(cat "$dev/bDeviceClass" 2>/dev/null || true)"
+				[ "$cls" != "09" ] || continue
+				found_usb="$found_usb $bn"
+			done
+			if [ -n "$found_usb" ]; then
+				resolved_busids="$resolved_busids $found_usb"
+			else
+				resolved_busids="$resolved_busids 1-1"
+			fi
+		else
+			matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*$' && [ ${#b} -le 31 ] || fail "invalid --busid: $b"
+			resolved_busids="$resolved_busids $b"
+		fi
 	done
+	busids="$resolved_busids"
 elif [ -n "$busids" ]; then
 	for b in $busids; do
 		matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*$' && [ ${#b} -le 31 ] || fail "invalid --busid: $b"
@@ -193,7 +217,7 @@ computer)
 	} >"$ROOT/data/etc/yoke/agent.toml.tmp"
 	;;
 device)
-	device_iface="${iface:-$host}"
+	device_iface="${iface:-0.0.0.0}"
 	rules=""
 	list=""
 	for b in $busids; do
@@ -254,16 +278,8 @@ if [ ! -f /data/etc/yoke/psk ]; then
 fi
 
 if [ ! -f /var/lib/yoke/state.json ]; then
-	su -s /bin/sh yoke -c '/opt/yoke/current/venv/bin/python -m yoke.cli agent --commission --config /etc/yoke/agent.toml' &
-	comm_pid=$!
-	tries=30
-	while [ "$tries" -gt 0 ] && [ ! -f /var/lib/yoke/state.json ]; do
-		sleep 0.5
-		tries=$((tries - 1))
-	done
-	kill -TERM "$comm_pid" 2>/dev/null || true
-	wait "$comm_pid" 2>/dev/null || true
-	[ -f /var/lib/yoke/state.json ] || fail "failed to commission /var/lib/yoke/state.json"
+	su -s /bin/sh yoke -c '/opt/yoke/current/venv/bin/python -m yoke.cli agent --commission-only --config /etc/yoke/agent.toml' \
+		|| fail "failed to commission /var/lib/yoke/state.json"
 fi
 
 if [ "$cmd" = computer ]; then

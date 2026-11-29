@@ -11,4 +11,4 @@ IPv6AcceptRA=yes
 ClientIdentifier=mac
 UseDNS=yes
 UseNTP=yes
-UseHostname=yes
+UseHostname=no

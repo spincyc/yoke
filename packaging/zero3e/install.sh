@@ -8,10 +8,10 @@
 # firewall; it prints the remaining commands. Existing /etc/yoke/agent.toml
 # is never overwritten.
 #
-#   install.sh device --node-id ID --host IPV4 --busid BUSID [--busid ...]
-#              [--port 3240] [--root DIR]
-#   install.sh computer [--native-worker PATH] [--root DIR]
-#   install.sh vhci-lab [--root DIR]
+#   install.sh device --node-id ID --host IPV4|auto --busid BUSID [--busid ...]
+#              [--port 3240] [--with-admin] [--root DIR]
+#   install.sh computer [--native-worker PATH] [--with-admin] [--root DIR]
+#   install.sh vhci-lab [--with-admin] [--root DIR]
 #
 # --root DIR stages files below DIR without creating accounts, changing
 # ownership or calling systemctl/udevadm (used by the offline tests).
@@ -50,6 +50,7 @@ node_id=""
 host=""
 port=3240
 busids=""
+with_admin=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--root | --node-id | --host | --port | --busid | --native-worker)
@@ -63,6 +64,10 @@ while [ $# -gt 0 ]; do
 		--busid) busids="$busids $2" ;;
 		esac
 		shift 2
+		;;
+	--with-admin)
+		with_admin=1
+		shift
 		;;
 	-h | --help) usage ;;
 	*) fail "unknown argument: $1" ;;
@@ -82,9 +87,11 @@ matches "$port" '^[0-9]{1,5}$' && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] ||
 if [ "$role" = device ]; then
 	matches "$node_id" '^[a-z0-9][a-z0-9-]{0,31}$' ||
 		fail "--node-id must match [a-z0-9][a-z0-9-]{0,31}"
-	matches "$host" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' &&
-		printf '%s\n' "$host" | awk -F. '{ exit !($1 <= 255 && $2 <= 255 && $3 <= 255 && $4 <= 255) }' ||
-		fail "--host must be this box's IPv4 address on the control VLAN"
+	if [ "$host" != "auto" ]; then
+		matches "$host" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' &&
+			printf '%s\n' "$host" | awk -F. '{ exit !($1 <= 255 && $2 <= 255 && $3 <= 255 && $4 <= 255) }' ||
+			fail "--host must be 'auto' or this box's IPv4 address on the control VLAN"
+	fi
 	[ -n "$busids" ] || fail "at least one --busid is required (see usbip list -l)"
 	for busid in $busids; do
 		matches "$busid" '^[0-9]+-[0-9]+(\.[0-9]+)*$' && [ ${#busid} -le 31 ] ||
@@ -119,6 +126,9 @@ install -d -m 0700 "$root/var/lib/yoke"
 units=/etc/systemd/system
 put "$repo/examples/yoked.service" "$units/yoked.service" 0644
 put "$repo/examples/yoke-update-recover.service" "$units/yoke-update-recover.service" 0644
+if [ "$with_admin" -eq 1 ]; then
+	put "$repo/examples/yoke-admin.service" "$units/yoke-admin.service" 0644
+fi
 
 case "$role" in
 device)

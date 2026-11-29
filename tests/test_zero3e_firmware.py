@@ -31,6 +31,7 @@ SBIN = OVERLAY / "usr" / "local" / "sbin"
 SH_SCRIPTS = (
     BOARD / "post-build.sh",
     BOARD / "post-image.sh",
+    SBIN / "yoke-zero3e-clock-floor",
     SBIN / "yoke-zero3e-init-data",
     SBIN / "yoke-zero3e-mark-good",
     SBIN / "yoke-zero3e-provision",
@@ -486,7 +487,7 @@ def test_provision_device_honors_name_interface_and_hub_udev_rules(
         ) in rules
 
 
-def test_provision_device_defaults_interface_to_host_and_computer_clears_device(
+def test_provision_device_defaults_interface_to_wildcard_and_computer_clears_device(
     tmp_path: Path,
 ) -> None:
     res = _run_provision(
@@ -504,7 +505,7 @@ def test_provision_device_defaults_interface_to_host_and_computer_clears_device(
         (tmp_path / "data/etc/yoke/agent.toml").read_text(encoding="utf-8")
     )
     assert data["name"] == "eligius-usb"
-    assert data["interface"] == "10.0.7.31"
+    assert data["interface"] == "0.0.0.0"
 
     # Simulate a runtime rule left by coldplug, then switch role to computer.
     run_rule = tmp_path / "run/udev/rules.d/70-yoke-usbip-bind.rules"
@@ -532,6 +533,116 @@ def test_provision_device_defaults_interface_to_host_and_computer_clears_device(
     assert comp_data["name"] == "Desk Computer"
     assert comp_data["interface"] == "0.0.0.0"
     assert comp_data["driver"] == {"type": "usb-gadget", "udc": "fcc00000.usb"}
+
+
+def test_provision_supports_auto_host_busid_and_commission_only(tmp_path: Path) -> None:
+    res = _run_provision(
+        tmp_path,
+        "device",
+        "--node-id",
+        "auto-usb",
+        "--host",
+        "auto",
+        "--busid",
+        "auto",
+    )
+    assert res.returncode == 0, res.stderr
+    data = tomllib.loads(
+        (tmp_path / "data/etc/yoke/agent.toml").read_text(encoding="utf-8")
+    )
+    assert data["interface"] == "0.0.0.0"
+    assert data["driver"]["host"] == "auto"
+    assert isinstance(data["driver"]["busids"], list)
+    assert len(data["driver"]["busids"]) >= 1
+    provision_text = (SBIN / "yoke-zero3e-provision").read_text(encoding="utf-8")
+    assert "--commission-only" in provision_text
+
+
+def test_adr0036_mdns_hostname_clock_floor_and_persistent_keys(tmp_path: Path) -> None:
+    # 1. Disable DHCP hostname overwrite + advertise _yoke._tcp via DNS-SD
+    net_cfg = (OVERLAY / "etc/systemd/network/10-eth0.network").read_text(
+        encoding="utf-8"
+    )
+    assert "MulticastDNS=yes" in net_cfg
+    assert "UseHostname=no" in net_cfg
+    dnssd_yoke = (OVERLAY / "etc/systemd/dnssd/yoke-admin.dnssd").read_text(
+        encoding="utf-8"
+    )
+    assert "Type=_yoke._tcp" in dnssd_yoke
+    assert "Port=9755" in dnssd_yoke
+    dnssd_http = (OVERLAY / "etc/systemd/dnssd/yoke-http.dnssd").read_text(
+        encoding="utf-8"
+    )
+    assert "Type=_http._tcp" in dnssd_http
+
+    # 2. Persistent signing key dir defaults outside .scratch/
+    build_sh = (FW / "build.sh").read_text(encoding="utf-8")
+    assert "XDG_DATA_HOME" in build_sh
+    assert "yoke/zero3e-keys" in build_sh
+
+    # 3. Post-build enables clock-floor timer
+    post_build = (BOARD / "post-build.sh").read_text(encoding="utf-8")
+    assert "yoke-zero3e-clock-floor" in post_build
+    assert "yoke-clock-floor.timer" in post_build
+
+    # 4. Offline test of yoke-zero3e-init-data MAC-derived hostname + headless setup
+    stage = tmp_path / "root"
+    net_sysfs = tmp_path / "sys-net"
+    (net_sysfs / "eth0").mkdir(parents=True)
+    (net_sysfs / "eth0" / "address").write_text("02:42:ac:11:a3:f1\n", encoding="utf-8")
+    boot_dir = tmp_path / "boot"
+    boot_dir.mkdir()
+    (boot_dir / "yoke-setup.toml").write_text(
+        'role = "computer"\n'
+        'node_id = "sd-desk"\n'
+        'name = "SD Card Desk"\n'
+        f'psk = "{"b" * 64}"\n'
+        'passphrase = "my-household-pass"\n',
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "YOKE_INIT_ROOT": str(stage),
+        "YOKE_NET_SYSFS": str(net_sysfs),
+        "YOKE_BOOT_DIR": str(boot_dir),
+        "YOKE_PYTHON": sys.executable,
+        "YOKE_PROVISION_BIN": str(SBIN / "yoke-zero3e-provision"),
+        "YOKE_CLOCK_FLOOR_BIN": str(SBIN / "yoke-zero3e-clock-floor"),
+        "PYTHONPATH": str(ROOT / "src"),
+    }
+    res = subprocess.run(
+        ["sh", str(SBIN / "yoke-zero3e-init-data")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (stage / "data/etc/hostname").read_text(
+        encoding="utf-8"
+    ).strip() == "yoke-a3f1"
+    agent_cfg = tomllib.loads(
+        (stage / "data/etc/yoke/agent.toml").read_text(encoding="utf-8")
+    )
+    assert agent_cfg["node_id"] == "sd-desk"
+    assert agent_cfg["name"] == "SD Card Desk"
+    assert (stage / "data/etc/yoke/psk").read_text(encoding="utf-8").strip() == "b" * 64
+    assert (stage / "data/etc/yoke/admin-auth.json").is_file()
+
+    # 5. Clock floor save creates monotonic epoch file
+    floor_file = tmp_path / "clock-floor"
+    cf_res = subprocess.run(
+        ["sh", str(SBIN / "yoke-zero3e-clock-floor"), "save"],
+        env={**os.environ, "YOKE_CLOCK_FLOOR_FILE": str(floor_file)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert cf_res.returncode == 0, cf_res.stderr
+    saved = int(floor_file.read_text(encoding="utf-8").strip())
+    assert saved >= 1700000000
 
 
 @pytest.mark.parametrize(

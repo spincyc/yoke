@@ -253,6 +253,30 @@ def test_vhci_lab_writes_record_and_sysfs_access_together(tmp_path: Path) -> Non
     assert "chgrp yoke /sys%p/attach /sys%p/detach" in rules
 
 
+def test_computer_role_with_admin_and_device_auto_host(tmp_path: Path) -> None:
+    comp_stage = tmp_path / "comp"
+    res = install(comp_stage, "computer", "--with-admin")
+    assert res.returncode == 0, res.stderr
+    assert (comp_stage / UNITS / "yoke-admin.service").is_file()
+
+    dev_stage = tmp_path / "dev"
+    dev_res = install(
+        dev_stage,
+        "device",
+        "--node-id",
+        "usb-auto",
+        "--host",
+        "auto",
+        "--busid",
+        "1-1",
+        "--with-admin",
+    )
+    assert dev_res.returncode == 0, dev_res.stderr
+    assert (dev_stage / UNITS / "yoke-admin.service").is_file()
+    data = tomllib.loads((dev_stage / "etc/yoke/agent.toml").read_text())
+    assert data["driver"]["host"] == "auto"
+
+
 def test_staged_units_pass_systemd_analyze_verify(tmp_path: Path) -> None:
     analyze = shutil.which("systemd-analyze")
     if analyze is None:
