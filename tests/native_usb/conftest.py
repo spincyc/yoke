@@ -50,11 +50,13 @@ def build(
     sources: Iterable[Path],
     *,
     extra: Iterable[str] = (),
+    libs: Iterable[str] = (),
     sanitize: bool = True,
     std: str = "c11",
 ) -> Path:
     """Compile once per content hash into .scratch/native-tests."""
     files = [Path(s) for s in sources]
+    link_libs = ["-lpthread", *libs]
     flags = [
         f"-std={std}",
         "-O1",
@@ -70,13 +72,14 @@ def build(
         str(LZ4),
         *extra,
     ]
-    digest = hashlib.sha256(" ".join(flags).encode())
+    digest = hashlib.sha256(" ".join([*flags, "--", *link_libs]).encode())
     for path in files:
         digest.update(path.read_bytes())
     headers = [
         *INCLUDE.glob("*.h"),
         *(USB / "src").glob("*.h"),
         *(USB / "linux").glob("*.h"),
+        *(USB / "tlsd").glob("*.h"),
     ]
     for header in sorted(headers):
         digest.update(header.read_bytes())
@@ -85,7 +88,7 @@ def build(
     if target.exists():
         return target
     result = subprocess.run(
-        [compiler(), *flags, *(str(f) for f in files), "-o", str(target), "-lpthread"],
+        [compiler(), *flags, *(str(f) for f in files), "-o", str(target), *link_libs],
         capture_output=True,
         text=True,
         check=False,

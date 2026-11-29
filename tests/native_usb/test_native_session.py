@@ -25,7 +25,8 @@ def test_session_teardown_and_races() -> None:
         sources,
         std="gnu11",
         sanitize=False,
-        extra=("-Wl,--wrap=sendmsg", "-lssl", "-lcrypto"),
+        extra=("-Wl,--wrap=sendmsg",),
+        libs=("-lssl", "-lcrypto"),
     )
     result = subprocess.run(
         [str(binary)], capture_output=True, text=True, timeout=60, check=False

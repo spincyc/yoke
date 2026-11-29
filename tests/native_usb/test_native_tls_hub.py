@@ -287,7 +287,8 @@ def test_c_tls_and_hub_mux_unit_tests_pass() -> None:
             USB / "tlsd" / "hub_mux.c",
         ],
         std="gnu11",
-        extra=("-I", str(USB / "tlsd"), "-lssl", "-lcrypto"),
+        extra=("-I", str(USB / "tlsd")),
+        libs=("-lssl", "-lcrypto"),
     )
     res = subprocess.run(
         [str(binary)], capture_output=True, text=True, timeout=30, check=False
