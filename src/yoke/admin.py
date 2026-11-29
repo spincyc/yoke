@@ -1097,68 +1097,67 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 if dry_run:
                     stage_cmd.append("--dry-run")
                 stage_res = self._backend.runner.run(stage_cmd, timeout=300.0)
-                stage_json = _extract_json_object(stage_res.output)
-                if stage_res.returncode != 0:
-                    self._send_json(
-                        400,
-                        {
-                            "action": "release",
-                            "step": "stage",
-                            "exit_code": stage_res.returncode,
-                            "release": bundle.release,
-                            "sha256": bundle.sha256,
-                            "remote": stage_json,
-                            "error": (
-                                stage_json.get("error")
-                                if isinstance(stage_json, dict)
-                                and stage_json.get("error")
-                                else f"updater stage failed ({stage_res.returncode})"
-                            ),
-                        },
-                    )
-                    return
-                if dry_run:
-                    self._send_json(
-                        200,
-                        {
-                            "action": "release",
-                            "step": "stage",
-                            "dry_run": True,
-                            "exit_code": 0,
-                            "release": bundle.release,
-                            "sha256": bundle.sha256,
-                            "remote": stage_json,
-                            "remote_status": self._backend._updater_status(),
-                        },
-                    )
-                    return
-                act_res = self._backend.runner.run(
-                    [*updater_base, "activate", bundle.release], timeout=300.0
-                )
-                act_json = _extract_json_object(act_res.output)
-                status_code = (
-                    200
-                    if act_res.returncode == 0
-                    else (400 if act_res.returncode == 2 else 500)
-                )
-                act_payload: dict[str, Any] = {
-                    "action": "release",
-                    "step": "activate",
-                    "dry_run": False,
-                    "exit_code": act_res.returncode,
-                    "release": bundle.release,
-                    "sha256": bundle.sha256,
-                    "remote": act_json,
-                }
-                if act_res.returncode != 0 and act_json is None:
-                    act_payload["error"] = (
-                        f"updater activate failed ({act_res.returncode}): "
-                        f"{act_res.output[-512:].strip()}"
-                    )
-                self._send_json(status_code, act_payload)
             finally:
                 with contextlib.suppress(FileNotFoundError):
                     tmp_path.unlink()
+            stage_json = _extract_json_object(stage_res.output)
+            if stage_res.returncode != 0:
+                self._send_json(
+                    400,
+                    {
+                        "action": "release",
+                        "step": "stage",
+                        "exit_code": stage_res.returncode,
+                        "release": bundle.release,
+                        "sha256": bundle.sha256,
+                        "remote": stage_json,
+                        "error": (
+                            stage_json.get("error")
+                            if isinstance(stage_json, dict) and stage_json.get("error")
+                            else f"updater stage failed ({stage_res.returncode})"
+                        ),
+                    },
+                )
+                return
+            if dry_run:
+                self._send_json(
+                    200,
+                    {
+                        "action": "release",
+                        "step": "stage",
+                        "dry_run": True,
+                        "exit_code": 0,
+                        "release": bundle.release,
+                        "sha256": bundle.sha256,
+                        "remote": stage_json,
+                        "remote_status": self._backend._updater_status(),
+                    },
+                )
+                return
+            act_res = self._backend.runner.run(
+                [*updater_base, "activate", bundle.release], timeout=300.0
+            )
+            act_json = _extract_json_object(act_res.output)
+            status_code = (
+                200
+                if act_res.returncode == 0
+                else (400 if act_res.returncode == 2 else 500)
+            )
+            act_payload: dict[str, Any] = {
+                "action": "release",
+                "step": "activate",
+                "dry_run": False,
+                "exit_code": act_res.returncode,
+                "release": bundle.release,
+                "sha256": bundle.sha256,
+                "remote": act_json,
+            }
+            if act_res.returncode != 0 and act_json is None:
+                act_payload["error"] = (
+                    f"updater activate failed ({act_res.returncode}): "
+                    f"{act_res.output[-512:].strip()}"
+                )
+            self._send_json(status_code, act_payload)
 
     def _handle_put_config(self, raw_query: str) -> None:
         if raw_query:
