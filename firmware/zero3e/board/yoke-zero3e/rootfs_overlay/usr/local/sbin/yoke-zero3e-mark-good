@@ -1,5 +1,5 @@
 #!/bin/sh
-# Mark the booted RAUC slot good only once SSH and configured Yoke services are healthy.
+# Mark the booted RAUC slot good only once SSH, LAN admin, and configured Yoke services are healthy.
 set -eu
 
 wait_active() {
@@ -16,7 +16,21 @@ wait_active() {
 	return 1
 }
 
+wait_admission() {
+	tries=30
+	while [ "$tries" -gt 0 ]; do
+		if [ -f /run/yoke-admission/status.json ] && grep -q '"applied":true' /run/yoke-admission/status.json; then
+			return 0
+		fi
+		sleep 1
+		tries=$((tries - 1))
+	done
+	echo "yoke-zero3e-mark-good: /run/yoke-admission/status.json did not confirm applied=true" >&2
+	return 1
+}
+
 wait_active sshd.service
+wait_active yoke-admin.service
 
 if [ -f /data/etc/yoke/agent.toml ]; then
 	wait_active yoked.service
@@ -27,7 +41,10 @@ if [ -f /data/etc/yoke/role-computer ]; then
 fi
 
 if [ -f /data/etc/yoke/role-device ]; then
-	wait_active yoke-usbip-admission.service
+	# yoke-usbip-admission.service is Type=oneshot without RemainAfterExit; verify
+	# its .path watcher is active and its status report confirmed applied=true.
+	wait_active yoke-usbip-admission.path
+	wait_admission
 	wait_active yoke-usbipd.service
 fi
 

@@ -1,6 +1,6 @@
 # 0018 — Operator-controlled Linux release updates over Ethernet
 
-Date: 2026-11-02. Status: accepted.
+Date: 2026-11-02. Status: accepted (amended by [ADR 0032](0032-lan-http-admin-and-updates.md) for optional LAN HTTP administration and firmware flashing).
 
 An onboard Linux endpoint must remain maintainable without Thermite, a
 controller, or a cloud service. Use the host's explicitly provisioned

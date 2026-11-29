@@ -1,9 +1,10 @@
 # Linux endpoint updates
 
-Status: normative application update contract, version 1 (ADR 0018).
-Applies to an onboard Linux Yoke agent, including the proposed Radxa ZERO
-3E endpoint. For ESP32 application firmware see [ESP32-UPDATES.md](ESP32-UPDATES.md).
-Hardware operation and power-cut durability have not been measured.
+Status: normative application update contract, version 1 (ADR 0018, amended by
+[ADR 0032](../decisions/0032-lan-http-admin-and-updates.md) for LAN HTTP
+administration and RAUC firmware flashing).
+Applies to an onboard Linux Yoke agent, including the Radxa ZERO 3E endpoint.
+For ESP32 application firmware see [ESP32-UPDATES.md](ESP32-UPDATES.md).
 
 ## Authority and transport
 
@@ -131,6 +132,48 @@ yoke rename --ssh operator@device \
 yoke rename --ssh operator@device \
   --node-id usb-desk --name "Desk USB" \
   --interface 10.20.30.2 --host 10.20.30.2
+```
+
+## LAN HTTP administration and flashing (ADR 0032)
+
+Linux endpoints running `yoke-admin.service` (baked into the Buildroot Radxa
+ZERO 3E A/B appliance image on TCP port `9755`, and available for mutable Linux
+hosts in `examples/yoke-admin.service`) expose a stdlib-only HTTP admin API so
+operators can inspect status, flash signed `.raucb` bundles, install `.tar`
+releases, and rename/re-address endpoints over the LAN **without SSH access**:
+
+| Endpoint | Auth | Behavior |
+|---|---|---|
+| `GET /v1/status` | None (read-only) | Returns firmware version, update mode (`rauc` or `updater`), hostname, role, `boot_id`, `health_confirmed`, endpoint summary (never secrets), RAUC or `updater.py` status, `server_time`, and active auth mode |
+| `PUT /v1/firmware[?reboot=0\|1]` | Site-PSK HMAC (or `--open`) | On RAUC appliances (`Content-Type: application/octet-stream`): streams a signed `.raucb` bundle, verifies exact SHA-256 and RAUC CMS signature, installs into the inactive A/B slot, and schedules reboot (default `reboot=1`, HTTP `202`) |
+| `PUT /v1/release[?dry_run=0\|1]` | Site-PSK HMAC (or `--open`) | On mutable Linux hosts: verifies `X-Yoke-SHA256` and ADR 0018 bundle structure, then runs `/opt/yoke/updater.py stage` (and `activate` unless `dry_run=1`) |
+| `PUT /v1/config` | Site-PSK HMAC (or `--open`) | Validates and applies `yoke.rename.RenameSpec` via `rename_local` (with automatic service rollback) and optional persistent `hostname` updates |
+| `POST /v1/reboot` | Site-PSK HMAC (or `--open`) | Schedules an orderly host reboot (HTTP `202`) |
+
+When authenticating with the site PSK (`/etc/yoke/psk`), mutating requests send
+`X-Yoke-SHA256` (64-hex body SHA-256), `X-Yoke-Timestamp` (Unix seconds within
+`±300 s` of server time), `X-Yoke-Nonce` (unique 16–64 hex nonce), and
+`X-Yoke-Auth` (`HMAC-SHA256` over `yoke-admin-v1\nMETHOD\nTARGET\nTIMESTAMP\nNONCE\nSHA256\n`).
+The server verifies authentication before reading any upload body bytes and
+streams uploads to a private `0600` staging file.
+
+```sh
+# Check status without SSH or credentials
+yoke admin status 10.0.7.31
+
+# Flash one or more Radxa ZERO 3E appliances over LAN HTTP (no SSH)
+yoke flash 10.0.7.31 10.0.5.246 --bundle yoke-zero3e.raucb --psk-file /etc/yoke/psk
+
+# Or via yoke upgrade
+yoke upgrade 10.0.7.31 --bundle yoke-zero3e.raucb --psk-file /etc/yoke/psk
+
+# Upgrade a mutable Linux host over LAN HTTP
+yoke upgrade 10.20.30.2 --http --artifact yoke-2026.11.28-r1.tar \
+  --sha256 APPROVED_SHA256 --psk-file /etc/yoke/psk
+
+# Rename / re-address over LAN HTTP without SSH
+yoke rename --http 10.0.5.246 --psk-file /etc/yoke/psk \
+  --interface 0.0.0.0 --host 10.0.5.246 --name "Desk USB"
 ```
 
 Staging verifies first, reserves a fresh release directory, checks the

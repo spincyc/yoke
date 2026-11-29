@@ -1,6 +1,6 @@
 [Unit]
-Description=Mark active RAUC slot good after SSH and Yoke health checks
-After=network-online.target sshd.service yoke-data-init.service yoked.service
+Description=Mark active RAUC slot good after SSH, LAN admin, and Yoke health checks
+After=network-online.target sshd.service yoke-admin.service yoke-data-init.service yoked.service
 Wants=network-online.target
 
 [Service]

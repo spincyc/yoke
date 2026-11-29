@@ -42,7 +42,7 @@ status)
 		echo "role: unprovisioned"
 	fi
 	/usr/bin/rauc status 2>/dev/null || true
-	systemctl --no-pager --plain status yoked.service yoke-gadget.service yoke-usbipd.service yoke-usbip-admission.service 2>/dev/null || true
+	systemctl --no-pager --plain status yoke-admin.service yoked.service yoke-gadget.service yoke-usbipd.service yoke-usbip-admission.path yoke-usbip-admission.service 2>/dev/null || true
 	exit 0
 	;;
 hostname)

@@ -453,13 +453,38 @@ def build_parser() -> argparse.ArgumentParser:
     admission.add_argument("--nft", default="nft", help="nft executable")
     rename = sub.add_parser(
         "rename",
-        help="rename an endpoint's identity/address locally or over SSH (ADR 0018)",
+        help="rename an endpoint locally, over LAN HTTP, or over SSH",
     )
-    rename.add_argument(
+    rename_transport = rename.add_mutually_exclusive_group()
+    rename_transport.add_argument(
         "--ssh",
         default=None,
         metavar="TARGET",
         help="run remotely over OpenSSH (e.g. operator@10.20.30.2)",
+    )
+    rename_transport.add_argument(
+        "--http",
+        default=None,
+        metavar="TARGET",
+        help="run remotely over LAN HTTP without SSH (e.g. 10.20.30.2)",
+    )
+    rename.add_argument(
+        "--admin-port",
+        type=int,
+        default=9755,
+        help="LAN HTTP admin port for --http (default: 9755)",
+    )
+    rename.add_argument(
+        "--psk-file",
+        dest="sub_psk_file",
+        default=None,
+        help=f"PSK file for --http (default: {DEFAULT_PSK_PATH})",
+    )
+    rename.add_argument(
+        "--open",
+        dest="sub_open",
+        action="store_true",
+        help="send unauthenticated --http request (isolated --open labs only)",
     )
     rename.add_argument(
         "--ssh-option",
@@ -480,12 +505,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--interface",
         dest="new_interface",
         default=None,
-        help="new control-VLAN IPv4 address for interface",
+        help="new control-VLAN IPv4 address for interface (or 0.0.0.0)",
     )
     rename.add_argument(
         "--host",
         default=None,
         help="new [driver] host address (for usbip producers)",
+    )
+    rename.add_argument(
+        "--hostname",
+        default=None,
+        help="new Linux hostname (with --http, persisted on ZERO 3E appliances)",
     )
     rename.add_argument(
         "--clear-pairing",
@@ -522,20 +552,74 @@ def build_parser() -> argparse.ArgumentParser:
     rename.add_argument("--json", action="store_true", help="emit a JSON result")
     upgrade = sub.add_parser(
         "upgrade",
-        help="transfer, stage, and activate a Linux release over OpenSSH (ADR 0018)",
-    )
-    upgrade.add_argument("target", help="OpenSSH target (e.g. operator@10.20.30.2)")
-    upgrade.add_argument(
-        "--artifact", type=Path, required=True, help="release .tar built by yoke.update"
+        help="upgrade a Linux endpoint over LAN HTTP (ADR 0032) or OpenSSH (ADR 0018)",
     )
     upgrade.add_argument(
-        "--sha256", required=True, help="independently approved 64-hex SHA-256 digest"
+        "target",
+        help="target host (10.20.30.2 for LAN HTTP or operator@10.20.30.2 for SSH)",
+    )
+    upgrade_pkg = upgrade.add_mutually_exclusive_group(required=True)
+    upgrade_pkg.add_argument(
+        "--artifact",
+        type=Path,
+        default=None,
+        help="mutable-host release .tar built by yoke.update",
+    )
+    upgrade_pkg.add_argument(
+        "--bundle",
+        type=Path,
+        default=None,
+        help="signed RAUC .raucb appliance firmware bundle (flashed over LAN HTTP)",
+    )
+    upgrade.add_argument(
+        "--sha256",
+        default=None,
+        help="64-hex SHA-256 digest (required for --artifact; optional for --bundle)",
+    )
+    upgrade.add_argument(
+        "--http",
+        action="store_true",
+        help="use LAN HTTP admin transport (automatic for --bundle)",
+    )
+    upgrade.add_argument(
+        "--admin-port",
+        type=int,
+        default=9755,
+        help="LAN HTTP admin port (default: 9755)",
+    )
+    upgrade.add_argument(
+        "--psk-file",
+        dest="sub_psk_file",
+        default=None,
+        help=f"PSK file for LAN HTTP auth (default: {DEFAULT_PSK_PATH})",
+    )
+    upgrade.add_argument(
+        "--open",
+        dest="sub_open",
+        action="store_true",
+        help="send unauthenticated LAN HTTP request (isolated --open labs only)",
+    )
+    upgrade.add_argument(
+        "--no-reboot",
+        action="store_true",
+        help="with --bundle: install into inactive A/B slot without rebooting",
+    )
+    upgrade.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="with --bundle: return immediately after 202 pending-reboot",
+    )
+    upgrade.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=150.0,
+        help="with --bundle: seconds to wait for reboot and slot health (default: 150)",
     )
     upgrade.add_argument(
         "--root",
         type=Path,
         default=Path("/opt/yoke"),
-        help="remote install root (default: /opt/yoke)",
+        help="remote install root for SSH mode (default: /opt/yoke)",
     )
     upgrade.add_argument(
         "--service",
@@ -558,6 +642,170 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="verify and check status only"
     )
     upgrade.add_argument("--json", action="store_true", help="emit a JSON result")
+
+    flash = sub.add_parser(
+        "flash",
+        help="flash a signed RAUC .raucb image to one or more appliances over LAN HTTP",
+    )
+    flash.add_argument(
+        "targets",
+        nargs="+",
+        metavar="TARGET",
+        help="one or more appliance hostnames or IPs (e.g. 10.0.7.31 10.0.5.246)",
+    )
+    flash.add_argument(
+        "--bundle",
+        type=Path,
+        required=True,
+        help="signed RAUC .raucb firmware bundle",
+    )
+    flash.add_argument(
+        "--sha256",
+        default=None,
+        help="optional expected 64-hex SHA-256 digest of --bundle",
+    )
+    flash.add_argument(
+        "--admin-port",
+        type=int,
+        default=9755,
+        help="LAN HTTP admin port (default: 9755)",
+    )
+    flash.add_argument(
+        "--psk-file",
+        dest="sub_psk_file",
+        default=None,
+        help=f"PSK file for LAN HTTP auth (default: {DEFAULT_PSK_PATH})",
+    )
+    flash.add_argument(
+        "--open",
+        dest="sub_open",
+        action="store_true",
+        help="send unauthenticated LAN HTTP request (isolated --open labs only)",
+    )
+    flash.add_argument(
+        "--no-reboot",
+        action="store_true",
+        help="install into inactive A/B slot without rebooting",
+    )
+    flash.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="return immediately after 202 pending-reboot",
+    )
+    flash.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=150.0,
+        help="seconds to wait per device for reboot and slot health (default: 150)",
+    )
+    flash.add_argument("--json", action="store_true", help="emit a JSON result")
+
+    admin_cmd = sub.add_parser(
+        "admin",
+        help="LAN HTTP administration daemon and status/reboot commands (ADR 0032)",
+    )
+    admin_sub = admin_cmd.add_subparsers(dest="admin_command", required=True)
+    admin_serve = admin_sub.add_parser(
+        "serve", help="run the LAN HTTP administration and firmware update daemon"
+    )
+    admin_serve.add_argument(
+        "--listen", default="127.0.0.1", help="literal IPv4 bind address"
+    )
+    admin_serve.add_argument(
+        "--port",
+        dest="admin_port",
+        type=int,
+        default=9755,
+        help="HTTP listen port (default: 9755)",
+    )
+    admin_serve.add_argument(
+        "--expose",
+        action="store_true",
+        help="allow binding a non-loopback IPv4 address (e.g. 0.0.0.0)",
+    )
+    admin_serve.add_argument(
+        "--mode",
+        choices=("auto", "rauc", "updater"),
+        default="auto",
+        help="update backend mode (default: auto)",
+    )
+    admin_serve.add_argument(
+        "--config",
+        type=Path,
+        default=Path("/etc/yoke/agent.toml"),
+        help="agent TOML config path",
+    )
+    admin_serve.add_argument(
+        "--root",
+        type=Path,
+        default=Path("/opt/yoke"),
+        help="updater install root (for mutable Linux hosts)",
+    )
+    admin_serve.add_argument(
+        "--service",
+        default="yoked.service",
+        help="systemd service name (default: yoked.service)",
+    )
+    admin_serve.add_argument(
+        "--staging-dir",
+        type=Path,
+        default=Path("/tmp/yoke-admin"),
+        help="private directory for streaming uploads (default: /tmp/yoke-admin)",
+    )
+    admin_serve.add_argument(
+        "--rauc", default="/usr/bin/rauc", help="rauc executable path"
+    )
+    admin_serve.add_argument(
+        "--systemctl", default="/usr/bin/systemctl", help="systemctl executable path"
+    )
+    admin_serve.add_argument(
+        "--psk-file",
+        dest="sub_psk_file",
+        default=None,
+        help=f"PSK file for authenticating writes (default: {DEFAULT_PSK_PATH})",
+    )
+    admin_serve.add_argument(
+        "--open",
+        dest="sub_open",
+        action="store_true",
+        help="allow UNAUTHENTICATED LAN writes (isolated labs only)",
+    )
+
+    admin_status = admin_sub.add_parser(
+        "status", help="fetch read-only status from an endpoint over LAN HTTP"
+    )
+    admin_status.add_argument("target", help="target hostname or IP[:port]")
+    admin_status.add_argument(
+        "--admin-port",
+        type=int,
+        default=9755,
+        help="LAN HTTP admin port (default: 9755)",
+    )
+    admin_status.add_argument("--json", action="store_true", help="emit a JSON result")
+
+    admin_reboot = admin_sub.add_parser(
+        "reboot", help="request an orderly reboot over LAN HTTP"
+    )
+    admin_reboot.add_argument("target", help="target hostname or IP[:port]")
+    admin_reboot.add_argument(
+        "--admin-port",
+        type=int,
+        default=9755,
+        help="LAN HTTP admin port (default: 9755)",
+    )
+    admin_reboot.add_argument(
+        "--psk-file",
+        dest="sub_psk_file",
+        default=None,
+        help=f"PSK file for LAN HTTP auth (default: {DEFAULT_PSK_PATH})",
+    )
+    admin_reboot.add_argument(
+        "--open",
+        dest="sub_open",
+        action="store_true",
+        help="send unauthenticated LAN HTTP request (isolated --open labs only)",
+    )
+    admin_reboot.add_argument("--json", action="store_true", help="emit a JSON result")
     simulate = sub.add_parser(
         "simulate", help="run deterministic offline failure scenarios"
     )
@@ -623,6 +871,32 @@ def _command_error(args: argparse.Namespace, code: int, *errors: str) -> int:
     return code
 
 
+def _merge_psk_args(args: argparse.Namespace) -> tuple[str | None, bool]:
+    """Merge global and subcommand --psk-file / --open flags."""
+    global_psk = getattr(args, "psk_file", None)
+    sub_psk = getattr(args, "sub_psk_file", None)
+    if global_psk is not None and sub_psk is not None and global_psk != sub_psk:
+        raise ValueError("conflicting --psk-file values specified")
+    psk_file = sub_psk if sub_psk is not None else global_psk
+    open_mode = bool(getattr(args, "open", False) or getattr(args, "sub_open", False))
+    if open_mode and psk_file is not None:
+        raise ValueError("choose either --psk-file or --open")
+    return psk_file, open_mode
+
+
+def _resolve_admin_client_psk(args: argparse.Namespace) -> tuple[bytes, str | None]:
+    psk_file, open_mode = _merge_psk_args(args)
+    if open_mode:
+        return b"", OPEN_MODE_WARNING
+    psk, warning = resolve_psk(psk_file)
+    if not psk:
+        raise ValueError(
+            f"no PSK: pass --psk-file FILE (default {DEFAULT_PSK_PATH}), or "
+            "--open to send UNAUTHENTICATED LAN HTTP admin requests"
+        )
+    return psk, warning
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     command: str = args.command
@@ -646,18 +920,45 @@ def main(argv: list[str] | None = None) -> int:
             nft=str(args.nft),
         )
     if command == "rename":
+        from yoke import admin as admin_mod
         from yoke import rename as rename_mod
         from yoke.update import SubprocessRunner as UpdateRunner
 
-        try:
-            spec = rename_mod.RenameSpec(
-                node_id=args.node_id,
-                name=args.name,
-                interface=args.new_interface,
-                host=args.host,
-                clear_pairing=bool(args.clear_pairing),
+        has_spec_fields = any(
+            v is not None
+            for v in (args.node_id, args.name, args.new_interface, args.host)
+        ) or bool(args.clear_pairing)
+        if args.http is None and args.hostname is not None:
+            return _command_error(
+                args, 2, "--hostname is supported only with --http TARGET"
             )
-            if args.ssh is not None:
+        try:
+            spec = (
+                rename_mod.RenameSpec(
+                    node_id=args.node_id,
+                    name=args.name,
+                    interface=args.new_interface,
+                    host=args.host,
+                    clear_pairing=bool(args.clear_pairing),
+                )
+                if (has_spec_fields or args.http is None)
+                else None
+            )
+            if args.http is not None:
+                psk, warn = _resolve_admin_client_psk(args)
+                if warn is not None:
+                    _err(warn)
+                code, payload = admin_mod.http_rename(
+                    str(args.http),
+                    spec,
+                    hostname=args.hostname,
+                    psk=psk,
+                    port=int(args.admin_port),
+                    restart=not bool(args.no_restart),
+                    dry_run=bool(args.dry_run),
+                )
+            elif args.ssh is not None:
+                assert spec is not None
                 code, payload = rename_mod.remote_rename(
                     str(args.ssh),
                     spec,
@@ -670,6 +971,7 @@ def main(argv: list[str] | None = None) -> int:
                     ssh_options=list(args.ssh_option),
                 )
             else:
+                assert spec is not None
                 svc = (
                     None
                     if args.no_restart
@@ -686,7 +988,12 @@ def main(argv: list[str] | None = None) -> int:
                     restart=not bool(args.no_restart),
                     dry_run=bool(args.dry_run),
                 )
-        except rename_mod.RenameError as exc:
+        except (
+            rename_mod.RenameError,
+            admin_mod.AdminError,
+            OSError,
+            ValueError,
+        ) as exc:
             return _command_error(args, 2, str(exc))
         if args.json:
             _out(_json(payload))
@@ -694,26 +1001,156 @@ def main(argv: list[str] | None = None) -> int:
             _out(rename_mod.format_rename_text(payload))
         return code
     if command == "upgrade":
+        from yoke import admin as admin_mod
         from yoke import rename as rename_mod
 
         try:
-            code, payload = rename_mod.remote_upgrade(
-                str(args.target),
-                args.artifact,
-                str(args.sha256),
-                root=args.root,
-                service=str(args.service),
-                dry_run=bool(args.dry_run),
-                use_sudo=not bool(args.no_sudo),
-                ssh_options=list(args.ssh_option),
-            )
-        except rename_mod.RenameError as exc:
+            if args.bundle is not None:
+                psk, warn = _resolve_admin_client_psk(args)
+                if warn is not None:
+                    _err(warn)
+                code, payload = admin_mod.http_flash(
+                    str(args.target),
+                    args.bundle,
+                    psk=psk,
+                    port=int(args.admin_port),
+                    expected_sha256=args.sha256,
+                    reboot=not bool(args.no_reboot),
+                    wait=not bool(args.no_wait),
+                    wait_timeout=float(args.wait_timeout),
+                )
+                if args.json:
+                    _out(_json(payload))
+                else:
+                    _out(admin_mod.format_flash_text(payload))
+                return code
+            if not args.sha256:
+                return _command_error(args, 2, "--sha256 is required with --artifact")
+            if args.http:
+                psk, warn = _resolve_admin_client_psk(args)
+                if warn is not None:
+                    _err(warn)
+                code, payload = admin_mod.http_upgrade_release(
+                    str(args.target),
+                    args.artifact,
+                    str(args.sha256),
+                    psk=psk,
+                    port=int(args.admin_port),
+                    dry_run=bool(args.dry_run),
+                )
+            else:
+                code, payload = rename_mod.remote_upgrade(
+                    str(args.target),
+                    args.artifact,
+                    str(args.sha256),
+                    root=args.root,
+                    service=str(args.service),
+                    dry_run=bool(args.dry_run),
+                    use_sudo=not bool(args.no_sudo),
+                    ssh_options=list(args.ssh_option),
+                )
+        except (
+            rename_mod.RenameError,
+            admin_mod.AdminError,
+            OSError,
+            ValueError,
+        ) as exc:
             return _command_error(args, 2, str(exc))
         if args.json:
             _out(_json(payload))
         else:
             _out(rename_mod.format_upgrade_text(payload))
         return code
+    if command == "flash":
+        from yoke import admin as admin_mod
+
+        try:
+            psk, warn = _resolve_admin_client_psk(args)
+            if warn is not None:
+                _err(warn)
+            results: list[dict[str, object]] = []
+            worst = 0
+            for raw_target in args.targets:
+                code, payload = admin_mod.http_flash(
+                    str(raw_target),
+                    args.bundle,
+                    psk=psk,
+                    port=int(args.admin_port),
+                    expected_sha256=args.sha256,
+                    reboot=not bool(args.no_reboot),
+                    wait=not bool(args.no_wait),
+                    wait_timeout=float(args.wait_timeout),
+                )
+                results.append(payload)
+                if code != 0 and (worst == 0 or code > worst):
+                    worst = code
+                if not args.json:
+                    _out(admin_mod.format_flash_text(payload))
+        except (admin_mod.AdminError, OSError, ValueError) as exc:
+            return _command_error(args, 2, str(exc))
+        if args.json:
+            if len(results) == 1:
+                _out(_json(results[0]))
+            else:
+                _out(
+                    _json(
+                        {
+                            "schema_version": 1,
+                            "action": "flash-batch",
+                            "exit_code": worst,
+                            "results": results,
+                        }
+                    )
+                )
+        return worst
+    if command == "admin":
+        from yoke import admin as admin_mod
+
+        admin_sub = str(args.admin_command)
+        try:
+            if admin_sub == "serve":
+                psk_file, open_mode = _merge_psk_args(args)
+                cfg = admin_mod.AdminConfig(
+                    listen=str(args.listen),
+                    port=int(args.admin_port),
+                    expose=bool(args.expose),
+                    psk_file=None
+                    if open_mode
+                    else (Path(psk_file) if psk_file is not None else DEFAULT_PSK_PATH),
+                    open_mode=open_mode,
+                    config_path=args.config,
+                    root=args.root,
+                    service=str(args.service),
+                    staging_dir=args.staging_dir,
+                    mode=str(args.mode),
+                    rauc_bin=str(args.rauc),
+                    systemctl=str(args.systemctl),
+                )
+                return admin_mod.run_admin_server(cfg, emit_err=_err)
+            if admin_sub == "status":
+                payload = admin_mod.http_status(
+                    str(args.target), port=int(args.admin_port)
+                )
+                if args.json:
+                    _out(_json(payload))
+                else:
+                    _out(admin_mod.format_admin_status_text(payload))
+                return 0
+            if admin_sub == "reboot":
+                psk, warn = _resolve_admin_client_psk(args)
+                if warn is not None:
+                    _err(warn)
+                code, payload = admin_mod.http_reboot(
+                    str(args.target), psk=psk, port=int(args.admin_port)
+                )
+                if args.json:
+                    _out(_json(payload))
+                else:
+                    _out(f"reboot {payload.get('target', args.target)}: pending-reboot")
+                return code
+        except (admin_mod.AdminError, OSError, ValueError) as exc:
+            return _command_error(args, 2, str(exc))
+        return 2
     if command == "simulate":
         from yoke import simulation
 

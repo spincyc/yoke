@@ -14,12 +14,18 @@ ln -sfn /data/etc/yoke "$TARGET_DIR/etc/yoke"
 # Never ship build-time SSH host keys; each box generates its own in /data/ssh/.
 rm -f "$TARGET_DIR"/etc/ssh/ssh_host_*
 
-# Ensure helper scripts are executable and on default non-interactive SSH PATH.
+# Ensure helper scripts are executable and on default non-interactive SSH PATH (/usr/bin).
 chmod 0755 \
 	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-init-data" \
 	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-mark-good" \
 	"$TARGET_DIR/usr/local/sbin/yoke-zero3e-provision"
 ln -sfn /usr/local/sbin/yoke-zero3e-provision "$TARGET_DIR/usr/sbin/yoke-zero3e-provision"
+ln -sfn /usr/local/sbin/yoke-zero3e-provision "$TARGET_DIR/usr/bin/yoke-zero3e-provision"
+cat >"$TARGET_DIR/usr/bin/yoke" <<'EOF'
+#!/bin/sh
+exec /opt/yoke/current/venv/bin/python -m yoke.cli "$@"
+EOF
+chmod 0755 "$TARGET_DIR/usr/bin/yoke"
 
 # Install RAUC verification CA certificate (required for signed LAN upgrades).
 if [ -z "${YOKE_RAUC_CERT:-}" ] || [ ! -r "${YOKE_RAUC_CERT}" ]; then
@@ -75,6 +81,7 @@ for u in \
 	systemd-networkd.service \
 	systemd-resolved.service \
 	systemd-timesyncd.service \
+	yoke-admin.service \
 	yoke-rauc-good.service \
 	yoked.service \
 	yoke-gadget.service \

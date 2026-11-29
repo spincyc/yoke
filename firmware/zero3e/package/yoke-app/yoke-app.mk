@@ -19,6 +19,8 @@ define YOKE_APP_INSTALL_TARGET_CMDS
 	# Install canonical systemd units and udev/module rules from packaging/zero3e and examples.
 	$(INSTALL) -D -m 0644 $(YOKE_APP_REPO)/examples/yoked.service \
 		$(TARGET_DIR)/etc/systemd/system/yoked.service
+	$(INSTALL) -D -m 0644 $(YOKE_APP_REPO)/examples/yoke-admin.service \
+		$(TARGET_DIR)/etc/systemd/system/yoke-admin.service
 	$(INSTALL) -D -m 0644 $(YOKE_APP_REPO)/examples/yoke-gadget.service \
 		$(TARGET_DIR)/etc/systemd/system/yoke-gadget.service
 	$(INSTALL) -D -m 0644 $(YOKE_APP_REPO)/packaging/zero3e/computer/udev/70-yoke-raw-gadget.rules \

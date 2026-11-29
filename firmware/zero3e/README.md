@@ -83,23 +83,36 @@ yoke-zero3e-provision device \
 ## Over-the-LAN Whole-Firmware Upgrades (RAUC)
 
 Every future upgrade (kernel, DTB, `yoke-gadget-worker`, Python `yoke`,
-systemd units) is delivered as one signed `yoke-zero3e.raucb` (~44 MiB):
+systemd units) is delivered as one signed `yoke-zero3e.raucb` (~44 MiB).
+Each appliance runs `yoke-admin.service` on TCP port `9755` (ADR 0032), so any
+LAN host with the Yoke site PSK can inspect status, rename/re-address boxes,
+and flash signed `.raucb` images **without SSH access**:
 
 ```bash
-# Recommended: push, install, reboot, and verify one or more boxes
-./firmware/zero3e/ota-push.sh <box-ip-1> [<box-ip-2> ...]
+# Check status without SSH or credentials
+yoke admin status <box-ip>
 
-# Manual push via SSH/SCP
-scp .scratch/zero3e-br/output/images/yoke-zero3e.raucb root@<box-ip>:/tmp/
-ssh root@<box-ip> 'rauc install /tmp/yoke-zero3e.raucb && reboot'
+# Recommended: flash one or more boxes over LAN HTTP (no SSH required)
+yoke flash <box-ip-1> [<box-ip-2> ...] \
+  --bundle .scratch/zero3e-br/output/images/yoke-zero3e.raucb \
+  --psk-file /etc/yoke/psk
 
-# Pull over HTTP streaming (zero temp RAM required)
-ssh root@<box-ip> 'rauc install http://<workstation-ip>:8000/yoke-zero3e.raucb && reboot'
+# Equivalent wrapper script (defaults to LAN HTTP; use --ssh only for
+# one-time bootstrap of boxes predating yoke-admin.service)
+./firmware/zero3e/ota-push.sh --psk-file /etc/yoke/psk <box-ip-1> [<box-ip-2> ...]
+
+# Rename / re-address a box over LAN HTTP without SSH
+yoke rename --http <box-ip> --psk-file /etc/yoke/psk \
+  --interface 0.0.0.0 --name "Desk USB"
+
+# One-time SSH bootstrap for older images without yoke-admin.service
+./firmware/zero3e/ota-push.sh --ssh <box-ip-1> [<box-ip-2> ...]
 ```
 
 On reboot, U-Boot boots the newly flashed slot with 3 tries (`BOOT_*_LEFT`).
-Only after `sshd.service` and the configured Yoke services (`yoked`, plus
-`yoke-gadget` or `yoke-usbipd`) reach `active` does `yoke-rauc-good.service`
-run `rauc status mark-good`. If the new slot crashes, hangs (hardware watchdog
-at 30 s), or fails to bring up SSH/Yoke, U-Boot automatically rolls back to the
-previous working slot while keeping `/data` intact.
+Only after `sshd.service`, `yoke-admin.service`, and the configured Yoke
+services (`yoked`, plus `yoke-gadget` or `yoke-usbip-admission.path` +
+`yoke-usbipd`) are healthy does `yoke-rauc-good.service` run
+`rauc status mark-good`. If the new slot crashes, hangs (hardware watchdog
+at 30 s), or fails to bring up SSH/LAN admin/Yoke, U-Boot automatically rolls
+back to the previous working slot while keeping `/data` intact.

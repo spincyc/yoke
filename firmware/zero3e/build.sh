@@ -120,6 +120,22 @@ if [ ! -f "$OUTPUT_DIR/.config" ] || [ "$MODE" = "configure" ]; then
 	make "${BR_ARGS[@]}" yoke_zero3e_defconfig
 fi
 
+refresh_local_packages() {
+	# Always reinstall yoke-app on incremental builds so changes under src/yoke/,
+	# examples/, or packaging/zero3e/ are never masked by a stale target stamp.
+	if [ -f "$OUTPUT_DIR/build/yoke-app/.stamp_target_installed" ]; then
+		make "${BR_ARGS[@]}" yoke-app-reinstall
+	fi
+	# Rebuild native yoke-gadget-worker if any local C source changed.
+	if [ -f "$OUTPUT_DIR/build/yoke-gadget-worker/.stamp_built" ]; then
+		if [ -n "$(find "$REPO_ROOT/native/yusb" "$REPO_ROOT/native/third_party/lz4" \
+			-type f -newer "$OUTPUT_DIR/build/yoke-gadget-worker/.stamp_built" \
+			-print -quit 2>/dev/null)" ]; then
+			make "${BR_ARGS[@]}" yoke-gadget-worker-rebuild
+		fi
+	fi
+}
+
 case "$MODE" in
 configure)
 	echo "Configured $OUTPUT_DIR/.config"
@@ -131,12 +147,14 @@ fetch)
 build)
 	# Never pass -j to top-level Buildroot make: Buildroot runs packages serially
 	# and uses BR2_JLEVEL=0 to parallelize each package build across nproc+1 jobs.
+	refresh_local_packages
 	make "${BR_ARGS[@]}"
 	echo "Built:"
 	ls -lh "$OUTPUT_DIR/images/sdcard.img" "$OUTPUT_DIR/images/yoke-zero3e.raucb"
 	;;
 all)
 	make "${BR_ARGS[@]}" source
+	refresh_local_packages
 	make "${BR_ARGS[@]}"
 	echo "Built:"
 	ls -lh "$OUTPUT_DIR/images/sdcard.img" "$OUTPUT_DIR/images/yoke-zero3e.raucb"

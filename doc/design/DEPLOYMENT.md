@@ -150,11 +150,11 @@ startup, rather than silently resetting a pairing or sequence history.
 For lost state, stop the endpoint and restore a known-good backup where
 possible. Otherwise investigate its peer sequence history and desired
 pairing before explicitly commissioning a new identity. Changing identity
-requires updating intents that name it; use `yoke rename` (locally or via
-`--ssh`, documented in [UPDATES.md](UPDATES.md)) to update `node_id`,
-display `name`, `interface`, or producer `[driver] host` with config
-validation and automatic service rollback. Renaming or deleting state alone
-is not an automatic recovery procedure (ADRs 0012 and 0016).
+requires updating intents that name it; use `yoke rename` (locally, over LAN
+HTTP via `--http`, or via `--ssh`, documented in [UPDATES.md](UPDATES.md)) to
+update `node_id`, display `name`, `interface`, or producer `[driver] host` with
+config validation and automatic service rollback. Renaming or deleting state
+alone is not an automatic recovery procedure (ADRs 0012 and 0016).
 
 ## Service
 
@@ -281,11 +281,14 @@ the sysfs half makes every import a record-less RECOVERY_REQUIRED port.
   `yoke snoop --json > incident.jsonl`. Its bounded, potentially lossy
   history cannot establish events it missed or a complete global state.
   Use the recorded frames and verdicts to investigate offline.
-- **Rename or re-address**: `yoke rename --ssh operator@device --node-id ...`
-  updates `/etc/yoke/agent.toml` (and optionally clears a consumer's saved
-  pairing with `--clear-pairing`), validates the resulting config and driver
-  contract, restarts `yoked.service`, and rolls back automatically on health
-  failure (see [UPDATES.md](UPDATES.md)).
+- **Flash or rename over LAN HTTP (no SSH)**: on endpoints running
+  `yoke-admin.service` (baked into the Buildroot ZERO 3E image on TCP `9755`,
+  ADR 0032), `yoke admin status <host>` inspects read-only state without
+  credentials, `yoke flash <host...> --bundle yoke-zero3e.raucb` flashes signed
+  RAUC A/B firmware and verifies reboot health, and
+  `yoke rename --http <host> --node-id ...` updates `/etc/yoke/agent.toml`
+  (or `--hostname`) with automatic service rollback (see [UPDATES.md](UPDATES.md)).
+  `yoke rename --ssh operator@device` remains available for OpenSSH hosts.
 - **Key rotation**: distribute the new PSK, restart agents (order
   irrelevant; agents with the old key are simply deaf/dropped until
   restarted, visible as `auth` counters in `rx-drop` events).

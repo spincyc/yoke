@@ -1,0 +1,25 @@
+# Root-owned LAN HTTP administration and firmware/release update daemon (ADR 0032).
+# Exposes read-only GET /v1/status and PSK-HMAC authenticated PUT /v1/firmware,
+# PUT /v1/release, PUT /v1/config, and POST /v1/reboot on TCP port 9755.
+#
+# Requires /etc/yoke/psk (mode 0600) to authorize writes unless --open is
+# explicitly configured for an isolated lab. Never uses YWP/1 multicast.
+[Unit]
+Description=yoke LAN HTTP administration and update service
+After=network.target
+Wants=network.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30s
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/yoke/current/venv/bin/python -m yoke.cli admin serve --listen 0.0.0.0 --port 9755 --expose
+Restart=always
+RestartSec=2
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
