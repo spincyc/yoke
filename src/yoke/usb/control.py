@@ -155,9 +155,10 @@ class WorkerStatus:
     counters: dict[str, int] = field(default_factory=dict)
     reconnects: int = 0
     updated: float = 0.0
+    usb: dict[str, object] | None = None
 
     def to_json(self) -> dict[str, object]:
-        return {
+        body: dict[str, object] = {
             "schema": SCHEMA,
             "generation": self.generation,
             "state": self.state,
@@ -170,6 +171,9 @@ class WorkerStatus:
             "reconnects": self.reconnects,
             "updated": self.updated,
         }
+        if self.usb is not None:
+            body["usb"] = dict(self.usb)
+        return body
 
     @classmethod
     def from_json(cls, value: object) -> WorkerStatus:
@@ -188,7 +192,8 @@ class WorkerStatus:
             "reconnects",
             "updated",
         }
-        if set(value) != expected:
+        keys = set(value)
+        if not expected.issubset(keys) or not keys.issubset(expected | {"usb"}):
             raise ControlError("worker status has unexpected fields")
         generation, state = value["generation"], value["state"]
         if type(generation) is not int or generation < 0:
@@ -218,6 +223,23 @@ class WorkerStatus:
         if not isinstance(updated, (int, float)) or not math.isfinite(updated):
             raise ControlError("bad status timestamp")
         target = value["target"]
+        raw_usb = value.get("usb")
+        usb: dict[str, object] | None = None
+        if raw_usb is not None:
+            if not isinstance(raw_usb, dict) or len(raw_usb) > 16:
+                raise ControlError("bad usb summary")
+            usb = {}
+            for k, v in raw_usb.items():
+                if not isinstance(k, str) or not _NAME.fullmatch(k):
+                    raise ControlError("bad usb summary key")
+                if (
+                    v is None
+                    or (type(v) is int and 0 <= v <= 1024)
+                    or (isinstance(v, str) and len(v) <= 64)
+                ):
+                    usb[k] = v
+                else:
+                    raise ControlError("bad usb summary value")
         return cls(
             generation=generation,
             state=state,
@@ -229,6 +251,7 @@ class WorkerStatus:
             counters=dict(counters),
             reconnects=reconnects,
             updated=float(updated),
+            usb=usb,
         )
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from yoke.core.types import Body
+from yoke.core.types import USB_ERROR_CODES, Body
 from yoke.snoop import VERDICTS
 from yoke.telemetry.model import EVENTS, STATES, Snapshot
 
@@ -110,6 +110,116 @@ def render(snapshot: Snapshot) -> bytes:
             for device in devices
             for event in EVENTS
             if event in device.events
+        ),
+    )
+    usb_devices = [device for device in devices if device.usb is not None]
+    if usb_devices:
+        _metric(
+            lines,
+            "yoke_usb_devices",
+            "gauge",
+            "Registered or presented USB devices on a USB endpoint.",
+            (
+                ({"node_id": device.node_id}, device.usb.devices)
+                for device in usb_devices
+                if device.usb is not None
+            ),
+        )
+        _metric(
+            lines,
+            "yoke_usb_devices_max",
+            "gauge",
+            "Maximum USB devices supported on a USB endpoint.",
+            (
+                ({"node_id": device.node_id}, device.usb.devices_max)
+                for device in usb_devices
+                if device.usb is not None
+            ),
+        )
+        _metric(
+            lines,
+            "yoke_usb_devices_omitted",
+            "gauge",
+            "Discovered USB devices omitted due to resource limits or errors.",
+            (
+                ({"node_id": device.node_id}, device.usb.omitted)
+                for device in usb_devices
+                if device.usb is not None
+            ),
+        )
+        _metric(
+            lines,
+            "yoke_usb_endpoints_used",
+            "gauge",
+            "Non-control USB endpoints currently in use by direction.",
+            (
+                ({"node_id": device.node_id, "direction": direction}, value)
+                for device in usb_devices
+                if device.usb is not None
+                for direction, value in (
+                    ("in", device.usb.ep_in),
+                    ("out", device.usb.ep_out),
+                )
+            ),
+        )
+        _metric(
+            lines,
+            "yoke_usb_endpoints_max",
+            "gauge",
+            "Maximum non-control USB endpoints supported by direction.",
+            (
+                ({"node_id": device.node_id, "direction": direction}, value)
+                for device in usb_devices
+                if device.usb is not None
+                for direction, value in (
+                    ("in", device.usb.ep_in_max),
+                    ("out", device.usb.ep_out_max),
+                )
+            ),
+        )
+        _metric(
+            lines,
+            "yoke_usb_interfaces_used",
+            "gauge",
+            "USB interfaces currently in use on a USB endpoint.",
+            (
+                ({"node_id": device.node_id}, device.usb.ifaces)
+                for device in usb_devices
+                if device.usb is not None
+            ),
+        )
+        _metric(
+            lines,
+            "yoke_usb_interfaces_max",
+            "gauge",
+            "Maximum USB interfaces supported on a USB endpoint.",
+            (
+                ({"node_id": device.node_id}, device.usb.ifaces_max)
+                for device in usb_devices
+                if device.usb is not None
+            ),
+        )
+        _metric(
+            lines,
+            "yoke_usb_error_active",
+            "gauge",
+            "Active bounded USB resource error code on a USB endpoint.",
+            (
+                ({"node_id": device.node_id, "reason": device.usb.err_code}, 1)
+                for device in usb_devices
+                if device.usb is not None and device.usb.err_code is not None
+            ),
+        )
+    _metric(
+        lines,
+        "yoke_usb_errors_total",
+        "counter",
+        "Observed USB resource error transitions per fixed reason code.",
+        (
+            ({"node_id": device.node_id, "reason": reason}, device.usb_errors[reason])
+            for device in devices
+            for reason in USB_ERROR_CODES
+            if reason in device.usb_errors
         ),
     )
     _metric(

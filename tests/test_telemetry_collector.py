@@ -8,7 +8,13 @@ import pytest
 
 from tests.test_snoop import PSK, WRONG_PSK, ann_consumer, ann_producer, intent
 from yoke.core.frames import encode
-from yoke.core.types import PEER_FORGET, PEER_TIMEOUT, Body, FrameType
+from yoke.core.types import (
+    PEER_FORGET,
+    PEER_TIMEOUT,
+    Body,
+    FrameType,
+    UsbResourceSummary,
+)
 from yoke.telemetry.collector import TelemetryCollector
 from yoke.telemetry.model import EVENTS, MAX_COUNTER, Snapshot
 
@@ -183,3 +189,115 @@ def test_collector_uses_each_datagrams_wall_reading() -> None:
     assert collector.observe(raw, now, wall=wall - 7200)[0].verdict == "stale"
     raw = ann_producer(seq=int(wall) * 1_000_000_000 + 2)
     assert collector.observe(raw, now + 1, wall=wall + 1)[0].verdict == "ok"
+
+
+def _usb_ann(
+    origin: str,
+    seq: int,
+    *,
+    role: str = "producer",
+    state: str = "active",
+    usb: UsbResourceSummary | None = None,
+    detail: str = "ok",
+    media: Body | None = None,
+) -> bytes:
+    driver_status: Body = {"detail": detail}
+    if usb is not None:
+        driver_status["usb"] = usb.to_wire()
+    body: Body = {
+        "role": role,
+        "kind": "usb",
+        "name": f"USB {origin}",
+        "state": state,
+        "err": None,
+        "media": media,
+        "pairing": (
+            {"producer": None, "version": [0, ""]} if role == "consumer" else None
+        ),
+        "driver_status": driver_status,
+    }
+    return encode(FrameType.ANN, origin, seq, 1000.0, body, PSK)
+
+
+def test_collector_tracks_usb_summary_admin_host_and_error_transitions() -> None:
+    collector = TelemetryCollector(PSK, now=0.0, wall_time=1000.0)
+    u1 = UsbResourceSummary(
+        devices=3,
+        devices_max=8,
+        omitted=1,
+        ep_in=7,
+        ep_in_max=7,
+        ep_out=2,
+        ep_out_max=7,
+        ifaces=9,
+        ifaces_max=32,
+        err_code="ep_in_full",
+    )
+    collector.observe(
+        _usb_ann("usb-desk", 1, usb=u1, media={"host": "192.0.2.20", "port": 3240}),
+        0.0,
+        source_host="192.0.2.99",
+    )
+    # Identical repeated announcement must NOT double-count the same error.
+    collector.observe(
+        _usb_ann("usb-desk", 2, usb=u1, media={"host": "192.0.2.20", "port": 3240}),
+        1.0,
+    )
+    snap1 = collector.snapshot(1.0)
+    desk = snap1.devices[0]
+    assert desk.usb == u1
+    assert desk.usb_errors == {"ep_in_full": 1}
+    assert desk.admin_host == "192.0.2.20"
+
+    # A second omitted leaf increments the transition counter.
+    u2 = UsbResourceSummary(
+        devices=3,
+        devices_max=8,
+        omitted=2,
+        ep_in=7,
+        ep_in_max=7,
+        ep_out=2,
+        ep_out_max=7,
+        ifaces=9,
+        ifaces_max=32,
+        err_code="ep_in_full",
+    )
+    collector.observe(_usb_ann("usb-desk", 3, usb=u2), 2.0)
+    assert collector.snapshot(2.0).devices[0].usb_errors == {"ep_in_full": 2}
+
+    # Clear error, then observe a driver-error EVT -> classifies into usb_errors.
+    u_ok = UsbResourceSummary(
+        devices=2,
+        devices_max=8,
+        omitted=0,
+        ep_in=4,
+        ep_in_max=7,
+        ep_out=1,
+        ep_out_max=7,
+        ifaces=5,
+        ifaces_max=32,
+        err_code=None,
+    )
+    collector.observe(_usb_ann("usb-desk", 4, usb=u_ok), 3.0)
+    drv_evt = encode(
+        FrameType.EVT,
+        "usb-desk",
+        5,
+        1000.0,
+        {"event": "driver-error", "detail": {"detail": "UDC ep_enable fault"}},
+        PSK,
+    )
+    collector.observe(drv_evt, 3.5)
+    assert collector.snapshot(3.5).devices[0].usb_errors == {
+        "ep_in_full": 2,
+        "udc_fault": 1,
+    }
+
+    # Consumer without media.host falls back to observed datagram source_host.
+    collector.observe(
+        _usb_ann("usb-pc", 1, role="consumer", usb=u_ok),
+        4.0,
+        source_host="192.0.2.21",
+    )
+    by_id = {dev.node_id: dev for dev in collector.snapshot(4.0).devices}
+    assert by_id["usb-pc"].admin_host == "192.0.2.21"

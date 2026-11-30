@@ -151,16 +151,30 @@ if [ "$cmd" = device ]; then
 	resolved_busids=""
 	for b in $busids; do
 		if [ "$b" = "auto" ]; then
+			usb_sysfs="${YOKE_USB_SYSFS:-/sys/bus/usb/devices}"
 			found_usb=""
-			for dev in /sys/bus/usb/devices/*; do
+			# Prefer top-level USB ports (no '.' in port path): when a root port
+			# holds a USB hub (bDeviceClass == 09), select the hub root busid so
+			# yoke-usbip-tlsd multiplexes all leaves instead of pinning one leaf
+			# (ADR 0038).
+			for dev in "$usb_sysfs"/*; do
 				[ -d "$dev" ] || continue
 				bn="$(basename -- "$dev")"
-				matches "$bn" '^[0-9]+-[0-9]+(\.[0-9]+)*$' || continue
-				[ -r "$dev/idVendor" ] || continue
-				cls="$(cat "$dev/bDeviceClass" 2>/dev/null || true)"
-				[ "$cls" != "09" ] || continue
+				matches "$bn" '^[0-9]+-[0-9]+$' || continue
+				[ -r "$dev/idVendor" ] || [ -r "$dev/bDeviceClass" ] || continue
 				found_usb="$found_usb $bn"
 			done
+			if [ -z "$found_usb" ]; then
+				for dev in "$usb_sysfs"/*; do
+					[ -d "$dev" ] || continue
+					bn="$(basename -- "$dev")"
+					matches "$bn" '^[0-9]+-[0-9]+(\.[0-9]+)*$' || continue
+					[ -r "$dev/idVendor" ] || continue
+					cls="$(cat "$dev/bDeviceClass" 2>/dev/null || true)"
+					[ "$cls" != "09" ] || continue
+					found_usb="$found_usb $bn"
+				done
+			fi
 			if [ -n "$found_usb" ]; then
 				resolved_busids="$resolved_busids $found_usb"
 			else

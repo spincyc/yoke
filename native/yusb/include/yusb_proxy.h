@@ -188,6 +188,9 @@ typedef struct {
     const char *rejected;    /* "" or why the device cannot be presented */
     bool yx;                 /* ADR 0028 extension negotiated */
     yusb_yx_params_t yx_params;
+    uint8_t ep_in;           /* active (or config 0 demand) IN endpoint count (ADR 0038) */
+    uint8_t ep_out;          /* active (or config 0 demand) OUT endpoint count */
+    uint8_t ifaces;          /* active (or config 0) interface count */
 } yusb_proxy_status_t;
 
 typedef struct yusb_proxy yusb_proxy_t;

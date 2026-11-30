@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import copy
 import sys
+import time
 from dataclasses import replace
 from types import ModuleType
 from typing import Any
 
 import pytest
 
+from yoke.core.types import Body, UsbResourceSummary
 from yoke.telemetry import tui
 from yoke.telemetry.collector import DebugContext
-from yoke.telemetry.demo import demo_debug_context, demo_snapshot
-from yoke.telemetry.model import Snapshot
+from yoke.telemetry.demo import demo_debug_context, demo_snapshot, demo_usb_topology
+from yoke.telemetry.model import DeviceSnapshot, Snapshot
 from yoke.telemetry.tui import (
     HISTORY_LENGTH,
     SORT_KEYS,
@@ -767,3 +769,369 @@ def test_tui_displays_sanitized_version_in_plain_and_rich_views() -> None:
     )
     assert "\x1b" not in rich_bad
     assert "v9.9?[31m?" in rich_bad
+
+
+def test_usb_column_saturation_colors_detail_and_inspect_fallback() -> None:
+    snap = demo_snapshot(12.0)
+    # Add healthy green (<80%) and amber (>=80%) USB devices + healthy 1/1 computer box.
+    extra_devices = (
+        DeviceSnapshot(
+            node_id="usb-green",
+            name="Green Hub (demo)",
+            kind="usb",
+            role="producer",
+            state="active",
+            live=True,
+            last_seen_age_seconds=0.2,
+            pairing_producer=None,
+            driver_detail="2 devices exported",
+            control_frames=10,
+            control_bytes=2000,
+            events={},
+            usb=UsbResourceSummary(
+                devices=2,
+                devices_max=8,
+                ep_in=3,
+                ep_in_max=7,
+                ep_out=1,
+                ep_out_max=7,
+                ifaces=3,
+                ifaces_max=32,
+            ),
+        ),
+        DeviceSnapshot(
+            node_id="usb-amber",
+            name="Amber Hub (demo)",
+            kind="usb",
+            role="producer",
+            state="active",
+            live=True,
+            last_seen_age_seconds=0.2,
+            pairing_producer=None,
+            driver_detail="6/7 IN",
+            control_frames=10,
+            control_bytes=2000,
+            events={},
+            usb=UsbResourceSummary(
+                devices=3,
+                devices_max=8,
+                ep_in=6,
+                ep_in_max=7,
+                ep_out=1,
+                ep_out_max=7,
+                ifaces=6,
+                ifaces_max=32,
+            ),
+        ),
+        DeviceSnapshot(
+            node_id="usb-pc-ok",
+            name="Healthy PC (demo)",
+            kind="usb",
+            role="consumer",
+            state="active",
+            live=True,
+            last_seen_age_seconds=0.2,
+            pairing_producer="usb-green",
+            driver_detail="configured",
+            control_frames=10,
+            control_bytes=2000,
+            events={},
+            usb=UsbResourceSummary(
+                devices=1,
+                devices_max=1,
+                ep_in=2,
+                ep_in_max=7,
+                ep_out=1,
+                ep_out_max=7,
+                ifaces=3,
+                ifaces_max=32,
+            ),
+        ),
+    )
+    extended = replace(snap, devices=(*snap.devices, *extra_devices))
+    state = ViewState(selected_node_id="usb-desk")
+    state.observe(extended)
+
+    # Plain ASCII 120x36
+    plain_lines = render(extended, width=120, height=36, state=state)
+    plain_text = "\n".join(plain_lines)
+    assert "1 usb err" in plain_text
+    assert "3/8 7/7IN !1" in plain_text
+    assert "1/1 7/7IN" in plain_text
+    assert "USB: 3/8 dev | 7/7 IN | 2/7 OUT | 9/32 ifaces [1 omitted: ep_in_full]" in (
+        plain_text
+    )
+
+    # Narrow 60x20 falls back to compact "3/8 !1"
+    narrow_text = "\n".join(render(snap, width=60, height=20, state=state))
+    assert "3/8 !1" in narrow_text
+
+    # Rich 120x36 color checks (select HDMI so USB cells use unselected styles).
+    rich_state = ViewState(selected_node_id="camera-east")
+    rich_state.observe(extended)
+    rich_rows = render_rich(extended, width=120, height=36, state=rich_state)
+    rich_plain = "\n".join("".join(t for t, _ in row) for row in rich_rows)
+    assert "1 usb err" in rich_plain
+    assert "3/8 7/7↑ !1" in rich_plain
+
+    def row_styles_for(node_id: str) -> dict[str, str]:
+        for row in rich_rows:
+            joined = "".join(t for t, _ in row)
+            if f"▸ {node_id} " in joined or f"▾ {node_id} " in joined:
+                return {t.strip(): s for t, s in row if t.strip()}
+        return {}
+
+    assert row_styles_for("usb-desk")["3/8 7/7↑ !1"] == "state_error"
+    assert row_styles_for("usb-workstation")["1/1 7/7↑"] == "state_error"
+    assert row_styles_for("usb-amber")["3/8 6/7↑"] == "state_pending"
+    assert row_styles_for("usb-green")["2/8 3/7↑"] == "state_active"
+    assert row_styles_for("usb-pc-ok")["1/1 2/7↑"] == "state_active"
+
+    # Selected detail pane (rich) shows full USB budget line.
+    desk_rich = "\n".join(
+        "".join(t for t, _ in row)
+        for row in render_rich(snap, width=120, height=36, state=state)
+    )
+    assert "USB: 3/8 dev · 7/7 IN · 2/7 OUT · 9/32 ifaces [1 omitted: ep_in_full]" in (
+        desk_rich
+    )
+
+    # Inspect modal fallback (debug=None, e.g. --url mode) still shows USB summary.
+    inspect_state = ViewState(selected_node_id="usb-desk", modal="inspect")
+    inspect_plain = "\n".join(
+        render(snap, width=100, height=28, state=inspect_state, debug=None)
+    )
+    inspect_rich = "\n".join(
+        "".join(t for t, _ in row)
+        for row in render_rich(
+            snap, width=100, height=28, state=inspect_state, debug=None
+        )
+    )
+    assert "USB:     3/8 dev | 7/7 IN | 2/7 OUT | 9/32 ifaces" in inspect_plain
+    assert "USB:     3/8 dev | 7/7 IN | 2/7 OUT | 9/32 ifaces" in inspect_rich
+
+
+def test_usb_sort_orders_errors_and_saturation_first_hdmi_last() -> None:
+    assert "usb" in SORT_KEYS
+    snap = demo_snapshot(12.0)
+    light_usb = replace(
+        next(d for d in snap.devices if d.node_id == "usb-desk"),
+        node_id="usb-light",
+        name="Light USB",
+        usb=UsbResourceSummary(
+            devices=1, devices_max=8, ep_in=1, ep_in_max=7, ep_out=0, ep_out_max=7
+        ),
+    )
+    no_summary_usb = replace(light_usb, node_id="usb-unknown", usb=None)
+    mixed = replace(snap, devices=(*snap.devices, light_usb, no_summary_usb))
+    state = ViewState(sort_index=SORT_KEYS.index("usb"))
+    ordered_ids = [d.node_id for d in state.ordered_devices(mixed)]
+    # usb-desk (omitted + ep_in_full) first, usb-workstation (7/7 IN) second,
+    # usb-light third, usb-unknown fourth, then HDMI devices last.
+    assert ordered_ids[:4] == [
+        "usb-desk",
+        "usb-workstation",
+        "usb-light",
+        "usb-unknown",
+    ]
+    assert all(
+        next(d for d in mixed.devices if d.node_id == nid).kind == "hdmi"
+        for nid in ordered_ids[4:]
+    )
+
+
+def test_usb_chain_dropdown_toggle_render_sanitization_and_fallback() -> None:
+    snap = demo_snapshot(12.0)
+    topo = demo_usb_topology("usb-desk")
+    assert topo is not None
+    state = ViewState(selected_node_id="usb-desk")
+    state.observe(snap)
+
+    # Toggle open/close with c, Tab, right, left.
+    for toggle_key in ("c", "\t", "tab", "right"):
+        assert state.handle_key(toggle_key, snap)
+        assert "usb-desk" in state.expanded_usb_nodes
+        assert state.handle_key(toggle_key, snap)
+        assert "usb-desk" not in state.expanded_usb_nodes
+    assert state.handle_key("right", snap)
+    assert "usb-desk" in state.expanded_usb_nodes
+    assert state.handle_key("left", snap)
+    assert "usb-desk" not in state.expanded_usb_nodes
+
+    # Pressing 'c' on an HDMI node refuses cleanly without expanding.
+    hdmi_state = ViewState(selected_node_id="camera-east")
+    assert hdmi_state.handle_key("c", snap)
+    assert not hdmi_state.expanded_usb_nodes
+    assert hdmi_state.action_ok is False
+    assert "not usb" in (hdmi_state.action_status or "")
+
+    # Deterministic offline rendering via expanded_usb/usb_topologies (no mutation).
+    before = copy.deepcopy(state)
+    plain_exp = render(
+        snap,
+        width=120,
+        height=36,
+        state=state,
+        expanded_usb={"usb-desk"},
+        usb_topologies={"usb-desk": topo},
+    )
+    assert state == before
+    assert len(plain_exp) == 36 and all(len(line) == 120 for line in plain_exp)
+    assert all(" " <= ch <= "~" for line in plain_exp for ch in line)
+    plain_text = "\n".join(plain_exp)
+    assert "1-1 [HUB] Genesys Logic USB2.1 Hub" in plain_text
+    assert "1-1.4 [HUB] Terminus 4-Port Internal Hub" in plain_text
+    assert "1-1.4.2 [OMITTED] Corsair Gaming Mouse" in plain_text
+    assert "Error [ep_in_full] 1-1.4.2:" in plain_text
+
+    rich_exp = render_rich(
+        snap,
+        width=120,
+        height=36,
+        state=state,
+        expanded_usb={"usb-desk"},
+        usb_topologies={"usb-desk": topo},
+    )
+    assert state == before
+    assert len(rich_exp) == 36
+    rich_plain = ["".join(t for t, _ in row) for row in rich_exp]
+    assert all(len(line) == 120 for line in rich_plain)
+    rich_text = "\n".join(rich_plain)
+    assert "▾ usb-desk" in rich_text
+    assert "1-1.4.2 [OMITTED]" in rich_text
+    assert "Error [ep_in_full]" in rich_text
+    # Omitted and Error lines must carry error styling.
+    omitted_styles = {
+        style
+        for row in rich_exp
+        for text, style in row
+        if "[OMITTED]" in text or "Error [ep_in_full]" in text
+    }
+    assert omitted_styles == {"state_error"}
+
+    # Untrusted USB descriptor strings in topology cannot inject escape sequences.
+    poisoned_topo = copy.deepcopy(topo)
+    poisoned_topo["roots"][0]["children"][0]["product_name"] = (
+        "Bad\x1b[31m\u202e\U0001f600Dev"
+    )
+    poisoned_rich = render_rich(
+        snap,
+        width=120,
+        height=36,
+        state=state,
+        expanded_usb={"usb-desk"},
+        usb_topologies={"usb-desk": poisoned_topo},
+    )
+    joined_poisoned = "\n".join("".join(t for t, _ in row) for row in poisoned_rich)
+    assert "\x1b" not in joined_poisoned
+    assert "\u202e" not in joined_poisoned
+    assert "\U0001f600" not in joined_poisoned
+    assert "Bad?[31m??Dev" in joined_poisoned
+
+    # Fallback rendering when topology is missing or ywp-fallback.
+    fallback_plain = "\n".join(
+        render(
+            snap,
+            width=120,
+            height=36,
+            state=state,
+            expanded_usb={"usb-desk"},
+            usb_topologies={},
+        )
+    )
+    assert "USB Budget: 3/8 dev | 7/7 IN" in fallback_plain
+    assert "admin :9755 unreachable" in fallback_plain
+
+    ywp_fallback_doc: Body = {
+        "schema_version": 1,
+        "source": "ywp-fallback",
+        "summary": topo["summary"],
+        "roots": [],
+        "errors": [],
+    }
+    fallback_rich = "\n".join(
+        "".join(t for t, _ in row)
+        for row in render_rich(
+            snap,
+            width=120,
+            height=36,
+            state=state,
+            expanded_usb={"usb-desk"},
+            usb_topologies={"usb-desk": ywp_fallback_doc},
+        )
+    )
+    assert "admin :9755 unreachable" in fallback_rich
+    assert "(no USB devices attached)" not in fallback_rich
+
+    # Help modal advertises c/Tab USB chain and usb sort key.
+    help_text = "\n".join(
+        render(snap, width=80, height=24, state=ViewState(show_help=True))
+    )
+    assert "c / Tab / ->" in help_text
+    assert "name/type/state/usb/age" in help_text
+
+
+def test_interactive_screen_async_usb_topology_fetch_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(tui.time, "monotonic", lambda: clock[0])
+    # Ordered by name: display-den (0), usb-desk (1). Move j, Right, wait, Left, q.
+    terminal = _terminal()
+    terminal.KEY_RIGHT = 261  # type: ignore[attr-defined]
+    terminal.KEY_LEFT = 260  # type: ignore[attr-defined]
+    fetched: list[str] = []
+
+    def fake_fetch(device: DeviceSnapshot) -> Body | None:
+        fetched.append(device.node_id)
+        return demo_usb_topology(device.node_id)
+
+    screen = _Screen([ord("j"), 261, -1, -1, 260, ord("q")], clock)
+    orig_getch = screen.getch
+
+    def slow_getch() -> int:
+        time.sleep(0.02)
+        return orig_getch()
+
+    screen.getch = slow_getch  # type: ignore[method-assign]
+    assert (
+        tui._run_screen(
+            screen,  # type: ignore[arg-type]
+            terminal,
+            lambda: demo_snapshot(clock[0]),
+            1.0,
+            fetch_topology=fake_fetch,
+        )
+        == 0
+    )
+    assert "usb-desk" in fetched
+    assert any("Genesys Logic USB2.1 Hub" in frame for frame in screen.frames)
+    # After KEY_LEFT collapses the dropdown, the final frame hides the hub tree.
+    assert "Genesys Logic USB2.1 Hub" not in screen.frames[-1]
+
+    # Failing fetch_topology degrades gracefully to YWP/1 summary without crashing.
+    clock2 = [0.0]
+    monkeypatch.setattr(tui.time, "monotonic", lambda: clock2[0])
+
+    def failing_fetch(_device: DeviceSnapshot) -> Body | None:
+        raise OSError("connection refused")
+
+    screen2 = _Screen([ord("j"), ord("c"), -1, -1, ord("q")], clock2)
+    orig_getch2 = screen2.getch
+
+    def slow_getch2() -> int:
+        time.sleep(0.02)
+        return orig_getch2()
+
+    screen2.getch = slow_getch2  # type: ignore[method-assign]
+    assert (
+        tui._run_screen(
+            screen2,  # type: ignore[arg-type]
+            terminal,
+            lambda: demo_snapshot(clock2[0]),
+            1.0,
+            fetch_topology=failing_fetch,
+        )
+        == 0
+    )
+    assert any("admin :9755 unreachable" in frame for frame in screen2.frames)

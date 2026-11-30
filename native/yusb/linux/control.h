@@ -58,6 +58,20 @@ typedef struct {
     uint64_t value;
 } yctl_counter_t;
 
+/* Optional ADR 0038 USB resource summary embedded in WorkerStatus. */
+typedef struct {
+    uint16_t devices;
+    uint16_t devices_max;
+    uint16_t omitted;
+    uint16_t ep_in;
+    uint16_t ep_in_max;
+    uint16_t ep_out;
+    uint16_t ep_out_max;
+    uint16_t ifaces;
+    uint16_t ifaces_max;
+    const char *err_code;   /* NULL or "" when clear; else ADR 0038 bounded code */
+} yctl_usb_t;
+
 /* control.WorkerStatus. Strings are UTF-8; detail is cut to 500 bytes on a
  * character boundary. */
 typedef struct {
@@ -73,6 +87,7 @@ typedef struct {
     size_t counter_count;
     uint32_t reconnects;
     double updated;                  /* wall-clock seconds, like time.time() */
+    const yctl_usb_t *usb;           /* optional ADR 0038 summary; NULL omits "usb" */
 } yctl_status_t;
 
 /* control.encode({"ok": true, "status": ...}): sorted keys at every level,

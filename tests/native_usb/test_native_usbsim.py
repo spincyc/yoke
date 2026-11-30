@@ -12,6 +12,7 @@ test. Simulated software evidence only.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import socket
 import struct
 import time
@@ -29,6 +30,7 @@ from tests.test_usb_proxy import (
     expected_device,
     remote_answer,
 )
+from tests.usbsim import build as desc_build
 from tests.usbsim.classes import CdcHost, HidHost, MassStorageHost
 from tests.usbsim.device import DeviceModel
 from tests.usbsim.devices import (
@@ -51,7 +53,7 @@ from tests.usbsim.host import HostProtocolError, HostTimeoutError, StallError
 from tests.usbsim.native import BUSID, NativeRig, make_native_rig, wait_for
 from tests.usbsim.udc import dwc3_like_endpoints
 
-from yoke.usb import ch9
+from yoke.usb import ch9, rawgadget
 from yoke.usb.ch9 import Setup, Speed
 from yoke.usb.control import Target
 from yoke.usb.descriptors import parse_configuration
@@ -699,3 +701,76 @@ def test_route_change_aborts_a_session_build_in_progress() -> None:
             assert status.state == "idle"
     finally:
         silent.close()
+
+
+# --- ADR 0038: WorkerStatus.usb, YUSB_ERR_NOMEM -> rejected, px_fault -------
+
+
+def test_worker_status_usb_reports_udc_eps_info_and_active_counts() -> None:
+    device = Loopback()
+    with enumerated(device, udc_endpoints=dwc3_like_endpoints(4)) as rig:
+        status = rig.wait_state("configured")
+        assert status.usb == {
+            "devices": 1,
+            "devices_max": 1,
+            "omitted": 0,
+            "ep_in": 1,
+            "ep_in_max": 4,
+            "ep_out": 1,
+            "ep_out_max": 4,
+            "ifaces": 1,
+            "ifaces_max": 32,
+        }
+        idle = rig.route(None)
+        assert idle.state == "idle"
+        assert idle.usb is None
+
+
+def test_many_endpoints_rejected_reports_ep_in_full_in_worker_status_usb() -> None:
+    device = ManyEndpointsDevice()
+    with native(device) as rig:
+        status = rig.wait_state("rejected")
+        assert status.usb is not None
+        assert status.usb["devices"] == 0
+        assert status.usb["devices_max"] == 1
+        assert status.usb["ep_in"] == 9
+        assert status.usb["ep_in_max"] == 7
+        assert status.usb["err_code"] == "ep_in_full"
+
+
+def test_descriptor_nomem_enters_rejected_with_descriptor_limit() -> None:
+    alts = b"".join(
+        desc_build.interface(0, alternate=a, endpoints=0, cls=0xFF) for a in range(65)
+    )
+    device = DeviceModel(
+        speed=Speed.HIGH,
+        device=desc_build.device(vendor=0x1209, product=0x4999, bcd_usb=0x0200),
+        configurations=[desc_build.configuration(alts, interfaces=1)],
+    )
+    with native(device) as rig:
+        status = rig.wait_state("rejected")
+        assert "descriptor limit exceeded" in status.detail
+        assert status.usb is not None
+        assert status.usb["devices"] == 0
+        assert status.usb["err_code"] == "descriptor_limit"
+
+
+def test_px_fault_surfaces_detail_and_udc_fault_err_code() -> None:
+    device = Loopback()
+    with native(device) as rig:
+        original_ioctl = rig.kernel.ioctl
+
+        def fail_ep_enable(fd: int, request: int, arg: bytearray | int) -> int:
+            if request == rawgadget.USB_RAW_IOCTL_EP_ENABLE:
+                raise OSError(errno.EBUSY, "udc ep busy")
+            return original_ioctl(fd, request, arg)
+
+        rig.kernel.ioctl = fail_ep_enable  # type: ignore[method-assign]
+        rig.host.attach()
+        with pytest.raises(StallError):
+            rig.host.enumerate("linux")
+        wait_for(lambda: "UDC could not configure" in rig.status().detail, timeout=5.0)
+        status = rig.status()
+        assert "UDC could not configure" in status.detail
+        assert status.usb is not None
+        assert status.usb["err_code"] == "udc_fault"

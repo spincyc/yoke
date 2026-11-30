@@ -198,10 +198,19 @@ startup (after state restore), and immediately after any state change.
   `[0, ""]` when never paired). Producers set `pairing: null`.
 - `driver_status` is optional evidence from the local backend: `detail` is
   a non-empty human string of at most 128 UTF-8 bytes (truncated at a
-  character boundary). Senders omit the member when there is no detail and
-  omit it first when the frame budget is tight; receivers MUST NOT require
-  it and ignore other members inside it. `err` is likewise bounded human
-  text, shortened to fit the frame budget.
+  character boundary). USB drivers may also include an optional compact
+  `usb` object summarizing lane capacity and saturation (ADR 0038):
+  integer counters `devices`, `devices_max`, `omitted`, `ep_in`,
+  `ep_in_max`, `ep_out`, `ep_out_max`, `ifaces`, `ifaces_max` (each
+  `0..1024`) and an optional bounded `err_code` string (`ep_in_full`,
+  `ep_out_full`, `max_devices`, `max_ifaces`, `config_too_large`,
+  `speed_mismatch`, `udc_fault`, `descriptor_limit`, `import_failed`,
+  `unbound`, or `other`). Full USB device chains belong on LAN HTTP
+  (`/v1/usb/topology`), never in YWP/1 frames. Senders omit `driver_status`
+  when it has neither `detail` nor `usb`, and omit it first when the frame
+  budget is tight; receivers MUST NOT require it and ignore other members
+  inside it. `err` is likewise bounded human text, shortened to fit the
+  frame budget.
 - Producers MUST include `media`, an opaque **driver-defined** object
   that the paired consumer's driver of the same `kind` knows how to
   consume; the control plane never interprets it (ADR 0002). It MUST be

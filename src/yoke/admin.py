@@ -55,6 +55,14 @@ from yoke.update import (
     UpdateError,
     verify_bundle,
 )
+from yoke.usb.control import DEFAULT_SOCKET
+from yoke.usb_topology import (
+    DEFAULT_SYSFS_UDC,
+    DEFAULT_SYSFS_USB,
+    DEFAULT_TLSD_STATUS,
+    build_computer_usb_topology,
+    build_device_usb_topology,
+)
 
 DEFAULT_ADMIN_PORT = 9755
 ADMIN_AUTH_DOMAIN = "yoke-admin-v1"
@@ -452,9 +460,12 @@ class AdminConfig:
     signed_firmware_policy: str = "auto"
     release_channel_url: str | None = None
     firmware_cooldown_seconds: float = 15.0
-    usb_sysfs_root: Path = Path("/sys/bus/usb/devices")
+    usb_sysfs_root: Path = DEFAULT_SYSFS_USB
     state_file: Path = Path("/var/lib/yoke/state.json")
     scrypt_n: int = admin_auth._SCRYPT_N
+    tlsd_status_path: Path = DEFAULT_TLSD_STATUS
+    gadget_socket_path: str = DEFAULT_SOCKET
+    udc_sysfs_root: Path = DEFAULT_SYSFS_UDC
 
     def __post_init__(self) -> None:
         try:
@@ -713,6 +724,93 @@ class _AdminBackend:
             )
         return devices
 
+    def _detect_auto_usb_busids(self) -> list[str]:
+        root = self.cfg.usb_sysfs_root
+        if root.is_dir():
+            try:
+                entries = sorted(root.iterdir(), key=lambda p: p.name)
+            except OSError:
+                entries = []
+            valid_names = [
+                entry.name
+                for entry in entries
+                if _BUSID_RE.fullmatch(entry.name) and entry.is_dir()
+            ]
+            top_hubs: list[str] = []
+            for entry in entries:
+                name = entry.name
+                if "." in name or not _BUSID_RE.fullmatch(name) or not entry.is_dir():
+                    continue
+                dev_class = (_read_optional_text(entry / "bDeviceClass") or "").lower()
+                if dev_class == "09":
+                    top_hubs.append(name)
+            if top_hubs:
+                populated = [
+                    hub
+                    for hub in top_hubs
+                    if any(n.startswith(f"{hub}.") for n in valid_names)
+                ]
+                return populated if populated else top_hubs
+        detected = [dev["busid"] for dev in self.list_usb_devices()]
+        return detected if detected else ["1-1"]
+
+    def usb_topology(self) -> dict[str, Any]:
+        """Return live USB resource usage, hub/device chain, and errors (ADR 0038)."""
+        agent_cfg: config_mod.AgentConfig | None = None
+        if self.cfg.config_path.exists():
+            with contextlib.suppress(config_mod.ConfigError, OSError):
+                agent_cfg = config_mod.load(self.cfg.config_path)
+
+        node_id: str | None = agent_cfg.node.node_id if agent_cfg is not None else None
+        role = self._appliance_role()
+        if role is None and agent_cfg is not None:
+            driver_type = agent_cfg.driver.get("type")
+            if driver_type == "usb-gadget":
+                role = "computer"
+            elif driver_type == "usbip":
+                role = "device"
+            elif agent_cfg.node.role.value == "consumer":
+                role = "computer"
+            elif agent_cfg.node.role.value == "producer":
+                role = "device"
+
+        if role == "computer":
+            udc = ""
+            socket_path = self.cfg.gadget_socket_path
+            if agent_cfg is not None:
+                raw_udc = agent_cfg.driver.get("udc")
+                if isinstance(raw_udc, str) and raw_udc.strip():
+                    udc = raw_udc.strip()
+                raw_sock = agent_cfg.driver.get("socket")
+                if (
+                    socket_path == DEFAULT_SOCKET
+                    and isinstance(raw_sock, str)
+                    and raw_sock.strip()
+                ):
+                    socket_path = raw_sock.strip()
+            return build_computer_usb_topology(
+                udc=udc,
+                socket_path=socket_path,
+                sysfs_udc=self.cfg.udc_sysfs_root,
+                node_id=node_id,
+            )
+
+        configured_busids: list[str] | None = None
+        if agent_cfg is not None:
+            raw_busids = agent_cfg.driver.get("busids")
+            if isinstance(raw_busids, list):
+                cleaned = [
+                    b.strip() for b in raw_busids if isinstance(b, str) and b.strip()
+                ]
+                if cleaned:
+                    configured_busids = cleaned
+        return build_device_usb_topology(
+            sysfs_dir=self.cfg.usb_sysfs_root,
+            tlsd_status_path=self.cfg.tlsd_status_path,
+            configured_busids=configured_busids,
+            node_id=node_id,
+        )
+
     def discover_fleet(self) -> list[dict[str, Any]]:
         if self._discover_fn is not None:
             found = self._discover_fn()
@@ -767,8 +865,7 @@ class _AdminBackend:
         if role == "device":
             raw_busids = busids or ["auto"]
             if raw_busids == ["auto"]:
-                detected = [dev["busid"] for dev in self.list_usb_devices()]
-                resolved_busids = detected if detected else ["1-1"]
+                resolved_busids = self._detect_auto_usb_busids()
             else:
                 for bid in raw_busids:
                     if not isinstance(bid, str) or not _BUSID_RE.fullmatch(bid):
@@ -1519,7 +1616,11 @@ class _AdminHandler(BaseHTTPRequestHandler):
             path, query = self._parse_request_target()
             if path == "/" and not query:
                 self._send_html(
-                    200, render_admin_status_html(self._backend.status_payload())
+                    200,
+                    render_admin_status_html(
+                        self._backend.status_payload(),
+                        usb_topology=self._backend.usb_topology(),
+                    ),
                 )
                 return
             if path == "/assets/admin.js" and not query:
@@ -1530,6 +1631,9 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/usb/devices" and not query:
                 self._send_json(200, {"devices": self._backend.list_usb_devices()})
+                return
+            if path == "/v1/usb/topology" and not query:
+                self._send_json(200, self._backend.usb_topology())
                 return
             if path == "/v1/fleet" and not query:
                 self._send_json(200, {"devices": self._backend.discover_fleet()})

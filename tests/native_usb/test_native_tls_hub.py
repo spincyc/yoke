@@ -10,6 +10,7 @@ OpenSSL TLS 1.3 external-PSK handshakes against ``FakeUsbipd`` and
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import select
 import shutil
@@ -22,12 +23,20 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from conftest import HERE, USB, library_sources
 from conftest import build as build_unit
+from tests.usbsim import build as desc_build
 from tests.usbsim.classes import HidHost
 from tests.usbsim.device import DeviceModel
-from tests.usbsim.devices import HidKeyboard, HidMouse, IsoAudioDevice, Loopback
+from tests.usbsim.devices import (
+    FullSpeedOnly,
+    HidKeyboard,
+    HidMouse,
+    IsoAudioDevice,
+    Loopback,
+)
 from tests.usbsim.host import UsbHost
 from tests.usbsim.native import (
     BUSID,
@@ -162,6 +171,7 @@ class _TlsdProc:
         psk_file: Path | None = None,
         plain: bool = False,
         sysfs: Path | None = None,
+        status_file: Path | None = None,
         extra: tuple[str, ...] = (),
         env_extra: dict[str, str] | None = None,
     ) -> None:
@@ -184,6 +194,8 @@ class _TlsdProc:
             cmd += ["--plain"]
         if sysfs is not None:
             cmd += ["--sysfs", str(sysfs)]
+        if status_file is not None:
+            cmd += ["--status-file", str(status_file)]
         env = dict(os.environ)
         env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=0")
         env.setdefault("TSAN_OPTIONS", "halt_on_error=0:second_deadlock_stack=1")
@@ -229,6 +241,7 @@ def _tls_rig(
     server_psk: Path | None,
     worker_psk: Path | None,
     sysfs: Path | None = None,
+    status_file: Path | None = None,
     plain_server: bool = False,
     sniff: bool = False,
     worker_env: dict[str, str] | None = None,
@@ -236,7 +249,13 @@ def _tls_rig(
 ) -> Iterator[tuple[NativeRig, _TlsdProc, _SniffRelay | None]]:
     usbipd = FakeUsbipd(devices)
     up_addr = usbipd.listen()
-    tlsd = _TlsdProc(up_addr, psk_file=server_psk, plain=plain_server, sysfs=sysfs)
+    tlsd = _TlsdProc(
+        up_addr,
+        psk_file=server_psk,
+        plain=plain_server,
+        sysfs=sysfs,
+        status_file=status_file,
+    )
     relay = _SniffRelay(tlsd.address) if sniff else None
     target_addr = relay.address if relay is not None else tlsd.address
     kernel = FakeRawGadgetKernel()
@@ -614,3 +633,298 @@ def test_hub_hotplug_upgrades_single_device_to_composite(tmp_path: Path) -> None
         rig.host.transfer_out(bulk_out, b"hello-over-hub-tls")
         assert rig.host.transfer_in(bulk_in, 512) == b"hello-over-hub-tls"
         assert struct.unpack("<H", seen2.device[8:10])[0] == 0x1D6B
+
+
+# --- Atomic status JSON, saturation omission, overflow & mixed-speed (ADR 0038) ---
+
+
+def _make_int_device(
+    *,
+    vid: int = 0x1209,
+    pid: int = 0x4001,
+    n_in: int = 1,
+    n_out: int = 0,
+    speed: Speed = Speed.FULL,
+) -> DeviceModel:
+    eps = [
+        desc_build.endpoint(0x81 + i, ch9.XFER_INT, 8, interval=10) for i in range(n_in)
+    ] + [
+        desc_build.endpoint(0x01 + i, ch9.XFER_INT, 8, interval=10)
+        for i in range(n_out)
+    ]
+    body = desc_build.interface(0, endpoints=len(eps), cls=0xFF) + b"".join(eps)
+    return DeviceModel(
+        speed=speed,
+        device=desc_build.device(vendor=vid, product=pid, bcd_usb=0x0200),
+        configurations=[desc_build.configuration(body, interfaces=1)],
+    )
+
+
+def _read_status(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    return data
+
+
+def test_tlsd_status_file_direct_and_teardown(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    kbd = HidKeyboard()
+    with _tls_rig(
+        {BUSID: kbd},
+        server_psk=psk,
+        worker_psk=psk,
+        status_file=status_path,
+    ) as (rig, _tlsd, _relay):
+        wait_for(
+            lambda: (
+                status_path.is_file()
+                and _read_status(status_path)
+                .get("roots", {})
+                .get(BUSID, {})
+                .get("active")
+                is True
+            ),
+            timeout=10.0,
+        )
+        doc = _read_status(status_path)
+        assert doc["schema_version"] == 1
+        assert isinstance(doc["updated"], float)
+        root = doc["roots"][BUSID]
+        assert root["busid"] == BUSID
+        assert root["mode"] == "direct"
+        assert root["active"] is True
+        assert root["devices"] == 1
+        assert root["devices_max"] == 1
+        assert root["omitted"] == 0
+        assert root["err_code"] is None
+        assert root["error"] is None
+        assert len(root["children"]) == 1
+        assert root["children"][0]["status"] == "passthrough"
+
+        # Detach route -> tlsd marks root inactive atomically without temp leftovers.
+        rig.route(None)
+        wait_for(
+            lambda: _read_status(status_path)["roots"][BUSID]["active"] is False,
+            timeout=10.0,
+        )
+        assert not list(tmp_path.glob("status.json.tmp.*"))
+
+
+def test_tlsd_status_file_empty_hub_then_single_child(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    sysfs = _FakeSysfs(tmp_path / "sysfs")
+    sysfs.add_hub("1-1")
+    kbd = HidKeyboard()
+    with _tls_rig(
+        {"1-1.2": kbd},
+        server_psk=psk,
+        worker_psk=psk,
+        sysfs=sysfs.root,
+        status_file=status_path,
+    ) as (rig, _tlsd, _relay):
+        wait_for(
+            lambda: (
+                status_path.is_file()
+                and _read_status(status_path)
+                .get("roots", {})
+                .get("1-1", {})
+                .get("mode")
+                == "empty"
+            ),
+            timeout=10.0,
+        )
+        empty = _read_status(status_path)["roots"]["1-1"]
+        assert empty["active"] is False
+        assert empty["devices"] == 0
+        assert empty["devices_max"] == 8
+        assert empty["omitted"] == 0
+        assert empty["children"] == []
+
+        sysfs.add_device("1-1.2", bound=True)
+        wait_for(
+            lambda: (
+                _read_status(status_path)["roots"]["1-1"]["mode"] == "single"
+                and _read_status(status_path)["roots"]["1-1"]["active"] is True
+            ),
+            timeout=10.0,
+        )
+        single = _read_status(status_path)["roots"]["1-1"]
+        assert single["devices"] == 1
+        assert single["devices_max"] == 8
+        assert single["omitted"] == 0
+        assert single["err_code"] is None
+        assert len(single["children"]) == 1
+        assert single["children"][0]["busid"] == "1-1.2"
+        assert single["children"][0]["status"] == "passthrough"
+        rig.wait_state("presenting", "attached", timeout=10.0)
+
+
+def test_tlsd_status_file_composite_ep_saturation_omission(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    sysfs = _FakeSysfs(tmp_path / "sysfs")
+    sysfs.add_hub("1-1")
+    devices: dict[str, DeviceModel] = {}
+    for idx, busid in enumerate(("1-1.1", "1-1.2", "1-1.3"), start=1):
+        sysfs.add_device(busid, bound=True)
+        devices[busid] = _make_int_device(vid=0x1209, pid=0x4100 + idx, n_in=3, n_out=0)
+
+    with _tls_rig(
+        devices,
+        server_psk=psk,
+        worker_psk=psk,
+        sysfs=sysfs.root,
+        status_file=status_path,
+    ) as (rig, _tlsd, _relay):
+        rig.wait_state("presenting", "attached", timeout=10.0)
+        wait_for(
+            lambda: (
+                status_path.is_file()
+                and _read_status(status_path)
+                .get("roots", {})
+                .get("1-1", {})
+                .get("active")
+                is True
+            ),
+            timeout=10.0,
+        )
+        root = _read_status(status_path)["roots"]["1-1"]
+        assert root["mode"] == "composite"
+        assert root["devices"] == 2
+        assert root["devices_max"] == 8
+        assert root["omitted"] == 1
+        assert root["ep_in"] == 6
+        assert root["ep_in_max"] == 7
+        assert root["ep_out"] == 0
+        assert root["ep_out_max"] == 7
+        assert root["ifaces"] == 2
+        assert root["ifaces_max"] == 32
+        assert 0 < root["config_bytes"] <= 4096
+        assert root["config_bytes_max"] == 4096
+        assert root["err_code"] == "ep_in_full"
+        assert "1-1.3" in (root["error"] or "")
+
+        by_id = {ch["busid"]: ch for ch in root["children"]}
+        assert by_id["1-1.1"]["status"] == "included"
+        assert by_id["1-1.1"]["ep_in"] == 3
+        assert by_id["1-1.2"]["status"] == "included"
+        assert by_id["1-1.3"]["status"] == "omitted"
+        assert by_id["1-1.3"]["err_code"] == "ep_in_full"
+        assert "IN endpoints" in (by_id["1-1.3"]["reason"] or "")
+
+
+def test_tlsd_status_file_hub_overflow_gt8_sorted(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    sysfs = _FakeSysfs(tmp_path / "sysfs")
+    sysfs.add_hub("1-1")
+    busids = [f"1-1.{i}" for i in range(1, 11)]
+    devices: dict[str, DeviceModel] = {}
+    # Alternate 1 IN and 1 OUT endpoints so all 8 lexically first leaves fit
+    # within the 7 IN / 7 OUT composite endpoint budget.
+    for idx, busid in enumerate(sorted(busids)):
+        sysfs.add_device(busid, bound=True)
+        devices[busid] = _make_int_device(
+            vid=0x1209,
+            pid=0x4200 + idx,
+            n_in=1 if idx % 2 == 0 else 0,
+            n_out=0 if idx % 2 == 0 else 1,
+        )
+
+    with _tls_rig(
+        devices,
+        server_psk=psk,
+        worker_psk=psk,
+        sysfs=sysfs.root,
+        status_file=status_path,
+    ) as (rig, tlsd, _relay):
+        rig.wait_state("presenting", "attached", timeout=10.0)
+        wait_for(
+            lambda: (
+                status_path.is_file()
+                and _read_status(status_path)
+                .get("roots", {})
+                .get("1-1", {})
+                .get("active")
+                is True
+            ),
+            timeout=10.0,
+        )
+        root = _read_status(status_path)["roots"]["1-1"]
+        assert root["mode"] == "composite"
+        assert root["devices"] == 8
+        assert root["devices_max"] == 8
+        assert root["omitted"] == 2
+        assert root["err_code"] == "max_devices"
+
+        children = root["children"]
+        assert len(children) == 10
+        expected_included = [
+            "1-1.1",
+            "1-1.10",
+            "1-1.2",
+            "1-1.3",
+            "1-1.4",
+            "1-1.5",
+            "1-1.6",
+            "1-1.7",
+        ]
+        assert [c["busid"] for c in children[:8]] == expected_included
+        assert all(
+            c["status"] == "included" and c["err_code"] is None for c in children[:8]
+        )
+        assert [c["busid"] for c in children[8:]] == ["1-1.8", "1-1.9"]
+        for oc in children[8:]:
+            assert oc["status"] == "omitted"
+            assert oc["err_code"] == "max_devices"
+            assert oc["reason"] == "exceeds max 8 hub devices"
+        log = tlsd.output()
+        assert "WARNING" in log and "1-1.8" in log and "1-1.9" in log
+
+
+def test_tlsd_mixed_speed_fs_bulk_does_not_evict_hs_child(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    sysfs = _FakeSysfs(tmp_path / "sysfs")
+    sysfs.add_hub("1-1")
+    sysfs.add_device("1-1.1", bound=True)
+    sysfs.add_device("1-1.2", bound=True)
+    sysfs.add_device("1-1.3", bound=True)
+
+    devices: dict[str, DeviceModel] = {
+        "1-1.1": FullSpeedOnly(),  # FS Bulk at lowest busid
+        "1-1.2": Loopback(),  # High-Speed Bulk
+        "1-1.3": HidMouse(),  # FS Interrupt
+    }
+    with _tls_rig(
+        devices,
+        server_psk=psk,
+        worker_psk=psk,
+        sysfs=sysfs.root,
+        status_file=status_path,
+    ) as (rig, _tlsd, _relay):
+        rig.wait_state("presenting", "attached", timeout=10.0)
+        wait_for(
+            lambda: (
+                status_path.is_file()
+                and _read_status(status_path)
+                .get("roots", {})
+                .get("1-1", {})
+                .get("active")
+                is True
+            ),
+            timeout=10.0,
+        )
+        root = _read_status(status_path)["roots"]["1-1"]
+        assert root["mode"] == "composite"
+        assert root["speed"] == "high"
+        assert root["devices"] == 2
+        assert root["omitted"] == 1
+        assert root["err_code"] == "speed_mismatch"
+        by_id = {ch["busid"]: ch for ch in root["children"]}
+        assert by_id["1-1.1"]["status"] == "omitted"
+        assert by_id["1-1.1"]["err_code"] == "speed_mismatch"
+        assert by_id["1-1.2"]["status"] == "included"
+        assert by_id["1-1.3"]["status"] == "included"

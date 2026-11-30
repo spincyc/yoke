@@ -6,6 +6,9 @@ import hashlib
 import http.client
 import json
 import os
+import re
+import socket
+import tempfile
 import threading
 import time
 from collections.abc import Sequence
@@ -18,6 +21,7 @@ from yoke import admin, cli, statefile
 from yoke.core.types import VERSION_ZERO, Pairing, PersistedState
 from yoke.rename import RenameSpec
 from yoke.update import RunResult, build_bundle
+from yoke.usb import control as usb_control
 
 ROOT = Path(__file__).resolve().parents[1]
 VALID_PSK = b"a" * 64
@@ -1740,3 +1744,591 @@ def test_cli_agent_commission_only_creates_and_preserves_state(
     assert "unchanged" in out2
     second_state = statefile.load(state_path, allow_missing=False)
     assert second_state == first_state
+
+
+# -- ADR 0038: USB topology API, hub auto-detect, and Web UI parity ----------
+
+
+def _write_usb_sysfs_node(
+    root: Path,
+    busid: str,
+    *,
+    dev_class: str,
+    vendor: str,
+    product: str,
+    manufacturer: str = "",
+    product_name: str = "",
+    speed: str = "12",
+    driver_dir: Path | None = None,
+    ep_in: int = 0,
+    ep_out: int = 0,
+    ifaces: int = 1,
+) -> None:
+    dev_dir = root / busid
+    dev_dir.mkdir(parents=True, exist_ok=True)
+    (dev_dir / "bDeviceClass").write_text(f"{dev_class}\n", encoding="utf-8")
+    (dev_dir / "idVendor").write_text(f"{vendor}\n", encoding="utf-8")
+    (dev_dir / "idProduct").write_text(f"{product}\n", encoding="utf-8")
+    if manufacturer:
+        (dev_dir / "manufacturer").write_text(f"{manufacturer}\n", encoding="utf-8")
+    if product_name:
+        (dev_dir / "product").write_text(f"{product_name}\n", encoding="utf-8")
+    (dev_dir / "speed").write_text(f"{speed}\n", encoding="utf-8")
+    (dev_dir / "bNumInterfaces").write_text(f"{ifaces}\n", encoding="utf-8")
+    if driver_dir is not None:
+        (dev_dir / "driver").symlink_to(driver_dir)
+    if ep_in or ep_out:
+        iface_dir = dev_dir / f"{busid}:1.0"
+        iface_dir.mkdir(exist_ok=True)
+        for idx in range(1, ep_in + 1):
+            addr = 0x80 | idx
+            ep_dir = iface_dir / f"ep_{addr:02x}"
+            ep_dir.mkdir(exist_ok=True)
+            (ep_dir / "bEndpointAddress").write_text(f"{addr:02x}\n", encoding="utf-8")
+            (ep_dir / "bmAttributes").write_text("03\n", encoding="utf-8")
+            (ep_dir / "wMaxPacketSize").write_text("0040\n", encoding="utf-8")
+        for idx in range(1, ep_out + 1):
+            addr = idx
+            ep_dir = iface_dir / f"ep_{addr:02x}"
+            ep_dir.mkdir(exist_ok=True)
+            (ep_dir / "bEndpointAddress").write_text(f"{addr:02x}\n", encoding="utf-8")
+            (ep_dir / "bmAttributes").write_text("02\n", encoding="utf-8")
+            (ep_dir / "wMaxPacketSize").write_text("0040\n", encoding="utf-8")
+
+
+def test_usb_topology_device_nested_hub_tlsd_and_webui(tmp_path: Path) -> None:
+    psk_path = _make_psk(tmp_path)
+    role_dir = tmp_path / "roles"
+    role_dir.mkdir()
+    (role_dir / "role-device").touch()
+    usbip_driver = tmp_path / "drivers" / "usbip-host"
+    usbip_driver.mkdir(parents=True)
+
+    usb_sysfs = tmp_path / "usb-sysfs"
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "1-1",
+        dev_class="09",
+        vendor="1a40",
+        product="0101",
+        manufacturer="Terminus",
+        product_name='Root Hub <script>alert("h")</script>',
+        speed="480",
+    )
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "1-1.1",
+        dev_class="00",
+        vendor="046d",
+        product="c52b",
+        manufacturer="Logitech",
+        product_name="Unifying Receiver",
+        speed="12",
+        driver_dir=usbip_driver,
+        ep_in=4,
+        ep_out=1,
+        ifaces=3,
+    )
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "1-1.2",
+        dev_class="09",
+        vendor="05e3",
+        product="0608",
+        manufacturer="Genesys",
+        product_name="Sub Hub",
+        speed="480",
+    )
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "1-1.2.1",
+        dev_class="00",
+        vendor="3434",
+        product="0101",
+        manufacturer="Keychron",
+        product_name="Keyboard",
+        speed="12",
+        driver_dir=usbip_driver,
+        ep_in=3,
+        ep_out=1,
+        ifaces=3,
+    )
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "1-1.2.2",
+        dev_class="00",
+        vendor="0d8c",
+        product="0014",
+        manufacturer="C-Media",
+        product_name='<img src=x onerror="1"> Headset',
+        speed="12",
+        driver_dir=usbip_driver,
+        ep_in=2,
+        ep_out=1,
+        ifaces=3,
+    )
+
+    tlsd_status = tmp_path / "tlsd-status.json"
+    tlsd_status.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "roots": {
+                    "1-1": {
+                        "mode": "composite",
+                        "devices": 2,
+                        "devices_max": 8,
+                        "omitted": 1,
+                        "ep_in": 7,
+                        "ep_in_max": 7,
+                        "ep_out": 2,
+                        "ep_out_max": 7,
+                        "ifaces": 6,
+                        "ifaces_max": 32,
+                        "config_bytes": 2048,
+                        "config_bytes_max": 4096,
+                        "err_code": "ep_in_full",
+                        "error": "omitted 1-1.2.2: exceeds 7 IN endpoints",
+                        "children": [
+                            {
+                                "busid": "1-1.1",
+                                "status": "included",
+                                "ifaces": 3,
+                                "ep_in": 4,
+                                "ep_out": 1,
+                                "speed": "full",
+                            },
+                            {
+                                "busid": "1-1.2.1",
+                                "status": "included",
+                                "ifaces": 3,
+                                "ep_in": 3,
+                                "ep_out": 1,
+                                "speed": "full",
+                            },
+                            {
+                                "busid": "1-1.2.2",
+                                "status": "omitted",
+                                "ifaces": 3,
+                                "ep_in": 2,
+                                "ep_out": 1,
+                                "speed": "full",
+                                "err_code": "ep_in_full",
+                                "reason": "exceeds 7 IN endpoints (<script>e</script>)",
+                            },
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "agent.toml"
+    state_path = tmp_path / "state.json"
+    cfg_path.write_text(
+        'node_id = "lounge-usb"\n'
+        'role = "producer"\n'
+        'kind = "usb"\n'
+        'name = "Lounge USB"\n'
+        f'psk_file = "{psk_path}"\n'
+        f'state_file = "{state_path}"\n'
+        'interface = "0.0.0.0"\n\n'
+        "[driver]\n"
+        'type = "usbip"\n'
+        'host = "auto"\n'
+        "port = 3240\n"
+        'busids = ["1-1"]\n'
+        'bindings = "external"\n'
+        'admission = "nftables"\n',
+        encoding="utf-8",
+    )
+
+    srv_cfg = admin.AdminConfig(
+        listen="127.0.0.1",
+        port=0,
+        psk_file=psk_path,
+        config_path=cfg_path,
+        role_dir=role_dir,
+        usb_sysfs_root=usb_sysfs,
+        tlsd_status_path=tlsd_status,
+        staging_dir=tmp_path / "staging",
+    )
+    with admin.AdminServer(srv_cfg, hostname_fn=lambda: "yoke-device") as server:
+        host, port = server.address
+
+        # 1. GET /v1/usb/topology returns merged nested tree, summary, and errors
+        code, topo = admin._request_json(host, port, "GET", "/v1/usb/topology")
+        assert code == 200
+        assert topo["schema_version"] == 1
+        assert topo["role"] == "device"
+        assert topo["node_id"] == "lounge-usb"
+        assert VALID_PSK.decode() not in json.dumps(topo)
+
+        summary = topo["summary"]
+        assert summary["devices"] == 2
+        assert summary["devices_max"] == 8
+        assert summary["omitted"] == 1
+        assert summary["ep_in"] == 7
+        assert summary["ep_in_max"] == 7
+        assert summary["ep_out"] == 2
+        assert summary["ep_out_max"] == 7
+        assert summary["ifaces"] == 6
+        assert summary["ifaces_max"] == 32
+        assert summary["err_code"] == "ep_in_full"
+
+        assert len(topo["roots"]) == 1
+        root = topo["roots"][0]
+        assert root["busid"] == "1-1"
+        assert root["is_hub"] is True
+        assert root["mode"] == "composite"
+        by_child = {c["busid"]: c for c in root["children"]}
+        assert by_child["1-1.1"]["status"] == "included"
+        sub_hub = by_child["1-1.2"]
+        assert sub_hub["is_hub"] is True
+        by_grand = {c["busid"]: c for c in sub_hub["children"]}
+        assert by_grand["1-1.2.1"]["status"] == "included"
+        assert by_grand["1-1.2.2"]["status"] == "omitted"
+        assert by_grand["1-1.2.2"]["err_code"] == "ep_in_full"
+
+        assert any(
+            e["busid"] == "1-1.2.2" and e["err_code"] == "ep_in_full"
+            for e in topo["errors"]
+        )
+
+        # 2. HEAD /v1/usb/topology returns matching Content-Length with empty body
+        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        try:
+            conn.request("GET", "/v1/usb/topology")
+            get_resp = conn.getresponse()
+            raw_topo = get_resp.read()
+            assert get_resp.status == 200
+
+            conn.request("HEAD", "/v1/usb/topology")
+            head_resp = conn.getresponse()
+            assert head_resp.status == 200
+            assert head_resp.read() == b""
+            assert int(head_resp.getheader("Content-Length") or "0") == len(raw_topo)
+        finally:
+            conn.close()
+
+        # 3. GET /v1/usb/devices stays backward-compatible (non-hub leaves only)
+        code, devs = admin._request_json(host, port, "GET", "/v1/usb/devices")
+        assert code == 200
+        assert [d["busid"] for d in devs["devices"]] == ["1-1.1", "1-1.2.1", "1-1.2.2"]
+
+        # 4. GET / renders USB Resources & Device Chain card, escaped labels,
+        #    <details> dropdown, strict CSP, and zero inline <script>
+        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        try:
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            html_body = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert resp.getheader("Content-Security-Policy") == admin.HTML_CSP
+            assert '<section class="card" id="usb-topology-card">' in html_body
+            assert "USB Resources &amp; Device Chain" in html_body
+            assert 'id="btn-refresh-usb"' in html_body
+            assert "Devices 2/8" in html_body
+            assert '<span class="pill err">IN EP 7/7</span>' in html_body
+            assert "OUT EP 2/7" in html_body
+            assert "Ifaces 6/32" in html_body
+            assert '<span class="pill err">Omitted: 1</span>' in html_body
+            assert "Active USB Errors" in html_body
+            assert '<details class="usb-tree" open>' in html_body
+            assert "[HUB]" in html_body
+            assert "[INCLUDED]" in html_body
+            assert "[OMITTED]" in html_body
+            assert "1-1.2.2" in html_body
+            assert "ep_in_full" in html_body
+            assert VALID_PSK.decode() not in html_body
+            # Strict XSS escaping & zero inline <script>
+            assert "<script>" not in html_body
+            assert "<img " not in html_body
+            assert "&lt;script&gt;alert(&quot;h&quot;)&lt;/script&gt;" in html_body
+            assert "&lt;img src=x onerror=&quot;1&quot;&gt;" in html_body
+            assert "&lt;script&gt;e&lt;/script&gt;" in html_body
+            scripts = re.findall(r"<script\b[^>]*>", html_body, flags=re.IGNORECASE)
+            assert scripts == ['<script src="/assets/admin.js" defer>']
+
+            # Static JS wires btn-refresh-usb cleanly without innerHTML
+            conn.request("GET", "/assets/admin.js")
+            js_resp = conn.getresponse()
+            js_text = js_resp.read().decode("utf-8")
+            assert js_resp.status == 200
+            assert "btn-refresh-usb" in js_text
+            assert "/v1/usb/topology" in js_text
+            assert "innerHTML" not in js_text
+            assert "outerHTML" not in js_text
+            assert "insertAdjacentHTML" not in js_text
+        finally:
+            conn.close()
+
+
+def test_usb_topology_computer_box_with_mock_gadget_socket(tmp_path: Path) -> None:
+    psk_path = _make_psk(tmp_path)
+    role_dir = tmp_path / "roles"
+    role_dir.mkdir()
+    (role_dir / "role-computer").touch()
+
+    udc_root = tmp_path / "udc"
+    udc_dir = udc_root / "fcc00000.usb"
+    udc_dir.mkdir(parents=True)
+    (udc_dir / "state").write_text("configured\n", encoding="utf-8")
+    (udc_dir / "current_speed").write_text("high-speed\n", encoding="utf-8")
+
+    worker_status = usb_control.WorkerStatus(
+        generation=3,
+        state="configured",
+        detail="",
+        target=usb_control.Target("10.0.7.32", 3240, "1-1"),
+        udc="fcc00000.usb",
+        link_speed="high",
+        device={"vendor": "1d6b", "product": "0104", "presented_speed": "high"},
+        usb={
+            "devices": 1,
+            "devices_max": 1,
+            "ep_in": 6,
+            "ep_in_max": 7,
+            "ep_out": 2,
+            "ep_out_max": 7,
+            "ifaces": 7,
+            "ifaces_max": 32,
+        },
+    )
+
+    with tempfile.TemporaryDirectory(prefix="yoke-g-", dir="/tmp") as sock_dir:
+        sock_path = str(Path(sock_dir) / "c.sock")
+        stop = threading.Event()
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(sock_path)
+        srv_sock.listen(4)
+        srv_sock.settimeout(0.1)
+
+        def serve_control() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    raw = usb_control.read_line(conn)
+                    req = usb_control.decode(raw)
+                    assert usb_control.parse_request(req) is None
+                    conn.sendall(
+                        usb_control.encode(
+                            {"ok": True, "status": worker_status.to_json()}
+                        )
+                    )
+
+        thread = threading.Thread(target=serve_control, daemon=True)
+        thread.start()
+        try:
+            cfg_path = tmp_path / "agent.toml"
+            state_path = tmp_path / "state.json"
+            cfg_path.write_text(
+                'node_id = "desk-usb"\n'
+                'role = "consumer"\n'
+                'kind = "usb"\n'
+                'name = "Desk Computer"\n'
+                f'psk_file = "{psk_path}"\n'
+                f'state_file = "{state_path}"\n'
+                'interface = "0.0.0.0"\n\n'
+                "[driver]\n"
+                'type = "usb-gadget"\n'
+                'udc = "fcc00000.usb"\n',
+                encoding="utf-8",
+            )
+            srv_cfg = admin.AdminConfig(
+                listen="127.0.0.1",
+                port=0,
+                psk_file=psk_path,
+                config_path=cfg_path,
+                role_dir=role_dir,
+                gadget_socket_path=sock_path,
+                udc_sysfs_root=udc_root,
+                staging_dir=tmp_path / "staging",
+            )
+            with admin.AdminServer(srv_cfg, hostname_fn=lambda: "yoke-comp") as server:
+                host, port = server.address
+                code, topo = admin._request_json(host, port, "GET", "/v1/usb/topology")
+                assert code == 200
+                assert topo["schema_version"] == 1
+                assert topo["role"] == "computer"
+                assert topo["node_id"] == "desk-usb"
+                assert topo["errors"] == []
+                assert topo["summary"]["devices"] == 1
+                assert topo["summary"]["ep_in"] == 6
+                assert topo["summary"]["ep_in_max"] == 7
+                assert topo["summary"]["ep_out"] == 2
+                assert topo["summary"]["ifaces"] == 7
+                assert len(topo["roots"]) == 1
+                udc_node = topo["roots"][0]
+                assert udc_node["busid"] == "fcc00000.usb"
+                assert udc_node["status"] == "configured"
+                assert len(udc_node["children"]) == 1
+                child = udc_node["children"][0]
+                assert child["busid"] == "1-1"
+                assert child["product_name"] == "Yoke Composite Hub"
+                assert child["status"] == "configured"
+
+                # GET / renders warning pill for 6/7 (>=80%) IN EPs and UDC chain
+                conn = http.client.HTTPConnection(host, port, timeout=5.0)
+                try:
+                    conn.request("GET", "/")
+                    resp = conn.getresponse()
+                    html_body = resp.read().decode("utf-8")
+                    assert resp.status == 200
+                    assert '<span class="pill ok">Devices 1/1</span>' in html_body
+                    assert '<span class="pill warn">IN EP 6/7</span>' in html_body
+                    assert "fcc00000.usb" in html_body
+                    assert "[CONFIGURED]" in html_body
+                    assert "Yoke Composite Hub" in html_body
+                    assert "Active USB Errors" not in html_body
+                finally:
+                    conn.close()
+
+            # Role inferred from agent.toml driver.type + driver.socket (no role file)
+            cfg_with_sock = tmp_path / "agent-sock.toml"
+            cfg_with_sock.write_text(
+                'node_id = "desk-sock"\n'
+                'role = "consumer"\n'
+                'kind = "usb"\n'
+                'name = "Desk Sock"\n'
+                f'psk_file = "{psk_path}"\n'
+                f'state_file = "{state_path}"\n'
+                'interface = "0.0.0.0"\n\n'
+                "[driver]\n"
+                'type = "usb-gadget"\n'
+                'udc = "fcc00000.usb"\n'
+                f'socket = "{sock_path}"\n',
+                encoding="utf-8",
+            )
+            empty_roles = tmp_path / "empty-roles"
+            empty_roles.mkdir()
+            inferred_cfg = admin.AdminConfig(
+                listen="127.0.0.1",
+                port=0,
+                psk_file=psk_path,
+                config_path=cfg_with_sock,
+                role_dir=empty_roles,
+                udc_sysfs_root=udc_root,
+                staging_dir=tmp_path / "staging-sock",
+            )
+            with admin.AdminServer(inferred_cfg) as server2:
+                h2, p2 = server2.address
+                code2, topo2 = admin._request_json(h2, p2, "GET", "/v1/usb/topology")
+                assert code2 == 200
+                assert topo2["role"] == "computer"
+                assert topo2["node_id"] == "desk-sock"
+                assert topo2["summary"]["ep_in"] == 6
+        finally:
+            stop.set()
+            srv_sock.close()
+            thread.join(timeout=2.0)
+
+
+def test_provision_endpoint_auto_busids_selects_root_hub(tmp_path: Path) -> None:
+    usb_sysfs = tmp_path / "usb-sysfs"
+    # Root USB 2.0 hub with downstream leaves and a nested sub-hub
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "1-1",
+        dev_class="09",
+        vendor="1a40",
+        product="0101",
+        speed="480",
+    )
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "1-1.1",
+        dev_class="00",
+        vendor="046d",
+        product="c52b",
+    )
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "1-1.2",
+        dev_class="09",
+        vendor="05e3",
+        product="0608",
+        speed="480",
+    )
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "1-1.2.1",
+        dev_class="00",
+        vendor="3434",
+        product="0101",
+    )
+    # Empty USB 3.0 companion hub on port 2-1 should not displace populated 1-1
+    _write_usb_sysfs_node(
+        usb_sysfs,
+        "2-1",
+        dev_class="09",
+        vendor="1a40",
+        product="0201",
+        speed="5000",
+    )
+
+    role_dir = tmp_path / "roles"
+    role_dir.mkdir()
+    cfg = admin.AdminConfig(
+        listen="127.0.0.1",
+        port=0,
+        psk_file=tmp_path / "psk",
+        config_path=tmp_path / "agent.toml",
+        state_file=tmp_path / "state.json",
+        auth_file=tmp_path / "admin-auth.json",
+        role_dir=role_dir,
+        usb_sysfs_root=usb_sysfs,
+        staging_dir=tmp_path / "staging",
+        scrypt_n=1024,
+    )
+    backend = admin._AdminBackend(cfg)
+    res = backend.provision_endpoint(
+        role="device",
+        node_id="hub-box",
+        name="Hub Box",
+        psk_hex="a" * 64,
+        busids=["auto"],
+        passphrase="household-passphrase",
+    )
+    assert res["busids"] == ["1-1"]
+    toml_text = (tmp_path / "agent.toml").read_text(encoding="utf-8")
+    assert 'busids = ["1-1"]' in toml_text
+
+    # Fallback when no hubs are attached -> selects direct non-hub leaf
+    direct_sysfs = tmp_path / "direct-sysfs"
+    _write_usb_sysfs_node(
+        direct_sysfs,
+        "3-1",
+        dev_class="00",
+        vendor="046d",
+        product="c52b",
+    )
+    direct_backend = admin._AdminBackend(
+        admin.AdminConfig(
+            listen="127.0.0.1",
+            port=0,
+            usb_sysfs_root=direct_sysfs,
+            staging_dir=tmp_path / "staging-direct",
+            scrypt_n=1024,
+        )
+    )
+    assert direct_backend._detect_auto_usb_busids() == ["3-1"]
+
+    # Empty sysfs -> falls back to ["1-1"]
+    empty_backend = admin._AdminBackend(
+        admin.AdminConfig(
+            listen="127.0.0.1",
+            port=0,
+            usb_sysfs_root=tmp_path / "missing-sysfs",
+            staging_dir=tmp_path / "staging-empty",
+            scrypt_n=1024,
+        )
+    )
+    assert empty_backend._detect_auto_usb_busids() == ["1-1"]

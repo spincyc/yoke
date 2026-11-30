@@ -55,6 +55,12 @@ def configure_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
             "--local-node", help="explicit collector-host node association"
         )
         parser.add_argument(
+            "--admin-port",
+            type=int,
+            default=9755,
+            help="appliance admin HTTP port for on-demand USB topology lookup",
+        )
+        parser.add_argument(
             "--demo", action="store_true", help="synthetic offline data"
         )
 
@@ -139,16 +145,20 @@ def _build_control_callbacks(
 def run_command(args: argparse.Namespace) -> int:
     from yoke.config import DEFAULT_PSK_PATH, OPEN_MODE_WARNING, resolve_psk
     from yoke.control import default_origin
-    from yoke.core.types import NODE_ID_RE
-    from yoke.telemetry.client import SnapshotClient
+    from yoke.core.types import NODE_ID_RE, Body
+    from yoke.telemetry.client import SnapshotClient, fetch_usb_topology
+    from yoke.telemetry.demo import demo_usb_topology
     from yoke.telemetry.http import MetricsServer
-    from yoke.telemetry.model import Snapshot
+    from yoke.telemetry.model import DeviceSnapshot, Snapshot
     from yoke.telemetry.prometheus import render as render_prometheus
     from yoke.telemetry.runtime import Monitor, MonitorConfig, validate_interval
     from yoke.telemetry.tui import ControlCallbacks, ViewState, render, run_top
 
     try:
         validate_interval(args.interval)
+        admin_port = getattr(args, "admin_port", 9755)
+        if type(admin_port) is not int or not 1 <= admin_port <= 65535:
+            raise ValueError("admin port must be between 1 and 65535")
         if not math.isfinite(args.window) or not 0 <= args.window <= 60:
             raise ValueError("collection window must be finite and between 0 and 60s")
         if args.command == "top":
@@ -184,10 +194,19 @@ def run_command(args: argparse.Namespace) -> int:
             ro = ControlCallbacks(
                 writable=False, readonly_reason="remote --url mode is read-only"
             )
+
+            def _remote_topology(device: DeviceSnapshot) -> Body | None:
+                return client.usb_topology(device.node_id)
+
             return (
                 display(client.get(), writable=False)
                 if args.once
-                else run_top(client.get, args.interval, controls=ro)
+                else run_top(
+                    client.get,
+                    args.interval,
+                    controls=ro,
+                    fetch_topology=_remote_topology,
+                )
             )
 
         open_mode = bool(getattr(args, "open", False))
@@ -250,20 +269,33 @@ def run_command(args: argparse.Namespace) -> int:
                     readonly_reason=readonly_reason,
                 )
                 assert isinstance(controls, ControlCallbacks)
+
+                def _local_topology(device: DeviceSnapshot) -> Body | None:
+                    if args.demo:
+                        return demo_usb_topology(device.node_id)
+                    if not device.admin_host:
+                        return None
+                    return fetch_usb_topology(
+                        device.admin_host, port=admin_port, timeout=1.0
+                    )
+
                 return run_top(
                     monitor.snapshot,
                     args.interval,
                     get_debug=monitor.debug_context,
                     controls=controls,
+                    fetch_topology=_local_topology,
                 )
             with MetricsServer(
                 monitor.cache,
                 listen=args.listen,
                 port=args.http_port,
                 expose=args.expose,
+                admin_port=admin_port,
             ) as server:
                 print(
-                    f"Yoke read-only telemetry: {server.url}/metrics",
+                    f"Yoke read-only telemetry: {server.url}/ (web UI), "
+                    f"{server.url}/metrics",
                     file=sys.stderr,
                     flush=True,
                 )

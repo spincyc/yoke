@@ -146,6 +146,8 @@ class Worker:
             for key in ("vendor", "product", "remote_speed", "presented_speed")
             if key in snapshot
         }
+        raw_usb = snapshot.get("usb")
+        usb = dict(raw_usb) if isinstance(raw_usb, dict) else None
         return WorkerStatus(
             generation=generation,
             state=state,
@@ -157,6 +159,7 @@ class Worker:
             counters=dict(counters) if isinstance(counters, dict) else {},
             reconnects=self._reconnects,
             updated=self._clock(),
+            usb=usb,
         )
 
     # --- route changes ------------------------------------------------------
@@ -260,8 +263,10 @@ class Worker:
             state = "presenting"
         if proxy.rejected:
             self._set("rejected", proxy.rejected)
+        elif snapshot.get("error"):
+            self._set("error", str(snapshot["error"]))
         else:
-            self._set(state, str(snapshot.get("error") or ""))
+            self._set(state, "")
 
     def _build(self, target: Target, ticket: BuildTicket) -> None:
         proxy: Proxy | None = None

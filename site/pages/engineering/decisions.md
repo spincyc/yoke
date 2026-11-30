@@ -43,6 +43,9 @@ is normative for control behavior.
 | [0033 — Isochronous USB 2.0 transfers (USB Audio) on Tier-2 gadget boxes](../../../doc/decisions/0033-isochronous-usb-audio.md) | full-duplex USB audio over USB/IP 1.1.1 + Raw Gadget |
 | [0034 — Mutual TLS 1.3 PSK encryption for the USB/IP data plane](../../../doc/decisions/0034-tls-psk-usbip-encryption.md) | encrypted, mutually authenticated USB/IP using `/etc/yoke/psk` |
 | [0035 — Device-side USB hub support and virtual composite multiplexing](../../../doc/decisions/0035-device-side-usb-hub-composite.md) | port-subtree binding and USB 2.0 IAD composite hub mux |
+| [0036 — Decoupled admin auth, signed OTA, and SPAKE2+ onboarding](../../../doc/decisions/0036-decoupled-admin-auth-signed-ota-and-onboarding.md) | zero-PSK signed RAUC OTA, household admin sessions, SPAKE2+ PIN enrollment, mDNS |
+| [0037 — Linux raw_gadget SuperSpeed patch and USB 3.0 userspace support](../../../doc/decisions/0037-usb3-raw-gadget-superspeed.md) | ABI-additive Linux 6.12.6 `raw_gadget` SuperSpeed ioctls and USB 3.0 parity |
+| [0038 — USB resource observability, saturation diagnostics, and fleet web parity](../../../doc/decisions/0038-usb-resource-observability.md) | `driver_status.usb`, `tlsd` status, `/v1/usb/topology`, TUI chain dropdown, fleet Web UI, Prometheus USB metrics |
 
 Protocol behavior changes require updating the normative protocol and
 recording the decision before implementation. See

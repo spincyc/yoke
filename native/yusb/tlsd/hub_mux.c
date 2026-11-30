@@ -81,17 +81,22 @@ static int cmp_busid(const void *a, const void *b)
     return strcmp((const char *)a, (const char *)b);
 }
 
-size_t hmux_scan_hub(const char *sysfs_dir, const char *root_busid,
-                     char out[][YUSB_BUSID_SIZE], size_t max, bool *is_hub)
+size_t hmux_scan_hub_ex(const char *sysfs_dir, const char *root_busid,
+                        char out[][YUSB_BUSID_SIZE], size_t max, bool *is_hub,
+                        char overflow[][YUSB_BUSID_SIZE], size_t overflow_max,
+                        size_t *total_found)
 {
-    *is_hub = false;
+    if (is_hub) *is_hub = false;
+    if (total_found) *total_found = 0;
     if (!sysfs_dir || !root_busid || !*root_busid) return 0;
     if (!is_usb_hub_dir(sysfs_dir, root_busid)) return 0;
-    *is_hub = true;
+    if (is_hub) *is_hub = true;
     DIR *dir = opendir(sysfs_dir);
     if (!dir) return 0;
+    char all[HMUX_MAX_DISCOVERED][YUSB_BUSID_SIZE];
     size_t prefix_len = strlen(root_busid);
-    size_t found = 0;
+    size_t stored = 0;
+    size_t total = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
         const char *name = ent->d_name;
@@ -100,17 +105,33 @@ size_t hmux_scan_hub(const char *sysfs_dir, const char *root_busid,
         if (!valid_busid_name(name)) continue;
         if (is_usb_hub_dir(sysfs_dir, name)) continue;
         if (!is_bound_usbip_host(sysfs_dir, name)) continue;
-        if (found < max) {
-            size_t nlen = strlen(name);
-            if (nlen < YUSB_BUSID_SIZE) {
-                memcpy(out[found], name, nlen + 1);
-                found++;
-            }
+        size_t nlen = strlen(name);
+        if (nlen >= YUSB_BUSID_SIZE) continue;
+        total++;
+        if (stored < HMUX_MAX_DISCOVERED) {
+            memcpy(all[stored], name, nlen + 1);
+            stored++;
         }
     }
     closedir(dir);
-    if (found > 1) qsort(out, found, YUSB_BUSID_SIZE, cmp_busid);
-    return found;
+    if (stored > 1) qsort(all, stored, YUSB_BUSID_SIZE, cmp_busid);
+    size_t n_out = (out && max) ? (stored < max ? stored : max) : 0;
+    for (size_t i = 0; i < n_out; ++i)
+        memcpy(out[i], all[i], YUSB_BUSID_SIZE);
+    if (overflow && overflow_max && stored > n_out) {
+        size_t rem = stored - n_out;
+        if (rem > overflow_max) rem = overflow_max;
+        for (size_t i = 0; i < rem; ++i)
+            memcpy(overflow[i], all[n_out + i], YUSB_BUSID_SIZE);
+    }
+    if (total_found) *total_found = total;
+    return n_out;
+}
+
+size_t hmux_scan_hub(const char *sysfs_dir, const char *root_busid,
+                     char out[][YUSB_BUSID_SIZE], size_t max, bool *is_hub)
+{
+    return hmux_scan_hub_ex(sysfs_dir, root_busid, out, max, is_hub, NULL, 0, NULL);
 }
 
 /* Encode an ASCII string into a USB UTF-16LE string descriptor. */
@@ -337,7 +358,8 @@ int hmux_build(const hmux_child_in_t *children, size_t count, hmux_composite_t *
     /* 4. Synthesize Composite Configuration Descriptor. */
     uint8_t cfg_hdr[9] = {9, YUSB_DT_CONFIG, 0, 0, out->num_interfaces, 1, 0, 0x80, 250};
     if (!append_bytes(out, cfg_hdr, sizeof(cfg_hdr)))
-        return fail(YUSB_ERR_NOMEM, why, cap, "composite config buffer overflow");
+        return fail(YUSB_ERR_NOMEM, why, cap, "composite config descriptor exceeds %u bytes",
+                    HMUX_MAX_CONFIG_RAW);
 
     for (size_t c = 0; c < count; ++c) {
         const uint8_t *raw = children[c].cfg_raw;
@@ -366,7 +388,8 @@ int hmux_build(const hmux_child_in_t *children, size_t count, hmux_composite_t *
                 if (iad_cnt > 0 && !emitted_auto_iad && new_if == iad_first) {
                     uint8_t iad[8] = {8, 0x0b, iad_first, iad_cnt, iad_cls, iad_sub, iad_proto, 0};
                     if (!append_bytes(out, iad, sizeof(iad)))
-                        return fail(YUSB_ERR_NOMEM, why, cap, "composite config exceeds %u bytes",
+                        return fail(YUSB_ERR_NOMEM, why, cap,
+                                    "composite config descriptor exceeds %u bytes",
                                     HMUX_MAX_CONFIG_RAW);
                     emitted_auto_iad = true;
                 }
@@ -407,7 +430,8 @@ int hmux_build(const hmux_child_in_t *children, size_t count, hmux_composite_t *
                 copy[4] = (uint8_t)(copy[4] + if_off);
             }
             if (!append_bytes(out, copy, n))
-                return fail(YUSB_ERR_NOMEM, why, cap, "composite config exceeds %u bytes",
+                return fail(YUSB_ERR_NOMEM, why, cap,
+                            "composite config descriptor exceeds %u bytes",
                             HMUX_MAX_CONFIG_RAW);
         }
     }

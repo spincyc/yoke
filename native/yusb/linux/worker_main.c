@@ -72,6 +72,11 @@ typedef struct {
     bool built;
     bool have_view;
     session_view_t view;          /* worker._last */
+    uint8_t last_ep_in;
+    uint8_t last_ep_out;
+    uint8_t last_ifaces;
+    uint8_t last_ep_in_max;
+    uint8_t last_ep_out_max;
     uint64_t stop_retry_at;
     uint32_t stop_backoff_ms;
 } worker_t;
@@ -122,6 +127,53 @@ static double wall_seconds(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+static bool is_presented_state(yusb_wstate_t state)
+{
+    return state == YUSB_W_PRESENTING || state == YUSB_W_ATTACHED ||
+           state == YUSB_W_DEFAULT || state == YUSB_W_ADDRESSED ||
+           state == YUSB_W_CONFIGURED || state == YUSB_W_SUSPENDED;
+}
+
+static const char *classify_worker_err_code(yusb_wstate_t state, const char *detail,
+                                            uint16_t ep_in, uint16_t ep_in_max,
+                                            uint16_t ep_out, uint16_t ep_out_max)
+{
+    bool has_detail = detail && detail[0];
+    if (state != YUSB_W_REJECTED && state != YUSB_W_ERROR) {
+        if (!has_detail || state == YUSB_W_CONNECTING) return NULL;
+    }
+    if (!has_detail) return state == YUSB_W_ERROR ? "udc_fault" : "other";
+    if (strcasestr(detail, "descriptor limit") || strcasestr(detail, "descriptors exceed"))
+        return "descriptor_limit";
+    if (strcasestr(detail, "ep_in") ||
+        (strcasestr(detail, "IN endpoint") && !strcasestr(detail, "OUT endpoint")))
+        return "ep_in_full";
+    if (strcasestr(detail, "ep_out") ||
+        (strcasestr(detail, "OUT endpoint") && !strcasestr(detail, "IN ") &&
+         !strcasestr(detail, "budget")))
+        return "ep_out_full";
+    if (strcasestr(detail, "endpoint") &&
+        (strcasestr(detail, "budget") || strcasestr(detail, "exceed") ||
+         strcasestr(detail, "lacks"))) {
+        if (ep_in > ep_in_max) return "ep_in_full";
+        if (ep_out > ep_out_max) return "ep_out_full";
+        if (strcasestr(detail, "OUT") && !strcasestr(detail, "IN")) return "ep_out_full";
+        return "ep_in_full";
+    }
+    if (strcasestr(detail, "interface") &&
+        (strcasestr(detail, "exceed") || strcasestr(detail, "max") || strcasestr(detail, "32")))
+        return "max_ifaces";
+    if (strcasestr(detail, "speed") || strcasestr(detail, "superspeed"))
+        return "speed_mismatch";
+    if (strcasestr(detail, "UDC") || strcasestr(detail, "configure") ||
+        strcasestr(detail, "alternate setting") || strcasestr(detail, "teardown") ||
+        strcasestr(detail, "gadget") || strcasestr(detail, "ep_enable"))
+        return "udc_fault";
+    if (strcasestr(detail, "import") || strcasestr(detail, "refused"))
+        return "import_failed";
+    return "other";
+}
+
 static size_t format_status(worker_t *w, char *out, size_t cap)
 {
     pthread_mutex_lock(&w->lock);
@@ -141,6 +193,33 @@ static size_t format_status(worker_t *w, char *out, size_t cap)
         YUSB_PROXY_COUNTERS(COUNTER)
 #undef COUNTER
     }
+    yctl_usb_t usb;
+    const yctl_usb_t *usb_ptr = NULL;
+    if (w->have_view || w->fence.state == YUSB_W_REJECTED || w->fence.state == YUSB_W_ERROR) {
+        memset(&usb, 0, sizeof(usb));
+        bool presented = w->have_view && is_presented_state(w->fence.state);
+        usb.devices = presented ? 1u : 0u;
+        usb.devices_max = 1u;
+        usb.omitted = 0u;
+        if (w->have_view) {
+            usb.ep_in = v->status.ep_in;
+            usb.ep_out = v->status.ep_out;
+            usb.ifaces = v->status.ifaces;
+            usb.ep_in_max = v->udc_ep_in_max ? v->udc_ep_in_max : w->cfg.policy.budget.max_in;
+            usb.ep_out_max = v->udc_ep_out_max ? v->udc_ep_out_max : w->cfg.policy.budget.max_out;
+        } else {
+            usb.ep_in = w->last_ep_in;
+            usb.ep_out = w->last_ep_out;
+            usb.ifaces = w->last_ifaces;
+            usb.ep_in_max = w->last_ep_in_max ? w->last_ep_in_max : w->cfg.policy.budget.max_in;
+            usb.ep_out_max = w->last_ep_out_max ? w->last_ep_out_max : w->cfg.policy.budget.max_out;
+        }
+        usb.ifaces_max = YUSB_MAX_INTERFACES;
+        usb.err_code = classify_worker_err_code(w->fence.state, w->fence.detail,
+                                                usb.ep_in, usb.ep_in_max,
+                                                usb.ep_out, usb.ep_out_max);
+        usb_ptr = &usb;
+    }
     yctl_status_t status = {
         .generation = w->fence.generation,
         .state = yusb_wstate_name(w->fence.state),
@@ -154,6 +233,7 @@ static size_t format_status(worker_t *w, char *out, size_t cap)
         .counter_count = ncount,
         .reconnects = w->fence.reconnects,
         .updated = wall_seconds(),
+        .usb = usb_ptr,
     };
     size_t n = yctl_format_status(&status, out, cap);
     pthread_mutex_unlock(&w->lock);
@@ -202,6 +282,11 @@ static void apply(worker_t *w, const yctl_request_t *route)
     if (newer && stop_session(w)) {
         pthread_mutex_lock(&w->lock);
         yusb_fence_adopt(&w->fence, route->generation, route->has_target ? &route->target : NULL);
+        w->last_ep_in = 0;
+        w->last_ep_out = 0;
+        w->last_ifaces = 0;
+        w->last_ep_in_max = 0;
+        w->last_ep_out_max = 0;
         pthread_mutex_unlock(&w->lock);
         w->cfg.policy.yx_levers = w->yx_levers;   /* a new route offers YX again */
     }
@@ -231,6 +316,13 @@ static void step(worker_t *w)
     session_view_t view;
     session_view(s, &view);
     pthread_mutex_lock(&w->lock);
+    if (view.udc_ep_in_max) w->last_ep_in_max = view.udc_ep_in_max;
+    if (view.udc_ep_out_max) w->last_ep_out_max = view.udc_ep_out_max;
+    if (view.built || view.status.ifaces || view.status.ep_in || view.status.ep_out) {
+        w->last_ep_in = view.status.ep_in;
+        w->last_ep_out = view.status.ep_out;
+        w->last_ifaces = view.status.ifaces;
+    }
     if (view.built && !w->built) {
         w->built = true;
         yusb_fence_built(&w->fence);

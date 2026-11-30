@@ -89,6 +89,7 @@ from yoke.core.types import (
     PersistedState,
     Role,
     SendFrame,
+    UsbResourceSummary,
     Version,
     version_key,
 )
@@ -336,6 +337,7 @@ class Node:
         self._rng = random.Random(seed)
         self._err: str | None = None
         self._driver_detail = ""
+        self._driver_usb: UsbResourceSummary | None = None
         self._teardown_pending = (
             config.role is Role.CONSUMER and state.pairing.version[0] > 0
         )
@@ -561,6 +563,7 @@ class Node:
                 )
             )
         prev = self._state
+        prev_usb = self._driver_usb
         consumer = self._config.role is Role.CONSUMER
         if consumer and self._pairing.producer is None:
             if status.state is NodeState.IDLE:
@@ -592,6 +595,7 @@ class Node:
                 ):
                     return fx
             self._driver_detail = _bounded_detail(status.detail)
+            self._driver_usb = status.usb
             self._teardown_pending = False
             self._err = None
             self._backoff = RETRY_BACKOFF_BASE
@@ -604,12 +608,14 @@ class Node:
                 fx.append(self._evt("media-up", detail))
         elif status.state is NodeState.ERROR:
             self._driver_detail = _bounded_detail(status.detail)
+            self._driver_usb = status.usb
             self._state = NodeState.ERROR
             self._err = self._driver_detail or None
             fx.append(self._evt("driver-error", {"detail": self._driver_detail}))
             self._schedule_retry(now)
         elif status.state is NodeState.PENDING:
             self._driver_detail = _bounded_detail(status.detail)
+            self._driver_usb = status.usb
             if prev is not NodeState.PENDING:
                 self._state = NodeState.PENDING
                 self._err = None
@@ -618,6 +624,7 @@ class Node:
         elif self._config.role is Role.CONSUMER and self._pairing.producer is not None:
             self._teardown_pending = False
             self._driver_detail = _bounded_detail(status.detail)
+            self._driver_usb = status.usb
             if prev is not NodeState.PENDING:
                 self._state = NodeState.PENDING
                 self._err = None
@@ -627,10 +634,13 @@ class Node:
             self._schedule_retry(now)
         elif prev is not NodeState.IDLE:  # IDLE
             self._driver_detail = ""
+            self._driver_usb = status.usb
             self._state = NodeState.IDLE
             self._err = None
             fx.append(self._evt("media-down", {}))
-        if self._state is not prev:
+        else:
+            self._driver_usb = status.usb
+        if self._state is not prev or self._driver_usb != prev_usb:
             fx.append(self._ann(now))
         return self._finish(fx)
 
@@ -1176,8 +1186,13 @@ class Node:
         else:
             body["pairing"] = None
             body["media"] = self._media
+        driver_status: Body = {}
         if self._driver_detail:
-            body["driver_status"] = {"detail": self._driver_detail}
+            driver_status["detail"] = self._driver_detail
+        if self._driver_usb is not None:
+            driver_status["usb"] = self._driver_usb.to_wire()
+        if driver_status:
+            body["driver_status"] = driver_status
         return body
 
     def _begin_save(

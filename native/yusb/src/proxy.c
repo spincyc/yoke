@@ -152,6 +152,10 @@ static void builder_step(yusb_proxy_t *p)
     if (rc == YUSB_ERR_UNSUPPORTED) {
         snprintf(p->rejected, sizeof(p->rejected), "%s", p->builder.why);
         px_end(p, YUSB_END_UNSUPPORTED, "unsupported device: %s", p->builder.why);
+    } else if (rc == YUSB_ERR_NOMEM) {
+        const char *why = p->builder.why[0] ? p->builder.why : "descriptor cache limit";
+        snprintf(p->rejected, sizeof(p->rejected), "descriptor limit exceeded: %.160s", why);
+        px_end(p, YUSB_END_UNSUPPORTED, "descriptor limit exceeded: %.160s", why);
     } else {
         px_end(p, YUSB_END_DESCRIPTOR, "%s", p->builder.why);
     }
@@ -412,8 +416,10 @@ static void finish_set_configuration(yusb_proxy_t *p, const urb_result_t *r)
         p->control.configuration = (uint8_t)value;
         for (unsigned n = 0; n < YUSB_MAX_INTERFACES; ++n)
             if (yusb_config_has_interface(c, n)) p->control.interfaces |= 1u << n;
+        p->error[0] = '\0';
         p->state = "configured";
     } else {
+        p->error[0] = '\0';
         p->state = "addressed";
     }
     start_pumps(p, created);
@@ -452,6 +458,7 @@ static void finish_set_interface(yusb_proxy_t *p, const urb_result_t *r)
     }
     p->control.alternates[number] = (uint8_t)alternate;
     p->control.interfaces |= 1u << number;
+    p->error[0] = '\0';
     start_pumps(p, created);
     e0_ack(p);
 }
@@ -940,6 +947,55 @@ bool yusb_proxy_teardown_overdue(const yusb_proxy_t *p, uint64_t now_ms)
     return p->phase == YUSB_PHASE_STOPPING && now_ms >= p->stop_deadline;
 }
 
+static void status_resource_counts(const yusb_proxy_t *p, uint8_t *ep_in, uint8_t *ep_out,
+                                   uint8_t *ifaces)
+{
+    *ep_in = *ep_out = *ifaces = 0;
+    if (p->pres.num_configs == 0) return;
+    const yusb_config_t *c = p->control.configuration
+        ? yusb_presentation_config(&p->pres, p->control.configuration)
+        : &p->pres.configs[0];
+    if (!c) return;
+    *ifaces = c->num_interfaces;
+    unsigned total_in = 0, total_out = 0;
+    if (p->control.configuration) {
+        for (unsigned n = 0; n < YUSB_MAX_INTERFACES; ++n) {
+            if (!(p->control.interfaces & (1u << n))) continue;
+            const yusb_alt_t *a = yusb_config_alt(c, n, p->control.alternates[n]);
+            if (!a) continue;
+            for (unsigned i = 0; i < a->num_endpoints; ++i) {
+                const yusb_endpoint_t *e = yusb_alt_endpoint(c, a, i);
+                if (yusb_ep_type(e) == YUSB_XFER_ISOC && yusb_packet_size(e->max_packet) == 0)
+                    continue;
+                if (yusb_ep_is_in(e)) total_in++;
+                else total_out++;
+            }
+        }
+    } else {
+        for (unsigned n = 0; n < YUSB_MAX_INTERFACES; ++n) {
+            unsigned ins = 0, outs = 0;
+            for (unsigned k = 0; k < c->num_alts; ++k) {
+                const yusb_alt_t *a = &c->alts[k];
+                if (a->number != n) continue;
+                unsigned ai = 0, ao = 0;
+                for (unsigned i = 0; i < a->num_endpoints; ++i) {
+                    const yusb_endpoint_t *e = yusb_alt_endpoint(c, a, i);
+                    if (yusb_ep_type(e) == YUSB_XFER_ISOC && yusb_packet_size(e->max_packet) == 0)
+                        continue;
+                    if (yusb_ep_is_in(e)) ai++;
+                    else ao++;
+                }
+                if (ai > ins) ins = ai;
+                if (ao > outs) outs = ao;
+            }
+            total_in += ins;
+            total_out += outs;
+        }
+    }
+    *ep_in = (uint8_t)(total_in > 255u ? 255u : total_in);
+    *ep_out = (uint8_t)(total_out > 255u ? 255u : total_out);
+}
+
 void yusb_proxy_status(const yusb_proxy_t *p, yusb_proxy_status_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -956,6 +1012,7 @@ void yusb_proxy_status(const yusb_proxy_t *p, yusb_proxy_status_t *out)
     out->rejected = p->rejected;
     out->yx = p->yx;
     out->yx_params = p->yxp;
+    status_resource_counts(p, &out->ep_in, &out->ep_out, &out->ifaces);
 }
 
 const yusb_proxy_counters_t *yusb_proxy_counters(const yusb_proxy_t *p) { return &p->counters; }

@@ -13,17 +13,31 @@
 #include "yusb_usbip.h"
 
 #define HMUX_MAX_CHILDREN 8u
-#define HMUX_MAX_CONFIG_RAW 8192u
+#define HMUX_MAX_DISCOVERED 64u
+/* Linux raw_gadget EP0 buffer is PAGE_SIZE (4096 B); cap composite config
+ * descriptors here so oversized hubs fail explicitly at build time instead
+ * of failing silently during enumeration (ADR 0038). */
+#define HMUX_MAX_CONFIG_RAW 4096u
 #define HMUX_MAX_IFACES 32u
 #define HMUX_MAX_EP_PER_DIR 7u     /* RK3566 DWC3 non-control IN/OUT budget */
 #define HMUX_SYNTH_VID 0x1d6bu     /* Linux Foundation */
 #define HMUX_SYNTH_PID 0x0104u     /* Multifunction Composite Gadget */
 
 /* Scan `<sysfs_dir>/<root_busid>` for a USB hub (bDeviceClass == "09").
- * If it is a hub, populates `out` with up to `max` lexically sorted non-hub
- * descendant busids under `<root_busid>.*` that are bound to `usbip-host`,
- * sets `*is_hub = true`, and returns their count.
- * If it is not a hub (or absent), sets `*is_hub = false` and returns 0. */
+ * Collects all matching bound non-hub descendants under `<root_busid>.*`,
+ * lexically sorts them first, copies up to `max` into `out`, copies any
+ * remaining leaves (up to `overflow_max`) into `overflow`, sets
+ * `*total_found` (if non-NULL) to the total discovered count, sets
+ * `*is_hub = true` (if non-NULL), and returns the count written to `out`.
+ * If it is not a hub (or absent), sets `*is_hub = false`, `*total_found = 0`,
+ * and returns 0. */
+size_t hmux_scan_hub_ex(const char *sysfs_dir, const char *root_busid,
+                        char out[][YUSB_BUSID_SIZE], size_t max, bool *is_hub,
+                        char overflow[][YUSB_BUSID_SIZE], size_t overflow_max,
+                        size_t *total_found);
+
+/* Backwards-compatible wrapper around hmux_scan_hub_ex() that discards
+ * overflow entries while preserving deterministic lexical sorting. */
 size_t hmux_scan_hub(const char *sysfs_dir, const char *root_busid,
                      char out[][YUSB_BUSID_SIZE], size_t max, bool *is_hub);
 

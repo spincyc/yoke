@@ -845,6 +845,55 @@ class Proxy:
 
     # --- status ----------------------------------------------------------
 
+    def _usb_summary(self) -> dict[str, object]:
+        cfg = self.presentation.configuration(self._control.configuration)
+        if cfg is None and self.presentation.configurations:
+            cfg = self.presentation.configurations[0]
+        ep_in = ep_out = ifaces = 0
+        if cfg is not None:
+            ifaces = len(cfg.interfaces)
+            in_nums: set[int] = set()
+            out_nums: set[int] = set()
+            for number, alts in cfg.interfaces.items():
+                alt_idx = self._control.alternates.get(number, 0)
+                alt = alts.get(alt_idx) or next(iter(alts.values()), None)
+                if alt is None:
+                    continue
+                for ep in alt.endpoints:
+                    if ep.transfer_type == ch9.XFER_ISOC and ep.packet_size == 0:
+                        continue
+                    if ep.is_in:
+                        in_nums.add(ep.number)
+                    else:
+                        out_nums.add(ep.number)
+            ep_in, ep_out = len(in_nums), len(out_nums)
+        if self._udc_endpoints:
+            ep_in_max = sum(1 for u in self._udc_endpoints if u.dir_in)
+            ep_out_max = sum(1 for u in self._udc_endpoints if u.dir_out)
+        else:
+            ep_in_max = self.policy.budget.max_in
+            ep_out_max = self.policy.budget.max_out
+        presented = self.state in (
+            "presenting",
+            "attached",
+            "default",
+            "addressed",
+            "configured",
+            "suspended",
+        )
+        return {
+            "devices": 1 if presented else 0,
+            "devices_max": 1,
+            "omitted": 0,
+            "ep_in": ep_in,
+            "ep_in_max": ep_in_max,
+            "ep_out": ep_out,
+            "ep_out_max": ep_out_max,
+            "ifaces": ifaces,
+            "ifaces_max": 32,
+            "err_code": None,
+        }
+
     def snapshot(self) -> dict[str, object]:
         device = self.presentation.device
         return {
@@ -861,6 +910,7 @@ class Proxy:
             "rejected": self.rejected,
             "ended": self.end_reason,
             "counters": asdict(self.counters),
+            "usb": self._usb_summary(),
         }
 
     # --- event thread ----------------------------------------------------

@@ -233,6 +233,31 @@ static void selftest(void)
     assert(yctl_format_error("x", small, sizeof(small)) == 0 && small[0] == '\0');
     assert(yctl_format_error("x", NULL, 100) == 0);
     assert(yctl_format_status(NULL, small, sizeof(small)) == 0);
+    /* Optional ADR 0038 usb summary emits sorted keys after updated, or is omitted when NULL. */
+    char buf[1024];
+    yctl_usb_t usb = {
+        .devices = 1, .devices_max = 1, .omitted = 0,
+        .ep_in = 3, .ep_in_max = 7, .ep_out = 1, .ep_out_max = 7,
+        .ifaces = 4, .ifaces_max = 32, .err_code = "ep_in_full",
+    };
+    yctl_status_t st = {
+        .generation = 1, .state = "configured", .detail = "", .udc = "fcc00000.usb",
+        .link_speed = "high-speed", .updated = 100.0, .usb = &usb,
+    };
+    assert(yctl_format_status(&st, buf, sizeof(buf)) > 0);
+    assert(strstr(buf, "\"updated\":100.000000,\"usb\":{\"devices\":1,\"devices_max\":1,"
+                       "\"ep_in\":3,\"ep_in_max\":7,\"ep_out\":1,\"ep_out_max\":7,"
+                       "\"err_code\":\"ep_in_full\",\"ifaces\":4,\"ifaces_max\":32,"
+                       "\"omitted\":0}}}\n") != NULL);
+    usb.err_code = NULL;
+    assert(yctl_format_status(&st, buf, sizeof(buf)) > 0);
+    assert(strstr(buf, "\"err_code\"") == NULL);
+    assert(strstr(buf, "\"usb\":{\"devices\":1,\"devices_max\":1,\"ep_in\":3,"
+                       "\"ep_in_max\":7,\"ep_out\":1,\"ep_out_max\":7,"
+                       "\"ifaces\":4,\"ifaces_max\":32,\"omitted\":0}}}\n") != NULL);
+    st.usb = NULL;
+    assert(yctl_format_status(&st, buf, sizeof(buf)) > 0);
+    assert(strstr(buf, "\"usb\"") == NULL);
     /* Validators accept a NULL output and refuse NULL input. */
     assert(yusb_validate_host("::1", 3, NULL) == YUSB_OK);
     assert(yusb_validate_ipv4("1.2.3.4", 7, NULL) == YUSB_OK);

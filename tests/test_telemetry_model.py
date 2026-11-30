@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from yoke.core.types import MAX_TRACKED
+from yoke.core.types import MAX_TRACKED, UsbResourceSummary
 from yoke.telemetry.model import (
     MAX_COUNTER,
     MAX_DETAIL_LENGTH,
@@ -291,3 +291,64 @@ def test_version_round_trips_and_older_snapshots_omit_it() -> None:
     body["version"] = "x" * 65
     with pytest.raises(ValueError, match="version"):
         Snapshot.from_body(body)
+
+
+def test_usb_resource_summary_errors_and_admin_host_round_trip() -> None:
+    usb = UsbResourceSummary(
+        devices=3,
+        devices_max=8,
+        omitted=1,
+        ep_in=7,
+        ep_in_max=7,
+        ep_out=2,
+        ep_out_max=7,
+        ifaces=9,
+        ifaces_max=32,
+        err_code="ep_in_full",
+    )
+    usb_device = DeviceSnapshot(
+        node_id="usb-desk",
+        name="Desk USB",
+        kind="usb",
+        role="producer",
+        state="active",
+        live=True,
+        last_seen_age_seconds=0.3,
+        pairing_producer=None,
+        driver_detail="1 omitted (ep_in_full)",
+        control_frames=20,
+        control_bytes=4096,
+        events={"driver-error": 1},
+        usb=usb,
+        usb_errors={"ep_in_full": 2, "max_devices": 1},
+        admin_host="192.0.2.20",
+    )
+    hdmi_device = sample().devices[0]
+    snap = replace(sample(), devices=(hdmi_device, usb_device))
+    encoded = snap.to_json()
+    body = json.loads(encoded)
+    assert "usb" not in body["devices"][0]
+    assert "usb_errors" not in body["devices"][0]
+    assert "admin_host" not in body["devices"][0]
+    assert body["devices"][1]["usb"] == usb.to_wire()
+    assert body["devices"][1]["usb_errors"] == {"ep_in_full": 2, "max_devices": 1}
+    assert body["devices"][1]["admin_host"] == "192.0.2.20"
+    assert Snapshot.from_body(body) == snap
+
+    # Unknown usb_errors keys are dropped; invalid usb summary or admin_host fail.
+    body_unknown = deepcopy(body)
+    body_unknown["devices"][1]["usb_errors"]["future_err"] = 7
+    assert Snapshot.from_body(body_unknown).devices[1].usb_errors == {
+        "ep_in_full": 2,
+        "max_devices": 1,
+    }
+
+    bad_usb = deepcopy(body)
+    bad_usb["devices"][1]["usb"] = {"devices": -1, "devices_max": 8}
+    with pytest.raises(ValueError, match="usb summary"):
+        Snapshot.from_body(bad_usb)
+
+    bad_host = deepcopy(body)
+    bad_host["devices"][1]["admin_host"] = "a" * 254
+    with pytest.raises(ValueError, match="admin_host"):
+        Snapshot.from_body(bad_host)

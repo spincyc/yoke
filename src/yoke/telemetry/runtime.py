@@ -130,13 +130,22 @@ class Monitor:
                     continue
                 self._sock.settimeout(timeout)
                 try:
-                    raw, _address = self._sock.recvfrom(MAX_FRAME_BYTES + 1)
+                    raw, address = self._sock.recvfrom(MAX_FRAME_BYTES + 1)
                 except TimeoutError:
                     continue
                 assert self._collector is not None
+                src_host = (
+                    address[0]
+                    if isinstance(address, tuple)
+                    and address
+                    and isinstance(address[0], str)
+                    else None
+                )
                 # Re-read wall time per datagram: a clock stepped by time
                 # sync must not keep rejecting peers as future (ADR 0023).
-                self._collector.observe(raw, time.monotonic(), wall=time.time())
+                self._collector.observe(
+                    raw, time.monotonic(), wall=time.time(), source_host=src_host
+                )
         except Exception as exc:
             self._error = exc
             self._stop.set()

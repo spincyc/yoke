@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import math
+import re
 import socket
 import ssl
 import time
@@ -13,7 +15,14 @@ from http.client import HTTPConnection, HTTPException
 from typing import cast
 from urllib.parse import urlsplit, urlunsplit
 
+from yoke.core.types import MAX_JSON_DEPTH, NODE_ID_RE, Body
 from yoke.telemetry.model import MAX_SNAPSHOT_BYTES, Snapshot
+from yoke.usb_topology import MAX_TOPOLOGY_BYTES
+
+_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\Z"
+)
 
 
 def _remaining(expires: float) -> float:
@@ -153,6 +162,136 @@ def _nonfinite(value: str) -> None:
     raise ValueError(f"nonfinite JSON value: {value}")
 
 
+def _validate_timeout(timeout: float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError("telemetry timeout must be finite and positive")
+    return float(timeout)
+
+
+def _validate_host(host: str) -> str:
+    if (
+        not isinstance(host, str)
+        or not 1 <= len(host) <= 253
+        or any(ord(char) <= 32 or ord(char) == 127 for char in host)
+    ):
+        raise ValueError("USB topology host must be a valid hostname or IP literal")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if _HOST_RE.fullmatch(host) is None:
+            raise ValueError(
+                "USB topology host must be a valid hostname or IP literal"
+            ) from None
+    return host
+
+
+def _validate_port(port: int) -> int:
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("USB topology port must be between 1 and 65535")
+    return port
+
+
+def _get_json(
+    host: str,
+    port: int,
+    path: str,
+    *,
+    timeout: float,
+    tls_context: ssl.SSLContext | None,
+    max_bytes: int,
+) -> object:
+    connection = _Connection(host, port, time.monotonic() + timeout, tls_context)
+    try:
+        connection.request(
+            "GET",
+            path,
+            headers={"Accept": "application/json", "Connection": "close"},
+        )
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise OSError(f"telemetry HTTP response status {response.status}")
+            if response.headers.get_content_type() != "application/json":
+                raise ValueError("telemetry response must be application/json")
+            lengths = response.headers.get_all("Content-Length", [])
+            declared: int | None = None
+            if lengths:
+                length = lengths[0].strip()
+                if len(lengths) != 1 or not length.isascii() or not length.isdecimal():
+                    raise ValueError("invalid telemetry Content-Length")
+                declared = int(length)
+                if declared > max_bytes:
+                    raise ValueError("telemetry response exceeds size limit")
+            if lengths and response.headers.get("Transfer-Encoding") is not None:
+                raise ValueError("ambiguous telemetry response framing")
+            encoded = response.read(max_bytes + 1)
+            if len(encoded) > max_bytes:
+                raise ValueError("telemetry response exceeds size limit")
+            if declared is not None and len(encoded) != declared:
+                raise ValueError("telemetry response Content-Length mismatch")
+    except HTTPException as error:
+        raise OSError(f"invalid telemetry HTTP response: {error}") from error
+    finally:
+        connection.close()
+    try:
+        return json.loads(
+            encoded.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_nonfinite,
+        )
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise ValueError(f"invalid telemetry snapshot JSON: {error}") from error
+
+
+def _validate_topology(value: object) -> Body:
+    if not isinstance(value, dict):
+        raise ValueError("USB topology response must be a JSON object")
+    schema_version = value.get("schema_version")
+    if type(schema_version) is not int or schema_version != 1:
+        raise ValueError("unsupported USB topology schema_version")
+    pending: list[tuple[object, int]] = [(value, 0)]
+    items = 0
+    while pending:
+        item, depth = pending.pop()
+        items += 1
+        if items > 50_000 or depth > MAX_JSON_DEPTH:
+            raise ValueError("USB topology JSON exceeds complexity limit")
+        if isinstance(item, dict):
+            pending.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, list):
+            pending.extend((child, depth + 1) for child in item)
+    summary = value.get("summary")
+    if summary is not None and not isinstance(summary, dict):
+        raise ValueError("USB topology summary must be an object")
+    roots = value.get("roots")
+    if roots is not None and not isinstance(roots, list):
+        raise ValueError("USB topology roots must be an array")
+    errors = value.get("errors")
+    if errors is not None and not isinstance(errors, list):
+        raise ValueError("USB topology errors must be an array")
+    return cast(Body, value)
+
+
+def fetch_usb_topology(host: str, *, port: int = 9755, timeout: float = 1.0) -> Body:
+    """Fetch ``GET /v1/usb/topology`` from a box's LAN admin API with strict bounds."""
+    clean_host = _validate_host(host)
+    clean_port = _validate_port(port)
+    clean_timeout = _validate_timeout(timeout)
+    value = _get_json(
+        clean_host,
+        clean_port,
+        "/v1/usb/topology",
+        timeout=clean_timeout,
+        tls_context=None,
+        max_bytes=MAX_TOPOLOGY_BYTES,
+    )
+    return _validate_topology(value)
+
+
 class SnapshotClient:
     """Fetch snapshots without discovery, proxies, redirects, or stale fallback.
 
@@ -165,14 +304,7 @@ class SnapshotClient:
 
     def __init__(self, url: str, *, timeout: float = 2.0) -> None:
         self.url = _endpoint(url)
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout)
-            or timeout <= 0
-        ):
-            raise ValueError("telemetry timeout must be finite and positive")
-        self.timeout = float(timeout)
+        self.timeout = _validate_timeout(timeout)
         parsed = urlsplit(self.url)
         self._host = cast(str, parsed.hostname)
         secure = parsed.scheme == "https"
@@ -181,53 +313,26 @@ class SnapshotClient:
 
     def get(self) -> Snapshot:
         """Return a validated fresh response or raise ``ValueError``/``OSError``."""
-        connection = _Connection(
+        value = _get_json(
             self._host,
             self._port,
-            time.monotonic() + self.timeout,
-            self._tls_context,
+            "/v1/snapshot",
+            timeout=self.timeout,
+            tls_context=self._tls_context,
+            max_bytes=MAX_SNAPSHOT_BYTES,
         )
-        try:
-            connection.request(
-                "GET",
-                "/v1/snapshot",
-                headers={"Accept": "application/json", "Connection": "close"},
-            )
-            with connection.getresponse() as response:
-                if response.status != 200:
-                    raise OSError(f"telemetry HTTP response status {response.status}")
-                if response.headers.get_content_type() != "application/json":
-                    raise ValueError("telemetry response must be application/json")
-                lengths = response.headers.get_all("Content-Length", [])
-                declared: int | None = None
-                if lengths:
-                    length = lengths[0].strip()
-                    if (
-                        len(lengths) != 1
-                        or not length.isascii()
-                        or not length.isdecimal()
-                    ):
-                        raise ValueError("invalid telemetry Content-Length")
-                    declared = int(length)
-                    if declared > MAX_SNAPSHOT_BYTES:
-                        raise ValueError("telemetry response exceeds size limit")
-                if lengths and response.headers.get("Transfer-Encoding") is not None:
-                    raise ValueError("ambiguous telemetry response framing")
-                encoded = response.read(MAX_SNAPSHOT_BYTES + 1)
-                if len(encoded) > MAX_SNAPSHOT_BYTES:
-                    raise ValueError("telemetry response exceeds size limit")
-                if declared is not None and len(encoded) != declared:
-                    raise ValueError("telemetry response Content-Length mismatch")
-        except HTTPException as error:
-            raise OSError(f"invalid telemetry HTTP response: {error}") from error
-        finally:
-            connection.close()
-        try:
-            value = json.loads(
-                encoded.decode("utf-8"),
-                object_pairs_hook=_unique_object,
-                parse_constant=_nonfinite,
-            )
-        except (UnicodeError, ValueError, RecursionError) as error:
-            raise ValueError(f"invalid telemetry snapshot JSON: {error}") from error
         return Snapshot.from_body(value)
+
+    def usb_topology(self, node_id: str) -> Body:
+        """Fetch an observed USB endpoint's device chain via the metrics collector."""
+        if not isinstance(node_id, str) or NODE_ID_RE.fullmatch(node_id) is None:
+            raise ValueError(f"invalid telemetry node_id: {node_id!r}")
+        value = _get_json(
+            self._host,
+            self._port,
+            f"/v1/usb/topology?node_id={node_id}",
+            timeout=self.timeout,
+            tls_context=self._tls_context,
+            max_bytes=MAX_TOPOLOGY_BYTES,
+        )
+        return _validate_topology(value)

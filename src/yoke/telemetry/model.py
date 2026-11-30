@@ -11,11 +11,17 @@ import json
 import math
 import re
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from yoke import __version__
-from yoke.core.types import MAX_TRACKED, NODE_ID_RE, Body
+from yoke.core.types import (
+    MAX_TRACKED,
+    NODE_ID_RE,
+    USB_ERROR_CODES,
+    Body,
+    UsbResourceSummary,
+)
 from yoke.snoop import VERDICTS
 
 SCHEMA_VERSION = 1
@@ -62,6 +68,33 @@ class DeviceSnapshot:
     control_frames: int
     control_bytes: int
     events: dict[str, int]
+    usb: UsbResourceSummary | None = None
+    usb_errors: dict[str, int] = field(default_factory=dict)
+    admin_host: str | None = None
+
+    def to_body(self) -> Body:
+        """Return a JSON-compatible dict, omitting optional absent USB fields."""
+        body: Body = {
+            "node_id": self.node_id,
+            "name": self.name,
+            "kind": self.kind,
+            "role": self.role,
+            "state": self.state,
+            "live": self.live,
+            "last_seen_age_seconds": self.last_seen_age_seconds,
+            "pairing_producer": self.pairing_producer,
+            "driver_detail": self.driver_detail,
+            "control_frames": self.control_frames,
+            "control_bytes": self.control_bytes,
+            "events": dict(self.events),
+        }
+        if self.usb is not None:
+            body["usb"] = self.usb.to_wire()
+        if self.usb_errors:
+            body["usb_errors"] = dict(self.usb_errors)
+        if self.admin_host is not None:
+            body["admin_host"] = self.admin_host
+        return body
 
 
 @dataclass(frozen=True)
@@ -87,7 +120,7 @@ class Snapshot:
             "schema_version": SCHEMA_VERSION,
             "uptime_seconds": self.uptime_seconds,
             "authentication": self.authentication,
-            "devices": [asdict(device) for device in self.devices],
+            "devices": [device.to_body() for device in self.devices],
             "observer": dict(self.observer),
             "host": deepcopy(self.host),
             "sample_interval_seconds": self.sample_interval_seconds,
@@ -249,6 +282,15 @@ def _counts(value: object, choices: tuple[str, ...], field: str) -> dict[str, in
     }
 
 
+def _usb_summary(value: object) -> UsbResourceSummary | None:
+    if value is None:
+        return None
+    parsed = UsbResourceSummary.from_wire(value)
+    if parsed is None:
+        raise ValueError("device usb summary is invalid")
+    return parsed
+
+
 def _device(value: object) -> DeviceSnapshot:
     body = _object(value, "device")
     live = body.get("live")
@@ -256,6 +298,8 @@ def _device(value: object) -> DeviceSnapshot:
         raise ValueError("device live must be a boolean")
     producer = body.get("pairing_producer")
     detail = body.get("driver_detail")
+    raw_usb_errors = body.get("usb_errors")
+    raw_admin_host = body.get("admin_host")
     return DeviceSnapshot(
         node_id=_node_id(body.get("node_id")),
         name=_text(body.get("name"), 64, "name"),
@@ -271,6 +315,13 @@ def _device(value: object) -> DeviceSnapshot:
         control_frames=_counter(body.get("control_frames"), "control_frames"),
         control_bytes=_counter(body.get("control_bytes"), "control_bytes"),
         events=_counts(body.get("events"), EVENTS, "events"),
+        usb=_usb_summary(body.get("usb")),
+        usb_errors=_counts(raw_usb_errors, USB_ERROR_CODES, "usb_errors")
+        if raw_usb_errors is not None
+        else {},
+        admin_host=_text(raw_admin_host, 253, "admin_host")
+        if raw_admin_host is not None
+        else None,
     )
 
 

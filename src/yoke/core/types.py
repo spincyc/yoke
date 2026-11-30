@@ -118,12 +118,110 @@ class Pairing:
     version: Version
 
 
+MAX_USB_COUNT = 1024
+USB_ERROR_CODES: tuple[str, ...] = (
+    "ep_in_full",
+    "ep_out_full",
+    "max_devices",
+    "max_ifaces",
+    "config_too_large",
+    "speed_mismatch",
+    "udc_fault",
+    "descriptor_limit",
+    "import_failed",
+    "unbound",
+    "other",
+)
+
+
+def _usb_int(value: object, name: str) -> int:
+    if type(value) is not int or not 0 <= value <= MAX_USB_COUNT:
+        raise ValueError(f"usb.{name} must be an integer in 0..{MAX_USB_COUNT}")
+    return value
+
+
+@dataclass(frozen=True)
+class UsbResourceSummary:
+    """Bounded USB lane capacity and saturation summary (ADR 0038)."""
+
+    devices: int
+    devices_max: int
+    omitted: int = 0
+    ep_in: int = 0
+    ep_in_max: int = 0
+    ep_out: int = 0
+    ep_out_max: int = 0
+    ifaces: int = 0
+    ifaces_max: int = 0
+    err_code: str | None = None
+
+    def __post_init__(self) -> None:
+        _usb_int(self.devices, "devices")
+        _usb_int(self.devices_max, "devices_max")
+        _usb_int(self.omitted, "omitted")
+        _usb_int(self.ep_in, "ep_in")
+        _usb_int(self.ep_in_max, "ep_in_max")
+        _usb_int(self.ep_out, "ep_out")
+        _usb_int(self.ep_out_max, "ep_out_max")
+        _usb_int(self.ifaces, "ifaces")
+        _usb_int(self.ifaces_max, "ifaces_max")
+        if self.err_code is not None and self.err_code not in USB_ERROR_CODES:
+            raise ValueError(f"unsupported usb.err_code: {self.err_code!r}")
+
+    def to_wire(self) -> Body:
+        """Encode for ``driver_status.usb`` (integers only; omits null err_code)."""
+        body: Body = {
+            "devices": self.devices,
+            "devices_max": self.devices_max,
+            "omitted": self.omitted,
+            "ep_in": self.ep_in,
+            "ep_in_max": self.ep_in_max,
+            "ep_out": self.ep_out,
+            "ep_out_max": self.ep_out_max,
+            "ifaces": self.ifaces,
+            "ifaces_max": self.ifaces_max,
+        }
+        if self.err_code is not None:
+            body["err_code"] = self.err_code
+        return body
+
+    @classmethod
+    def from_wire(cls, value: object) -> UsbResourceSummary | None:
+        """Defensively parse ``driver_status.usb``; return None if malformed."""
+        if not isinstance(value, dict):
+            return None
+        raw_err = value.get("err_code")
+        err_code: str | None
+        if raw_err is None or raw_err == "":
+            err_code = None
+        elif isinstance(raw_err, str):
+            err_code = raw_err if raw_err in USB_ERROR_CODES else "other"
+        else:
+            return None
+        try:
+            return cls(
+                devices=_usb_int(value.get("devices"), "devices"),
+                devices_max=_usb_int(value.get("devices_max"), "devices_max"),
+                omitted=_usb_int(value.get("omitted", 0), "omitted"),
+                ep_in=_usb_int(value.get("ep_in", 0), "ep_in"),
+                ep_in_max=_usb_int(value.get("ep_in_max", 0), "ep_in_max"),
+                ep_out=_usb_int(value.get("ep_out", 0), "ep_out"),
+                ep_out_max=_usb_int(value.get("ep_out_max", 0), "ep_out_max"),
+                ifaces=_usb_int(value.get("ifaces", 0), "ifaces"),
+                ifaces_max=_usb_int(value.get("ifaces_max", 0), "ifaces_max"),
+                err_code=err_code,
+            )
+        except ValueError:
+            return None
+
+
 @dataclass(frozen=True)
 class DriverStatus:
     """What the media plane reports back to the core."""
 
     state: NodeState
     detail: str = ""
+    usb: UsbResourceSummary | None = None
 
 
 @dataclass(frozen=True)

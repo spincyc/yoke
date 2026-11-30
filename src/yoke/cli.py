@@ -140,6 +140,39 @@ def collect(
 # -- status & inspect --------------------------------------------------------
 
 
+def _usb_cell(driver_status: dict[str, object] | None) -> str:
+    if not isinstance(driver_status, dict):
+        return "-"
+    usb = driver_status.get("usb")
+    if not isinstance(usb, dict):
+        return "-"
+    dev = usb.get("devices")
+    dev_max = usb.get("devices_max")
+    if type(dev) is not int or type(dev_max) is not int:
+        return "-"
+    parts = [f"{dev}/{dev_max}"]
+    ep_in, ep_in_max = usb.get("ep_in"), usb.get("ep_in_max")
+    ep_out, ep_out_max = usb.get("ep_out"), usb.get("ep_out_max")
+    if (
+        type(ep_in) is int
+        and type(ep_in_max) is int
+        and ep_in_max > 0
+        and type(ep_out) is int
+        and type(ep_out_max) is int
+        and ep_out_max > 0
+    ):
+        if ep_in * ep_out_max >= ep_out * ep_in_max:
+            parts.append(f"{ep_in}/{ep_in_max}IN")
+        else:
+            parts.append(f"{ep_out}/{ep_out_max}OUT")
+    omitted = usb.get("omitted", 0)
+    if type(omitted) is int and omitted > 0:
+        parts.append(f"!{omitted}")
+    elif isinstance(usb.get("err_code"), str) and usb["err_code"]:
+        parts.append("!")
+    return " ".join(parts)
+
+
 def render_status_table(
     nodes: dict[str, NodeView],
     now: float,
@@ -148,7 +181,7 @@ def render_status_table(
     sort_key: str = "id",
 ) -> str:
     """Table of announced nodes; stale/error nodes and drops flagged."""
-    headers = ("ID", "ROLE", "KIND", "STATE", "PAIRING", "NAME", "DETAIL")
+    headers = ("ID", "ROLE", "KIND", "STATE", "USB", "PAIRING", "NAME", "DETAIL")
     rows: list[tuple[str, ...]] = [headers]
     for node_id, view in sort_nodes(nodes, now, sort_key):
         pairing = "-"
@@ -170,6 +203,7 @@ def render_status_table(
                 view.role,
                 view.kind,
                 state,
+                _usb_cell(view.driver_status),
                 pairing,
                 _display(view.name),
                 _driver_detail(view.driver_status),

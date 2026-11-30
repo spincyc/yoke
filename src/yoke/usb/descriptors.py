@@ -400,9 +400,14 @@ def check_supported(
             for alt in alts.values():
                 if alt.interface_class == ch9.CLASS_HUB:
                     raise UnsupportedError("hub interfaces are unsupported")
-                alt_in = sum(1 for e in alt.endpoints if e.is_in)
+                active_eps = [
+                    e
+                    for e in alt.endpoints
+                    if not (e.transfer_type == ch9.XFER_ISOC and e.packet_size == 0)
+                ]
+                alt_in = sum(1 for e in active_eps if e.is_in)
                 ins = max(ins, alt_in)
-                outs = max(outs, len(alt.endpoints) - alt_in)
+                outs = max(outs, len(active_eps) - alt_in)
                 for endpoint in alt.endpoints:
                     kind = endpoint.transfer_type
                     if kind == ch9.XFER_ISOC:

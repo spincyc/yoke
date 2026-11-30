@@ -13,15 +13,17 @@ import math
 import os
 import sys
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from yoke import __version__
 from yoke.control import drop_summary, render_inspect_text
+from yoke.core.types import MAX_JSON_DEPTH, Body, UsbResourceSummary
 from yoke.telemetry.collector import DebugContext
 from yoke.telemetry.model import DeviceSnapshot, Snapshot
+from yoke.usb_topology import format_usb_tree_lines
 
 if TYPE_CHECKING:
     import curses
@@ -347,6 +349,213 @@ def _temp_style(celsius: float | None) -> str:
     if celsius >= 58.0:
         return "grad_3"
     return "mem_0"
+
+
+def usb_utilization(usb: UsbResourceSummary) -> float:
+    """Return the highest resource utilization ratio (0.0..1.0+) for a USB lane."""
+    ratios = [0.0]
+    if usb.devices_max > 1:
+        ratios.append(usb.devices / usb.devices_max)
+    if usb.ep_in_max > 0:
+        ratios.append(usb.ep_in / usb.ep_in_max)
+    if usb.ep_out_max > 0:
+        ratios.append(usb.ep_out / usb.ep_out_max)
+    if usb.ifaces_max > 0:
+        ratios.append(usb.ifaces / usb.ifaces_max)
+    return max(ratios)
+
+
+def usb_severity(item: DeviceSnapshot) -> str:
+    """Classify a device's USB saturation/error state: none, ok, warn, or err."""
+    if item.kind != "usb" or item.usb is None:
+        return "none"
+    u = item.usb
+    if u.omitted > 0 or u.err_code is not None or item.state == "error":
+        return "err"
+    util = usb_utilization(u)
+    if util >= 1.0:
+        return "err"
+    if util >= 0.8:
+        return "warn"
+    return "ok"
+
+
+def usb_sort_key(item: DeviceSnapshot) -> tuple[int, int, int, float, int, str]:
+    """Order USB endpoints with errors/omissions/highest saturation first, HDMI last."""
+    if item.kind != "usb":
+        return (2, 0, 0, 0.0, 0, item.node_id)
+    if item.usb is None:
+        return (1, 0, 0, 0.0, 0, item.node_id)
+    u = item.usb
+    has_problem = (
+        0 if (u.omitted > 0 or u.err_code is not None or item.state == "error") else 1
+    )
+    return (0, has_problem, -u.omitted, -usb_utilization(u), -u.devices, item.node_id)
+
+
+def format_usb_cell(item: DeviceSnapshot, *, width: int, unicode_box: bool) -> str:
+    """Format compact USB column value: devices/max, binding EP, and !omitted badge."""
+    if item.kind != "usb":
+        return "—" if unicode_box else "-"
+    if item.usb is None:
+        return "?"
+    u = item.usb
+    in_ratio = u.ep_in / u.ep_in_max if u.ep_in_max > 0 else 0.0
+    out_ratio = u.ep_out / u.ep_out_max if u.ep_out_max > 0 else 0.0
+    ep_str = ""
+    if u.err_code == "ep_out_full" or (
+        out_ratio > in_ratio and u.err_code != "ep_in_full"
+    ):
+        if u.ep_out_max > 0:
+            ep_str = f"{u.ep_out}/{u.ep_out_max}{'↓' if unicode_box else 'OUT'}"
+    elif u.ep_in_max > 0:
+        ep_str = f"{u.ep_in}/{u.ep_in_max}{'↑' if unicode_box else 'IN'}"
+    elif u.ep_out_max > 0:
+        ep_str = f"{u.ep_out}/{u.ep_out_max}{'↓' if unicode_box else 'OUT'}"
+
+    badge = f"!{u.omitted}" if u.omitted > 0 else ("!" if u.err_code else "")
+    dev_str = f"{u.devices}/{u.devices_max}"
+    full_parts = [dev_str]
+    if ep_str:
+        full_parts.append(ep_str)
+    if badge:
+        full_parts.append(badge)
+    full = " ".join(full_parts)
+    if len(full) <= width:
+        return full
+    med = f"{dev_str} {badge}".strip()
+    if len(med) <= width:
+        return med
+    return _clip_trusted(dev_str, width)
+
+
+def format_usb_detail(usb: UsbResourceSummary, *, unicode_box: bool) -> str:
+    """Format full single-line USB resource summary for detail and inspect panes."""
+    sep = " · " if unicode_box else " | "
+    base = (
+        f"{usb.devices}/{usb.devices_max} dev{sep}"
+        f"{usb.ep_in}/{usb.ep_in_max} IN{sep}"
+        f"{usb.ep_out}/{usb.ep_out_max} OUT{sep}"
+        f"{usb.ifaces}/{usb.ifaces_max} ifaces"
+    )
+    if usb.omitted > 0:
+        code = f": {_safe(usb.err_code)}" if usb.err_code else ""
+        base += f" [{usb.omitted} omitted{code}]"
+    elif usb.err_code:
+        base += f" [err: {_safe(usb.err_code)}]"
+    return base
+
+
+def _sanitize_value(value: object, depth: int) -> Any:
+    if depth >= MAX_JSON_DEPTH:
+        return "?"
+    if isinstance(value, str):
+        return _safe(value)
+    if isinstance(value, dict):
+        return {
+            _safe(key): _sanitize_value(item, depth + 1) for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_value(item, depth + 1) for item in value]
+    return value
+
+
+def sanitize_topology(topology: Body) -> Body:
+    """Return a copy of a USB topology document with all strings ASCII-sanitized."""
+    cleaned = _sanitize_value(topology, 0)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+def usb_dropdown_lines(
+    item: DeviceSnapshot,
+    topology: Body | None,
+    *,
+    loading: bool,
+    fetch_error: str | None,
+    ascii_only: bool,
+) -> list[tuple[str, str]]:
+    """Build indented styled lines for an expanded USB endpoint dropdown."""
+    dash = " - " if ascii_only else " — "
+    sev = usb_severity(item)
+    if topology is not None:
+        raw_lines = format_usb_tree_lines(
+            sanitize_topology(topology), ascii_only=ascii_only
+        )
+        is_fallback = topology.get("source") == "ywp-fallback"
+        styled: list[tuple[str, str]] = []
+        replaced_empty = False
+        for line in raw_lines:
+            if is_fallback and line == "(no USB devices attached)":
+                styled.append(
+                    (
+                        f"(admin :9755 unreachable{dash}showing YWP/1 summary)",
+                        "state_pending",
+                    )
+                )
+                replaced_empty = True
+                continue
+            if (
+                "[OMITTED]" in line
+                or "[ERROR]" in line
+                or "[UNBOUND]" in line
+                or line.startswith("Error [")
+            ):
+                style = "state_error"
+            elif line.startswith("USB Budget:"):
+                if "[!" in line or "[err:" in line:
+                    style = "state_error"
+                elif sev == "warn":
+                    style = "state_pending"
+                else:
+                    style = "title_cpu"
+            elif "[HUB]" in line:
+                style = "kind_usb"
+            elif (
+                "[INCLUDED]" in line
+                or "[CONFIGURED]" in line
+                or "[PASSTHROUGH]" in line
+                or "[BOUND]" in line
+            ):
+                style = "state_active"
+            elif line.startswith("(no USB "):
+                style = "state_pending"
+            else:
+                style = "soft"
+            styled.append((line, style))
+        if is_fallback and not replaced_empty:
+            styled.append(
+                (
+                    f"(admin :9755 unreachable{dash}showing YWP/1 summary)",
+                    "state_pending",
+                )
+            )
+        return styled
+
+    lines: list[tuple[str, str]] = []
+    if item.usb is not None:
+        budget_style = (
+            "state_error"
+            if sev == "err"
+            else ("state_pending" if sev == "warn" else "title_cpu")
+        )
+        lines.append(
+            (
+                "USB Budget: "
+                + format_usb_detail(item.usb, unicode_box=not ascii_only),
+                budget_style,
+            )
+        )
+    if loading:
+        lines.append(("Loading USB device chain...", "muted"))
+    else:
+        detail_note = f": {_safe(fetch_error)}" if fetch_error else ""
+        lines.append(
+            (
+                f"(admin :9755 unreachable{dash}showing YWP/1 summary{detail_note})",
+                "state_pending",
+            )
+        )
+    return lines
 
 
 class _RichCanvas:
@@ -1314,28 +1523,74 @@ def _consumers_by_producer(snapshot: Snapshot) -> dict[str, list[str]]:
 
 
 def _fleet_rich(
-    canvas: _RichCanvas, snapshot: Snapshot, state: ViewState, y: int, height: int
+    canvas: _RichCanvas,
+    snapshot: Snapshot,
+    state: ViewState,
+    y: int,
+    height: int,
+    *,
+    expanded_usb: Collection[str],
+    usb_topologies: Mapping[str, Body],
 ) -> None:
     if height < 3:
         return
     devices = state.ordered_devices(snapshot)
     live = sum(item.live for item in devices)
     err_count = sum(1 for item in devices if item.live and item.state == "error")
+    usb_err_count = sum(
+        1
+        for item in devices
+        if item.live
+        and item.usb is not None
+        and (item.usb.omitted > 0 or item.usb.err_code is not None)
+    )
     dot = "·" if canvas.unicode_box else "/"
     freshness = "cached" if state.source_error else f"{live} live"
     title = f"ENDPOINTS {dot} {len(devices)} observed {dot} {freshness}"
     if err_count and not state.source_error:
         title += f" {dot} {err_count} err"
+    if usb_err_count and not state.source_error:
+        title += f" {dot} {usb_err_count} usb err"
     right_title = f"sort: {state.sort_key}" if canvas.width >= 70 else ""
 
     selected = state.selected_device(snapshot)
     capacity = max(0, height - 3)
-    position = devices.index(selected) if selected is not None else 0
-    start = max(0, position - capacity + 1) if capacity else 0
+
+    # Flatten endpoint rows and inline expanded USB chain lines into viewport entries.
+    entries: list[tuple[str, DeviceSnapshot, tuple[str, str]]] = []
+    sel_start = 0
+    sel_end = 0
+    for item in devices:
+        is_sel = item == selected
+        if is_sel:
+            sel_start = len(entries)
+            sel_end = sel_start
+        entries.append(("device", item, ("", "default")))
+        if item.kind == "usb" and item.node_id in expanded_usb:
+            sub_lines = usb_dropdown_lines(
+                item,
+                usb_topologies.get(item.node_id),
+                loading=item.node_id in state.usb_loading,
+                fetch_error=state.usb_fetch_errors.get(item.node_id),
+                ascii_only=not canvas.unicode_box,
+            )
+            for line_text, line_style in sub_lines:
+                entries.append(("usb_line", item, (line_text, line_style)))
+            if is_sel:
+                sel_end = len(entries) - 1
+
+    if capacity <= 0 or not entries:
+        start = 0
+    else:
+        desired_bottom = min(sel_end, sel_start + capacity - 1)
+        start = max(0, desired_bottom - capacity + 1)
+        start = min(start, sel_start)
+        start = min(start, max(0, len(entries) - capacity))
+
     scroll_note = ""
-    if len(devices) > capacity and capacity > 0 and canvas.width >= 56:
+    if len(entries) > capacity and capacity > 0 and canvas.width >= 56:
         scroll_note = (
-            f"{start + 1}-{min(start + capacity, len(devices))}/{len(devices)}"
+            f"{start + 1}-{min(start + capacity, len(entries))}/{len(entries)}"
         )
 
     canvas.box(
@@ -1355,30 +1610,55 @@ def _fleet_rich(
     inside = canvas.width - 4
     if inside <= 0:
         return
-    show_name = canvas.width >= 106
+    show_prefix = canvas.width >= 60
+    prefix_w = 4 if show_prefix else 2
+    show_name = canvas.width >= 118
     show_role = canvas.width >= 76
+    if canvas.width >= 118:
+        usb_w = 13
+    elif canvas.width >= 88:
+        usb_w = 12
+    elif canvas.width >= 76:
+        usb_w = 9
+    elif canvas.width >= 60:
+        usb_w = 7
+    else:
+        usb_w = 0
+    state_w = 10 if canvas.width >= 60 else 8
+    age_w = 5 if canvas.width >= 60 else 4
+    rem_w = inside - prefix_w
+    fixed_w = (
+        5
+        + (5 if show_role else 0)
+        + (state_w + 1)
+        + (usb_w + 1 if usb_w else 0)
+        + (age_w + 2)
+    )
     if show_name:
-        node_w = max(14, min(24, inside // 4))
-        name_w = max(14, min(26, inside // 4))
+        node_w = max(14, min(24, (rem_w - fixed_w) // 3))
+        name_w = max(14, min(26, (rem_w - fixed_w) // 3))
     elif show_role:
-        node_w = max(12, min(28, (inside - 34) // 2))
+        node_w = max(12, min(26, (rem_w - fixed_w) // 2))
+        name_w = 0
+    elif usb_w:
+        node_w = max(8, min(18, (rem_w - fixed_w) // 2))
         name_w = 0
     else:
-        node_w = max(6, min(16, inside - 24))
+        node_w = max(6, min(14, rem_w - fixed_w - 4))
         name_w = 0
 
     # Column header row
     hx = 2
-    col = hx + 2
+    col = hx + prefix_w
     col += canvas.put_raw(col, y + 1, f"{'NODE':<{node_w}} ", "table_hdr")
     if show_name:
         col += canvas.put_raw(col, y + 1, f"{'NAME':<{name_w}} ", "table_hdr")
     col += canvas.put_raw(col, y + 1, "KIND ", "table_hdr")
     if show_role:
         col += canvas.put_raw(col, y + 1, "ROLE ", "table_hdr")
-    state_w = 10 if canvas.width >= 60 else 8
     col += canvas.put_raw(col, y + 1, f"{'STATE':<{state_w}} ", "table_hdr")
-    age_w = 5 if canvas.width >= 60 else 4
+    if usb_w:
+        col += canvas.put_raw(col, y + 1, f"{'USB':<{usb_w}} ", "table_hdr")
     col += canvas.put_raw(col, y + 1, f"{'AGE':>{age_w}}  ", "table_hdr")
     canvas.put_raw(col, y + 1, "PAIRING", "table_hdr", max(0, hx + inside - col))
 
@@ -1394,22 +1674,62 @@ def _fleet_rich(
     arrow_out = "──▶ " if canvas.unicode_box else "-> "
     arrow_in = "◀── " if canvas.unicode_box else "<- "
     sel_mark = "▸" if canvas.unicode_box else ">"
+    sel_bar = "▌" if canvas.unicode_box else ">"
 
-    for idx, item in enumerate(devices[start : start + capacity]):
+    for idx, (entry_kind, item, payload) in enumerate(
+        entries[start : start + capacity]
+    ):
         row_y = y + 2 + idx
+        if entry_kind == "usb_line":
+            line_text, line_style = payload
+            indent = "    " if show_prefix else "  "
+            avail = max(0, inside - len(indent))
+            canvas.put_raw(
+                hx + len(indent),
+                row_y,
+                _clip_trusted(line_text, avail),
+                line_style,
+                avail,
+            )
+            continue
+
         is_sel = item == selected
         if is_sel:
             canvas.fill_rect(1, row_y, canvas.width - 2, 1, "sel_row")
         base = "sel_row" if is_sel else ("bright" if item.live else "state_stale")
         sub = "sel_muted" if is_sel else "muted"
+        sev = usb_severity(item)
 
         col = hx
-        col += canvas.put_raw(
-            col,
-            row_y,
-            f"{sel_mark} " if is_sel else "  ",
-            "sel_accent" if is_sel else "default",
-        )
+        if show_prefix:
+            col += canvas.put_raw(
+                col,
+                row_y,
+                f"{sel_bar} " if is_sel else "  ",
+                "sel_accent" if is_sel else "default",
+            )
+            if item.kind == "usb":
+                is_open = item.node_id in expanded_usb
+                chev = (
+                    ("▾" if is_open else "▸")
+                    if canvas.unicode_box
+                    else ("v" if is_open else ">")
+                )
+                chev_style = (
+                    "sel_accent"
+                    if is_sel
+                    else ("state_error" if sev == "err" else "kind_usb")
+                )
+                col += canvas.put_raw(col, row_y, f"{chev} ", chev_style)
+            else:
+                col += canvas.put_raw(col, row_y, "  ", base)
+        else:
+            col += canvas.put_raw(
+                col,
+                row_y,
+                f"{sel_mark} " if is_sel else "  ",
+                "sel_accent" if is_sel else "default",
+            )
         node_text = _clip(item.node_id, node_w).ljust(node_w)
         col += canvas.put_raw(col, row_y, node_text, base)
         col += canvas.put_raw(col, row_y, " ", base)
@@ -1451,6 +1771,25 @@ def _fleet_rich(
         st_text = f"{icon} {status_word}"[:state_w].ljust(state_w)
         col += canvas.put_raw(col, row_y, st_text, st_style)
         col += canvas.put_raw(col, row_y, " ", base)
+
+        if usb_w:
+            usb_text = format_usb_cell(
+                item, width=usb_w, unicode_box=canvas.unicode_box
+            ).ljust(usb_w)
+            if is_sel:
+                usb_style = {
+                    "err": "sel_error",
+                    "warn": "sel_pending",
+                    "ok": "sel_active",
+                }.get(sev, "sel_muted")
+            else:
+                usb_style = {
+                    "err": "state_error",
+                    "warn": "state_pending",
+                    "ok": "state_active",
+                }.get(sev, "muted")
+            col += canvas.put_raw(col, row_y, usb_text, usb_style)
+            col += canvas.put_raw(col, row_y, " ", base)
 
         age_text = _age(item.last_seen_age_seconds).rjust(age_w)
         if is_sel:
@@ -1586,7 +1925,7 @@ def _detail_rich(
         min_x=c + 2,
     )
 
-    # Line 2: kind, role, pairing route
+    # Line 2: kind, role, pairing route (+ compact USB tag if height < 7)
     c = 2
     c += canvas.put_raw(c, y + 2, "Kind ", "muted")
     kind_style = "kind_usb" if item.kind == "usb" else "kind_hdmi"
@@ -1599,19 +1938,32 @@ def _detail_rich(
     if item.role == "consumer":
         if item.pairing_producer:
             c += canvas.put_raw(c, y + 2, f"{arrow} ", "route_arrow", rem)
-            canvas.put(
+            c += canvas.put(
                 c, y + 2, item.pairing_producer, "route_src", max(0, 2 + width - c)
             )
         else:
-            canvas.put_raw(c, y + 2, "unpaired", "muted", rem)
+            c += canvas.put_raw(c, y + 2, "unpaired", "muted", rem)
     else:
         attached = _consumers_by_producer(snapshot).get(item.node_id, [])
         if attached:
             in_arr = "◀── " if canvas.unicode_box else "<- "
             c += canvas.put_raw(c, y + 2, in_arr, "route_in", rem)
-            canvas.put(c, y + 2, ", ".join(attached), "soft", max(0, 2 + width - c))
+            c += canvas.put(
+                c, y + 2, ", ".join(attached), "soft", max(0, 2 + width - c)
+            )
         else:
-            canvas.put_raw(c, y + 2, "source (no paired consumers)", "muted", rem)
+            c += canvas.put_raw(c, y + 2, "source (no paired consumers)", "muted", rem)
+    if item.usb is not None and height < 7:
+        sev = usb_severity(item)
+        u_style = (
+            "state_error"
+            if sev == "err"
+            else ("state_pending" if sev == "warn" else "state_active")
+        )
+        u_tag = "USB " + format_usb_cell(item, width=16, unicode_box=canvas.unicode_box)
+        if item.usb.err_code:
+            u_tag += f" [{_safe(item.usb.err_code)}]"
+        _put_right(canvas, 2 + width, y + 2, u_tag, u_style, min_x=c + 2, raw=True)
 
     # Line 3: YWP CONTROL counters (distinct from NIC/media!)
     if height >= 5:
@@ -1653,26 +2005,62 @@ def _detail_rich(
         else:
             c = 2
             c += canvas.put_raw(c, y + 4, "Backend ", "title_detail")
+            detail_style = (
+                "state_error"
+                if item.state == "error"
+                or (
+                    item.usb is not None
+                    and (item.usb.omitted > 0 or item.usb.err_code is not None)
+                )
+                else ("soft" if item.driver_detail else "muted")
+            )
             canvas.put(
                 c,
                 y + 4,
                 item.driver_detail or "no detail announced",
-                "soft" if item.driver_detail else "muted",
+                detail_style,
                 max(0, 2 + width - c),
             )
 
     if height >= 7:
-        canvas.put_raw(
-            2, y + 5, "Backend state is not proof of media flow.", "muted", width
-        )
+        if item.usb is not None:
+            sev = usb_severity(item)
+            u_val_style = (
+                "state_error"
+                if sev == "err"
+                else ("state_pending" if sev == "warn" else "state_active")
+            )
+            c = 2
+            c += canvas.put_raw(c, y + 5, "USB: ", "kind_usb")
+            usb_summary = format_usb_detail(item.usb, unicode_box=canvas.unicode_box)
+            canvas.put_raw(
+                c,
+                y + 5,
+                _clip_trusted(usb_summary, max(0, 2 + width - c)),
+                u_val_style,
+                max(0, 2 + width - c),
+            )
+        else:
+            canvas.put_raw(
+                2, y + 5, "Backend state is not proof of media flow.", "muted", width
+            )
     if height >= 8:
-        canvas.put_raw(
-            2,
-            y + 6,
-            "Observed counters reset on collector restart or endpoint eviction.",
-            "muted",
-            width,
-        )
+        if item.usb is not None:
+            canvas.put_raw(
+                2,
+                y + 6,
+                "Backend state is not proof of media flow. (c/Tab toggles USB chain)",
+                "muted",
+                width,
+            )
+        else:
+            canvas.put_raw(
+                2,
+                y + 6,
+                "Observed counters reset on collector restart or endpoint eviction.",
+                "muted",
+                width,
+            )
 
 
 def _put_key_hint(
@@ -1761,6 +2149,7 @@ def _footer_bar(canvas: _RichCanvas, state: ViewState) -> None:
             col = _put_key_hint(
                 canvas, col, y, "r", " reapply", key_style="bar_key_warm", max_x=max_x
             )
+        col = _put_key_hint(canvas, col, y, "c/Tab", " usb chain", max_x=max_x)
         col = _put_key_hint(canvas, col, y, "i", " inspect", max_x=max_x)
         col = _put_key_hint(canvas, col, y, "l", " log", max_x=max_x)
         col = _put_key_hint(canvas, col, y, "s", " sort", max_x=max_x)
@@ -1782,6 +2171,7 @@ def _footer_bar(canvas: _RichCanvas, state: ViewState) -> None:
             )
         hints.extend(
             [
+                ("c/Tab", "usb", "bar_key"),
                 ("i", "insp", "bar_key"),
                 ("l", "log", "bar_key"),
                 ("s", "sort", "bar_key"),
@@ -1800,7 +2190,7 @@ def _footer_bar(canvas: _RichCanvas, state: ViewState) -> None:
             )
     else:
         canvas.put_raw(
-            1, y, "q quit  jk sel  p/u/r  i insp  l log  s sort  ?", "bar_key", w - 2
+            1, y, "q quit jk sel c/Tab usb i insp l log s sort ?", "bar_key", w - 2
         )
 
 
@@ -1808,7 +2198,8 @@ def _help_rich(canvas: _RichCanvas, state: ViewState) -> None:
     keys = (
         ("q / Esc", "quit (Esc closes active modal)", "bright"),
         ("arrows / j k", "select endpoint (g/G top/bottom)", "bright"),
-        ("s", "cycle sort: name / type / state / age", "bright"),
+        ("c / Tab / ->", "toggle USB device chain dropdown (<- collapses)", "kind_usb"),
+        ("s", "cycle sort: name / type / state / usb / age", "bright"),
         ("space", "pause display; collection keeps running", "bright"),
         ("i / Enter", "inspect selected endpoint (CLI: inspect)", "kind_usb"),
         ("l", "control-plane frame log (CLI: snoop)", "kind_usb"),
@@ -1898,6 +2289,10 @@ def _inspect_rich(
                     f"Backend: {selected.driver_detail or '(none announced)'}",
                 ]
             )
+            if selected.usb is not None:
+                lines.append(
+                    f"USB:     {format_usb_detail(selected.usb, unicode_box=False)}"
+                )
             drops = drop_summary(snapshot.observer)
             if drops:
                 lines.append(f"Drops:   {drops}")
@@ -1954,6 +2349,11 @@ def _inspect_rich(
                     val_style = "route_src" if "unpaired" not in lower else "muted"
                 elif label.strip() == "Drops":
                     val_style = "state_error"
+                elif label.strip() == "USB":
+                    if "omitted" in lower or "err:" in lower:
+                        val_style = "state_error"
+                    else:
+                        val_style = "state_active"
                 elif label.strip() == "ID":
                     val_style = "bright"
                 canvas.put(col, row_y, rest, val_style, max(0, x + 2 + inner - col))
@@ -2145,6 +2545,8 @@ def render_rich(
     state: ViewState,
     debug: DebugContext | None = None,
     unicode_box: bool = True,
+    expanded_usb: Collection[str] | None = None,
+    usb_topologies: Mapping[str, Body] | None = None,
 ) -> list[StyledRow]:
     """Return an exact-size styled btop-inspired frame without mutating state."""
     canvas = _RichCanvas(width, height, unicode_box=unicode_box)
@@ -2157,6 +2559,12 @@ def render_rich(
         return canvas.to_rows()
 
     snapshot = state.display_snapshot(snapshot)
+    active_expanded: Collection[str] = (
+        state.expanded_usb_nodes if expanded_usb is None else expanded_usb
+    )
+    active_topologies: Mapping[str, Body] = (
+        state.usb_topologies if usb_topologies is None else usb_topologies
+    )
     _header_bar(canvas, snapshot, state)
     fleet_y = _host_panels_rich(canvas, snapshot, state)
     remaining = height - fleet_y - 1
@@ -2166,7 +2574,15 @@ def render_rich(
         else (6 if remaining >= 12 else (4 if remaining >= 9 else 1))
     )
     fleet_height = max(0, remaining - detail_height)
-    _fleet_rich(canvas, snapshot, state, fleet_y, fleet_height)
+    _fleet_rich(
+        canvas,
+        snapshot,
+        state,
+        fleet_y,
+        fleet_height,
+        expanded_usb=active_expanded,
+        usb_topologies=active_topologies,
+    )
     _detail_rich(canvas, snapshot, state, fleet_y + fleet_height, detail_height)
     _footer_bar(canvas, state)
 

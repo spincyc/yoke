@@ -64,13 +64,15 @@ seconds. One-shot live collection waits 2.5 seconds by default, configurable
 with `--window`. `top --once --width 100 --height 30` produces plain text
 without terminal escape codes. Interactive mode needs a terminal with curses.
 
-Keys: arrows or `j`/`k` select an endpoint; `s` changes sort; Space pauses
-the display while collection continues; `i` or Enter inspects the selected
-endpoint in full detail; `l` opens the bounded live control-plane frame log;
-`p` opens the compatible pair/switch picker; `u` unpairs the selected consumer
-(or every consumer attached to a selected producer); `r` re-applies the selected
-consumer's current pairing intent at the next version; `?` shows help; `q` or
-Escape quits (or closes the active modal). Resize adapts the layout. Source
+Keys: arrows or `j`/`k` select an endpoint; `s` changes sort (`name`,
+`type`, `state`, `usb`, `age`); `c`, `Tab`, or right-arrow toggles the
+inline USB device chain dropdown for the selected USB endpoint; Space
+pauses the display while collection continues; `i` or Enter inspects the
+selected endpoint in full detail; `l` opens the bounded live control-plane
+frame log; `p` opens the compatible pair/switch picker; `u` unpairs the
+selected consumer (or every consumer attached to a selected producer); `r`
+re-applies the selected consumer's current pairing intent at the next
+version; `?` shows help; `q` or Escape quits (or closes the active modal). Resize adapts the layout. Source
 failures are displayed explicitly rather than presenting cached data as a fresh
 live observation.
 
@@ -124,8 +126,11 @@ Explicit `yoke metrics` invocation creates these HTTP routes:
 
 | Route | Representation |
 | --- | --- |
+| `/` | Strictly read-only Fleet Web UI (parity with `yoke top`, strict CSP, zero inline JS) |
+| `/assets/fleet.js` | Static client script polling `/v1/snapshot` and `/v1/usb/topology` |
 | `/metrics` | Prometheus text 0.0.4, UTF-8, `HELP`/`TYPE`, cumulative counters and gauges |
 | `/v1/snapshot` | JSON with `schema_version: 1`, `version`, `uptime_seconds`, `authentication`, `devices`, `observer`, and nullable `host` |
+| `/v1/usb/topology?node_id=<id>` | Read-only USB hub/device chain fetched on demand for an observed node (or demo fixture in `--demo` mode) |
 
 Both responses are serialized together once per sample and served from an
 immutable cache. Scraping performs no host reads, device queries or event
@@ -148,6 +153,15 @@ follows the operating system's resolver policy.
 | `yoke_device_control_frames_total{node_id}` | Accepted observed frames from an announced endpoint |
 | `yoke_device_control_bytes_total{node_id}` | Bytes in those control datagrams, not media |
 | `yoke_device_events_total{node_id,event}` | Observed events with fixed vocabulary and an `other` bucket |
+| `yoke_usb_devices{node_id}` | Registered/presented USB devices on a USB endpoint |
+| `yoke_usb_devices_max{node_id}` | Maximum USB devices supported on a USB endpoint |
+| `yoke_usb_devices_omitted{node_id}` | Discovered USB devices omitted due to resource limits or errors |
+| `yoke_usb_endpoints_used{node_id,direction}` | Non-control USB endpoints in use (`direction` ∈ `{in, out}`) |
+| `yoke_usb_endpoints_max{node_id,direction}` | Maximum non-control USB endpoints supported (`direction` ∈ `{in, out}`) |
+| `yoke_usb_interfaces_used{node_id}` | USB interfaces in use on a USB endpoint |
+| `yoke_usb_interfaces_max{node_id}` | Maximum USB interfaces supported on a USB endpoint |
+| `yoke_usb_error_active{node_id,reason}` | Gauge `1` while a bounded USB resource error code is active |
+| `yoke_usb_errors_total{node_id,reason}` | Cumulative USB resource error transitions per fixed reason code |
 | `yoke_observer_datagrams_total{verdict}` | Aggregate accepted/rejected observation counters |
 | `yoke_observer_info{version}` | Yoke software version of this telemetry observer |
 | `yoke_observer_uptime_seconds` | This collection process's elapsed time |

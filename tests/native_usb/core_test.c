@@ -1578,6 +1578,129 @@ static void test_isochronous_core(void)
     yusb_proxy_destroy(p);
 }
 
+/* ADR 0038: zero-bandwidth ISO endpoints (wMaxPacketSize == 0) must not count
+ * against budget->max_in / budget->max_out in yusb_check_supported(). */
+static void test_zero_bw_iso_not_counted_against_budget(void)
+{
+    /* Interface 0: 1 active Bulk IN (0x81). Interface 1 alt 0: 2 zero-BW ISO IN
+     * (0x82, 0x83) + 1 zero-BW ISO OUT (0x02). */
+    static const uint8_t zbw_cfg[] = {
+        9, 2, 55, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 0xff, 0, 0, 0,
+        7, 5, 0x81, 0x02, 64, 0, 0,
+        9, 4, 1, 0, 3, 0x01, 0x02, 0, 0,
+        7, 5, 0x82, 0x05, 0, 0, 1,
+        7, 5, 0x83, 0x05, 0, 0, 1,
+        7, 5, 0x02, 0x05, 0, 0, 1,
+    };
+    yusb_device_desc_t dev;
+    yusb_config_t cfg;
+    char why[160] = {0};
+    CHECK(yusb_parse_device(dev_desc, sizeof(dev_desc), &dev, why, sizeof(why)) == YUSB_OK);
+    CHECK(yusb_parse_config(zbw_cfg, sizeof(zbw_cfg), &cfg, why, sizeof(why)) == YUSB_OK);
+    /* Tight budget: 1 IN, 0 OUT. Zero-BW ISO endpoints must not trip it. */
+    yusb_budget_t tight = {1, 0, 15, true, true};
+    CHECK(yusb_check_supported(&dev, &cfg, 1, YUSB_SPEED_FULL, &tight, why, sizeof(why)) == YUSB_OK);
+
+    /* Non-zero ISO endpoint MUST still count against the budget. */
+    uint8_t active_iso[sizeof(zbw_cfg)];
+    memcpy(active_iso, zbw_cfg, sizeof(zbw_cfg));
+    active_iso[38] = 96; /* EP 0x82 wMaxPacketSize = 96 */
+    CHECK(yusb_parse_config(active_iso, sizeof(active_iso), &cfg, why, sizeof(why)) == YUSB_OK);
+    CHECK(yusb_check_supported(&dev, &cfg, 1, YUSB_SPEED_FULL, &tight, why, sizeof(why)) ==
+          YUSB_ERR_UNSUPPORTED);
+}
+
+/* ADR 0038: YUSB_ERR_NOMEM during descriptor build (>64 alts) must classify
+ * the device as YUSB_END_UNSUPPORTED with "descriptor limit exceeded: ..."
+ * instead of YUSB_END_DESCRIPTOR retry loops. */
+static void test_builder_nomem_marks_proxy_rejected(void)
+{
+    uint8_t huge_cfg[9 + 65 * 9];
+    size_t total = sizeof(huge_cfg);
+    memset(huge_cfg, 0, total);
+    huge_cfg[0] = 9;
+    huge_cfg[1] = YUSB_DT_CONFIG;
+    huge_cfg[2] = (uint8_t)(total & 0xffu);
+    huge_cfg[3] = (uint8_t)(total >> 8);
+    huge_cfg[4] = 1;
+    huge_cfg[5] = 1;
+    huge_cfg[7] = 0x80;
+    huge_cfg[8] = 50;
+    for (unsigned a = 0; a < 65; ++a) {
+        uint8_t *ifd = huge_cfg + 9 + a * 9;
+        ifd[0] = 9;
+        ifd[1] = YUSB_DT_INTERFACE;
+        ifd[2] = 0;
+        ifd[3] = (uint8_t)a;
+        ifd[4] = 0;
+        ifd[5] = 0xff;
+    }
+
+    yusb_policy_t policy;
+    yusb_policy_defaults(&policy);
+    yusb_gadget_ops_t ops = scripted_ops(NULL);
+    memset(&sx, 0, sizeof(sx));
+    uint64_t now = 1000;
+    yusb_proxy_t *p = yusb_proxy_create(&policy, &ops, "1-1", now);
+    CHECK(p != NULL);
+    collect(p);
+    uint8_t rep[YUSB_REP_IMPORT_SIZE] = {0};
+    yusb_op_encode(YUSB_OP_REP_IMPORT, 0, rep);
+    yusb_device_info_t info = {.busnum = 1, .devnum = 2, .speed = YUSB_SPEED_HIGH};
+    strcpy(info.busid, "1-1");
+    yusb_device_info_encode(&info, rep + 8);
+    feed(p, rep, sizeof(rep), now);
+    for (int guard = 0; guard < 16 && yusb_proxy_phase(p) == YUSB_PHASE_FETCH; ++guard) {
+        collect(p);
+        if (!sx.n) break;
+        cmd_t c = take_cmd();
+        if (c.length == 18) reply(p, c.seq, 0, dev_desc, 18, now);
+        else if (c.length == 9) reply(p, c.seq, 0, huge_cfg, 9, now);
+        else if (c.length == total) reply(p, c.seq, 0, huge_cfg, (uint32_t)total, now);
+        else reply(p, c.seq, -YUSB_EPIPE, NULL, 0, now);
+    }
+    CHECK(yusb_proxy_phase(p) == YUSB_PHASE_ENDED);
+    yusb_proxy_status_t st;
+    yusb_proxy_status(p, &st);
+    CHECK(st.end == YUSB_END_UNSUPPORTED);
+    CHECK(strstr(st.rejected, "descriptor limit exceeded:") != NULL);
+    CHECK(strstr(st.end_reason, "descriptor limit exceeded:") != NULL);
+    yusb_proxy_stop(p, now);
+    yusb_proxy_destroy(p);
+}
+
+static int s_enable_fail(void *c, const yusb_endpoint_t *e) { (void)c; (void)e; return -16; }
+
+/* ADR 0038: yusb_proxy_status() exposes active ep_in/ep_out/ifaces and surfaces
+ * px_fault error text cleanly when UDC endpoint enable fails. */
+static void test_proxy_status_counts_and_px_fault(void)
+{
+    yusb_policy_t policy;
+    yusb_policy_defaults(&policy);
+    yusb_gadget_ops_t ops = scripted_ops(NULL);
+    uint64_t now = 1000;
+    yusb_proxy_t *p = presenting(&policy, &ops, now);
+    yusb_proxy_status_t st;
+    yusb_proxy_status(p, &st);
+    CHECK(st.ifaces == 1 && st.ep_in == 1 && st.ep_out == 1 && st.error[0] == '\0');
+    yusb_proxy_stop(p, now);
+    yusb_proxy_destroy(p);
+
+    ops.ep_enable = s_enable_fail;
+    p = ready(&policy, &ops, cfg_desc, now);
+    uint8_t setconf[8] = {0, 9, 1, 0, 0, 0, 0, 0};
+    yusb_proxy_event(p, YUSB_EV_CONTROL, setconf, now);
+    collect(p);
+    reply(p, take_cmd().seq, 0, NULL, 0, now);
+    collect(p);
+    yusb_proxy_status(p, &st);
+    CHECK(strstr(st.error, "UDC could not configure") != NULL);
+    CHECK(st.ifaces == 1 && st.ep_in == 1 && st.ep_out == 1);
+    yusb_proxy_stop(p, now);
+    yusb_proxy_destroy(p);
+}
+
 int main(void)
 {
     test_fence();
@@ -1604,6 +1727,9 @@ int main(void)
     test_out_pump_halt_cleared_resets_slot_and_read_size();
     test_interface_enable_cleanup_and_bots_reset();
     test_isochronous_core();
+    test_zero_bw_iso_not_counted_against_budget();
+    test_builder_nomem_marks_proxy_rejected();
+    test_proxy_status_counts_and_px_fault();
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;

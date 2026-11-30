@@ -365,11 +365,18 @@ int yusb_check_supported(const yusb_device_desc_t *device, const yusb_config_t *
             }
             if (a->cls == YUSB_CLASS_HUB)
                 return fail(YUSB_ERR_UNSUPPORTED, why, cap, "hub interfaces are unsupported");
-            unsigned alt_in = 0;
-            for (unsigned i = 0; i < a->num_endpoints; ++i)
-                alt_in += yusb_ep_is_in(yusb_alt_endpoint(c, a, i));
+            unsigned alt_in = 0, alt_out = 0;
+            for (unsigned i = 0; i < a->num_endpoints; ++i) {
+                const yusb_endpoint_t *e = yusb_alt_endpoint(c, a, i);
+                /* Zero-bandwidth ISO alternate settings (USB 2.0 §5.6.3) are
+                 * never enabled on the UDC (enable_interface skips them; ADR 0038). */
+                if (yusb_ep_type(e) == YUSB_XFER_ISOC && yusb_packet_size(e->max_packet) == 0)
+                    continue;
+                if (yusb_ep_is_in(e)) alt_in++;
+                else alt_out++;
+            }
             if (alt_in > ins) ins = alt_in;
-            if (a->num_endpoints - alt_in > outs) outs = a->num_endpoints - alt_in;
+            if (alt_out > outs) outs = alt_out;
             for (unsigned i = 0; i < a->num_endpoints; ++i) {
                 const yusb_endpoint_t *e = yusb_alt_endpoint(c, a, i);
                 unsigned type = yusb_ep_type(e);

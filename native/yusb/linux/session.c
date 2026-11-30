@@ -75,6 +75,9 @@ struct session {
     SSL *ssl;                 /* owned exclusively by io_main once set */
     char gadget_name[128];
     unsigned presented_speed;
+    bool have_udc_eps;
+    uint8_t udc_ep_in_max;
+    uint8_t udc_ep_out_max;
     bool stopping, tx_closed, in_send, gadget, built, io_done, exit;
     bool stop_tried;          /* session_stop ran (and was unconfirmed) before */
     uint64_t service_at;      /* when the waiting service thread wakes by itself; 0 awake */
@@ -577,6 +580,13 @@ static void start_gadget(session_t *s, unsigned speed)
     rc = sys->ioctl(fd, RG_IOCTL_EPS_INFO, raw);
     if (rc >= 0) count = rg_unpack_eps(raw, (size_t)rc, eps, RG_EPS_MAX);
     else logf_(s, LOG_INFO, "EPS_INFO unavailable: %s", strerror((int)-rc));
+    unsigned udc_in = 0, udc_out = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (eps[i].control && !eps[i].bulk && !eps[i].interrupt && !eps[i].iso) continue;
+        if (eps[i].number == 0) continue;
+        if (eps[i].dir_in) udc_in++;
+        if (eps[i].dir_out) udc_out++;
+    }
     pthread_mutex_lock(&s->lock);
     if (s->stopping) {
         pthread_mutex_unlock(&s->lock);
@@ -585,6 +595,11 @@ static void start_gadget(session_t *s, unsigned speed)
     }
     s->rg = fd;
     s->presented_speed = speed;
+    if (count > 0 && (udc_in > 0 || udc_out > 0)) {
+        s->have_udc_eps = true;
+        s->udc_ep_in_max = (uint8_t)(udc_in > 255u ? 255u : udc_in);
+        s->udc_ep_out_max = (uint8_t)(udc_out > 255u ? 255u : udc_out);
+    }
     s->gadget = true;
     yusb_proxy_gadget_started(s->proxy, count ? eps : NULL, count, wk_now_ms());
     if (yusb_proxy_phase(s->proxy) == YUSB_PHASE_PRESENTING) s->built = true;
@@ -854,6 +869,8 @@ void session_view(session_t *s, session_view_t *v)
     pthread_mutex_lock(&s->lock);
     yusb_phase_t phase = s->proxy ? yusb_proxy_phase(s->proxy) : YUSB_PHASE_IMPORT;
     v->built = s->built;
+    v->udc_ep_in_max = s->have_udc_eps ? s->udc_ep_in_max : s->cfg.policy.budget.max_in;
+    v->udc_ep_out_max = s->have_udc_eps ? s->udc_ep_out_max : s->cfg.policy.budget.max_out;
     if (s->proxy) {
         yusb_proxy_status(s->proxy, &v->status);
         v->counters = *yusb_proxy_counters(s->proxy);

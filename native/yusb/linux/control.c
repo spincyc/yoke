@@ -578,6 +578,32 @@ size_t yctl_format_status(const yctl_status_t *st, char *out, size_t cap)
     put_text(&o, st->udc);
     put_str(&o, ",\"updated\":");
     put_seconds(&o, st->updated);
+    if (st->usb) {
+        const yctl_usb_t *u = st->usb;
+        put_str(&o, ",\"usb\":{\"devices\":");
+        put_u64(&o, u->devices);
+        put_str(&o, ",\"devices_max\":");
+        put_u64(&o, u->devices_max);
+        put_str(&o, ",\"ep_in\":");
+        put_u64(&o, u->ep_in);
+        put_str(&o, ",\"ep_in_max\":");
+        put_u64(&o, u->ep_in_max);
+        put_str(&o, ",\"ep_out\":");
+        put_u64(&o, u->ep_out);
+        put_str(&o, ",\"ep_out_max\":");
+        put_u64(&o, u->ep_out_max);
+        if (u->err_code && u->err_code[0]) {
+            put_str(&o, ",\"err_code\":");
+            put_text(&o, u->err_code);
+        }
+        put_str(&o, ",\"ifaces\":");
+        put_u64(&o, u->ifaces);
+        put_str(&o, ",\"ifaces_max\":");
+        put_u64(&o, u->ifaces_max);
+        put_str(&o, ",\"omitted\":");
+        put_u64(&o, u->omitted);
+        put_char(&o, '}');
+    }
     put_str(&o, "}}");
     return finish(&o);
 }

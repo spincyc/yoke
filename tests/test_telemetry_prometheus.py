@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import replace
 
 from tests.test_telemetry_model import sample
-from yoke.telemetry.model import STATES, Snapshot
+from yoke.core.types import UsbResourceSummary
+from yoke.telemetry.demo import demo_snapshot
+from yoke.telemetry.model import STATES, DeviceSnapshot, Snapshot
 from yoke.telemetry.prometheus import CONTENT_TYPE, render
 
 
@@ -116,3 +118,64 @@ def test_empty_observer_has_only_real_uptime() -> None:
     ).decode()
     assert "yoke_observer_info" not in no_ver
     assert "yoke_observer_uptime_seconds 0\n" in no_ver
+
+
+def test_usb_prometheus_metrics_and_bounded_cardinality() -> None:
+    snap = demo_snapshot(12.0)
+    text = render(snap).decode("utf-8")
+    expected_samples = (
+        'yoke_usb_devices{node_id="usb-desk"} 3\n',
+        'yoke_usb_devices_max{node_id="usb-desk"} 8\n',
+        'yoke_usb_devices_omitted{node_id="usb-desk"} 1\n',
+        'yoke_usb_endpoints_used{node_id="usb-desk",direction="in"} 7\n',
+        'yoke_usb_endpoints_used{node_id="usb-desk",direction="out"} 2\n',
+        'yoke_usb_endpoints_max{node_id="usb-desk",direction="in"} 7\n',
+        'yoke_usb_endpoints_max{node_id="usb-desk",direction="out"} 7\n',
+        'yoke_usb_interfaces_used{node_id="usb-desk"} 9\n',
+        'yoke_usb_interfaces_max{node_id="usb-desk"} 32\n',
+        'yoke_usb_error_active{node_id="usb-desk",reason="ep_in_full"} 1\n',
+        'yoke_usb_errors_total{node_id="usb-desk",reason="ep_in_full"} 1\n',
+        'yoke_usb_devices{node_id="usb-workstation"} 1\n',
+        'yoke_usb_devices_max{node_id="usb-workstation"} 1\n',
+    )
+    for line in expected_samples:
+        assert line in text
+    # Healthy workstation has no active error series; HDMI nodes emit no USB metrics.
+    assert 'yoke_usb_error_active{node_id="usb-workstation"' not in text
+    assert 'yoke_usb_devices{node_id="camera-east"' not in text
+    # Every emitted USB family has both HELP and TYPE headers.
+    lines = text.splitlines()
+    for line in lines:
+        if line.startswith("yoke_usb_"):
+            family = line.split("{", 1)[0]
+            assert any(h.startswith(f"# HELP {family} ") for h in lines)
+            assert any(t.startswith(f"# TYPE {family} ") for t in lines)
+    # Never leak unbounded labels (VID/PID, names, details, admin hosts, unknown codes).
+    for forbidden in ("046d", "1d6b", "192.0.2.20", "Desk USB", "Logitech"):
+        assert forbidden not in text
+
+    # Unknown usb_errors reason keys are never emitted as unbounded Prometheus labels.
+    odd = DeviceSnapshot(
+        node_id="usb-odd",
+        name="Odd",
+        kind="usb",
+        role="producer",
+        state="active",
+        live=True,
+        last_seen_age_seconds=0.1,
+        pairing_producer=None,
+        driver_detail="free text detail",
+        control_frames=1,
+        control_bytes=100,
+        events={},
+        usb=UsbResourceSummary(devices=1, devices_max=8),
+        usb_errors={"ep_in_full": 2, "unbounded_free_text": 9},
+        admin_host="192.0.2.55",
+    )
+    odd_text = render(Snapshot(1.0, "site-psk", (odd,), {})).decode("utf-8")
+    assert (
+        'yoke_usb_errors_total{node_id="usb-odd",reason="ep_in_full"} 2\n' in odd_text
+    )
+    assert "unbounded_free_text" not in odd_text
+    assert "192.0.2.55" not in odd_text
+    assert "free text detail" not in odd_text

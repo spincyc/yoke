@@ -655,6 +655,22 @@ def render_inspect_text(data: dict[str, Any]) -> str:
         lines.append(f"Error:   {escape_terminal(str(node['err']))}")
     detail = driver_detail_text(node.get("driver_status"))
     lines.append(f"Backend: {detail or '(none announced)'}")
+    ds = node.get("driver_status")
+    if isinstance(ds, dict) and isinstance(ds.get("usb"), dict):
+        u = ds["usb"]
+        usb_line = (
+            f"{u.get('devices', 0)}/{u.get('devices_max', 0)} dev, "
+            f"{u.get('ep_in', 0)}/{u.get('ep_in_max', 0)} IN, "
+            f"{u.get('ep_out', 0)}/{u.get('ep_out_max', 0)} OUT, "
+            f"{u.get('ifaces', 0)}/{u.get('ifaces_max', 0)} ifaces"
+        )
+        omitted = u.get("omitted", 0)
+        err_code = u.get("err_code")
+        if isinstance(omitted, int) and omitted > 0:
+            usb_line += f" [{omitted} omitted" + (f": {err_code}]" if err_code else "]")
+        elif isinstance(err_code, str) and err_code:
+            usb_line += f" [err: {err_code}]"
+        lines.append(f"USB:     {escape_terminal(usb_line)}")
     intent = node.get("last_intent")
     if isinstance(intent, dict):
         ver = intent.get("version") or [0, ""]

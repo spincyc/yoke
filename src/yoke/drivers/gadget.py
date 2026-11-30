@@ -20,7 +20,14 @@ from collections.abc import Callable
 from pathlib import Path
 
 from yoke.config import AgentConfig, ConfigError
-from yoke.core.types import Body, DriverStatus, Kind, NodeState, Role
+from yoke.core.types import (
+    Body,
+    DriverStatus,
+    Kind,
+    NodeState,
+    Role,
+    UsbResourceSummary,
+)
 from yoke.drivers.base import DriverError, positive_timeout
 from yoke.usb.control import (
     DEFAULT_SOCKET,
@@ -31,6 +38,12 @@ from yoke.usb.control import (
     WorkerStatus,
     validate_busid,
     validate_source,
+)
+from yoke.usb_topology import (
+    DEFAULT_MAX_EP_IN,
+    DEFAULT_MAX_EP_OUT,
+    DEFAULT_MAX_IFACES,
+    classify_usb_error,
 )
 
 _UDC_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,127}\Z")
@@ -166,51 +179,138 @@ class UsbGadgetDriver:
         self._generation = status.generation
         self._error = None
 
+    def _usb_summary(
+        self,
+        status: WorkerStatus,
+        *,
+        err_code: str | None = None,
+        presented: bool = False,
+    ) -> UsbResourceSummary:
+        raw = status.usb if isinstance(status.usb, dict) else {}
+        parsed = UsbResourceSummary.from_wire(raw) if raw else None
+        if parsed is not None:
+            code = err_code or parsed.err_code
+            if code != parsed.err_code:
+                return UsbResourceSummary(
+                    devices=parsed.devices,
+                    devices_max=parsed.devices_max,
+                    omitted=parsed.omitted,
+                    ep_in=parsed.ep_in,
+                    ep_in_max=parsed.ep_in_max,
+                    ep_out=parsed.ep_out,
+                    ep_out_max=parsed.ep_out_max,
+                    ifaces=parsed.ifaces,
+                    ifaces_max=parsed.ifaces_max,
+                    err_code=code,
+                )
+            return parsed
+        return UsbResourceSummary(
+            devices=1 if presented else 0,
+            devices_max=1,
+            omitted=0,
+            ep_in=0,
+            ep_in_max=DEFAULT_MAX_EP_IN,
+            ep_out=0,
+            ep_out_max=DEFAULT_MAX_EP_OUT,
+            ifaces=0,
+            ifaces_max=DEFAULT_MAX_IFACES,
+            err_code=err_code,
+        )
+
     def poll(self) -> DriverStatus:
         try:
             status = self._client.status()
         except ControlError as exc:
-            return DriverStatus(NodeState.ERROR, str(exc))
+            return DriverStatus(
+                NodeState.ERROR,
+                str(exc),
+                usb=UsbResourceSummary(
+                    devices=0,
+                    devices_max=1,
+                    ep_in_max=DEFAULT_MAX_EP_IN,
+                    ep_out_max=DEFAULT_MAX_EP_OUT,
+                    ifaces_max=DEFAULT_MAX_IFACES,
+                    err_code="udc_fault",
+                ),
+            )
         if self._error:
-            return DriverStatus(NodeState.ERROR, self._error)
+            return DriverStatus(
+                NodeState.ERROR,
+                self._error,
+                usb=self._usb_summary(status, err_code=classify_usb_error(self._error)),
+            )
         if not math.isfinite(status.updated) or (
             abs(self._clock() - status.updated) > self._stale_after
         ):
-            return DriverStatus(NodeState.ERROR, "gadget worker status is stale")
+            return DriverStatus(
+                NodeState.ERROR,
+                "gadget worker status is stale",
+                usb=self._usb_summary(status, err_code="udc_fault"),
+            )
         wanted = self._wanted
         if not self._routed:
             if status.target is None:
-                return DriverStatus(NodeState.IDLE, "gadget worker idle")
+                return DriverStatus(
+                    NodeState.IDLE,
+                    "gadget worker idle",
+                    usb=self._usb_summary(status, presented=False),
+                )
             return DriverStatus(
-                NodeState.PENDING, f"worker presents {status.target}; awaiting route"
+                NodeState.PENDING,
+                f"worker presents {status.target}; awaiting route",
+                usb=self._usb_summary(status, presented=True),
             )
         if status.generation != self._generation or status.target != wanted:
             return DriverStatus(
                 NodeState.ERROR,
                 f"gadget worker route lost (generation {status.generation}, "
                 f"expected {self._generation}); reapplying",
+                usb=self._usb_summary(status, err_code="udc_fault"),
             )
         if wanted is None:
-            return DriverStatus(NodeState.IDLE, "gadget detached")
+            return DriverStatus(
+                NodeState.IDLE,
+                "gadget detached",
+                usb=self._usb_summary(status, presented=False),
+            )
         udc_state = self._udc_state()
         device = status.device
         what = f"{device.get('vendor', '?')}:{device.get('product', '?')} from {wanted}"
         if status.state in ("rejected", "error"):
-            return DriverStatus(NodeState.ERROR, f"{status.state}: {status.detail}")
+            err_code = classify_usb_error(status.detail) or "udc_fault"
+            return DriverStatus(
+                NodeState.ERROR,
+                f"{status.state}: {status.detail}",
+                usb=self._usb_summary(status, err_code=err_code),
+            )
+        # Preserve non-empty UDC faults (e.g., px_fault on EP_ENABLE/SET_INTERFACE)
+        # even if the worker's last state was configured/default (ADR 0038).
+        if status.detail and status.state != "connecting":
+            err_code = classify_usb_error(status.detail) or "udc_fault"
+            return DriverStatus(
+                NodeState.ERROR,
+                f"error: {status.detail}",
+                usb=self._usb_summary(status, err_code=err_code),
+            )
         if status.state in CONFIGURED and udc_state in CONFIGURED:
             return DriverStatus(
                 NodeState.ACTIVE,
                 f"{what} configured at {status.link_speed or 'unknown speed'}; "
                 f"UDC {self._udc} state {udc_state}; application use unverified",
+                usb=self._usb_summary(status, presented=True),
             )
         if status.state == "connecting":
+            conn_err = classify_usb_error(status.detail) if status.detail else None
             return DriverStatus(
-                NodeState.PENDING, f"connecting to {wanted}: {status.detail}"
+                NodeState.PENDING,
+                f"connecting to {wanted}: {status.detail}",
+                usb=self._usb_summary(status, err_code=conn_err),
             )
         return DriverStatus(
             NodeState.PENDING,
             f"{what} presented; awaiting computer enumeration "
             f"(worker {status.state}, UDC {udc_state})",
+            usb=self._usb_summary(status, presented=True),
         )
 
     def describe(self) -> Body | None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import socket
 import ssl
 import threading
@@ -13,7 +14,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from yoke.telemetry import client
-from yoke.telemetry.client import SnapshotClient
+from yoke.telemetry.client import SnapshotClient, fetch_usb_topology
+from yoke.telemetry.demo import demo_snapshot, demo_usb_topology
 from yoke.telemetry.http import MetricsServer, SnapshotCache
 from yoke.telemetry.model import Snapshot
 
@@ -311,3 +313,98 @@ def test_tcp_address_attempts_share_one_deadline(
         client._connect("example.invalid", 80, 1.1)
     assert timeouts == pytest.approx([0.1, 0.04])
     assert len(attempts) == 2
+
+
+def test_fetch_usb_topology_round_trip_and_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = demo_usb_topology("usb-desk")
+    assert expected is not None
+    encoded = json.dumps(expected).encode("utf-8")
+    with response_server(encoded) as url:
+        port = int(url.rsplit(":", 1)[1])
+        fetched = fetch_usb_topology("127.0.0.1", port=port, timeout=1.0)
+        assert fetched == expected
+
+    monkeypatch.setattr(client, "MAX_TOPOLOGY_BYTES", 32)
+    with (
+        response_server(b"{" + b" " * 40 + b"}") as url,
+        pytest.raises(ValueError, match="size limit"),
+    ):
+        port = int(url.rsplit(":", 1)[1])
+        fetch_usb_topology("127.0.0.1", port=port, timeout=1.0)
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "",
+        " ",
+        "127.0.0.1/v1",
+        "127.0.0.1?x=1",
+        "127.0.0.1#frag",
+        "http://127.0.0.1",
+        "user@127.0.0.1",
+        "127.0.0.1:9755",
+        "host\nname",
+        "bad..host",
+        "-leading",
+        "a" * 254,
+    ],
+)
+def test_fetch_usb_topology_rejects_invalid_hosts(host: str) -> None:
+    with pytest.raises(ValueError, match="host"):
+        fetch_usb_topology(host)
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536, True])
+def test_fetch_usb_topology_rejects_invalid_ports(port: int) -> None:
+    with pytest.raises(ValueError, match="port"):
+        fetch_usb_topology("127.0.0.1", port=port)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not json",
+        b"[]",
+        b"{}",
+        b'{"schema_version":2}',
+        b'{"schema_version":true}',
+        b'{"schema_version":1,"roots":"bad"}',
+        b'{"schema_version":1,"summary":[]}',
+        b'{"schema_version":1,"errors":{}}',
+    ],
+)
+def test_fetch_usb_topology_rejects_malformed_payloads(body: bytes) -> None:
+    with response_server(body) as url, pytest.raises(ValueError):
+        port = int(url.rsplit(":", 1)[1])
+        fetch_usb_topology("127.0.0.1", port=port, timeout=1.0)
+
+
+def test_fetch_usb_topology_rejects_redirects_and_http_errors() -> None:
+    with (
+        response_server(b"{}", status=302, headers=(("Location", "/other"),)) as url,
+        pytest.raises(OSError, match="status 302"),
+    ):
+        port = int(url.rsplit(":", 1)[1])
+        fetch_usb_topology("127.0.0.1", port=port, timeout=1.0)
+
+
+def test_snapshot_client_usb_topology_against_metrics_server() -> None:
+    snap = demo_snapshot(12.0)
+    with MetricsServer(SnapshotCache(snap), port=0) as server:
+        remote = SnapshotClient(server.url)
+        desk = remote.usb_topology("usb-desk")
+        assert desk["schema_version"] == 1
+        assert desk["node_id"] == "usb-desk"
+        assert desk["summary"]["omitted"] == 1
+        assert desk["roots"][0]["busid"] == "1-1"
+
+        with pytest.raises(OSError, match="status 404"):
+            remote.usb_topology("camera-east")
+        with pytest.raises(OSError, match="status 404"):
+            remote.usb_topology("ghost-usb")
+        for bad_id in ("", "../etc", "usb desk", "USB-DESK", "usb?x=1"):
+            with pytest.raises(ValueError, match="node_id"):
+                remote.usb_topology(bad_id)

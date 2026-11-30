@@ -21,9 +21,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from yoke.core.types import Body, DriverStatus, NodeState
+from yoke.core.types import Body, DriverStatus, NodeState, UsbResourceSummary
 from yoke.drivers.base import DriverError
 from yoke.drivers.shellcmd import CommandRunner
+from yoke.usb_topology import (
+    DEFAULT_MAX_CHILDREN,
+    DEFAULT_MAX_EP_IN,
+    DEFAULT_MAX_EP_OUT,
+    DEFAULT_MAX_IFACES,
+    DEFAULT_TLSD_STATUS,
+    build_device_usb_topology,
+    classify_usb_error,
+    summary_from_topology,
+)
 
 USBIP = "usbip"
 DEFAULT_USBIP_PORT = 3240
@@ -1013,6 +1023,7 @@ class UsbipBindDriver:
         daemon_probe_interval: float = DAEMON_PROBE_INTERVAL,
         daemon_retry_interval: float = DAEMON_RETRY_INTERVAL,
         host_resolver: Callable[[], str] | None = None,
+        tlsd_status_path: Path | None = None,
     ) -> None:
         self._auto_host = isinstance(host, str) and host.strip().lower() == "auto"
         self._host_resolver: Callable[[], str] = host_resolver or detect_local_ipv4
@@ -1042,6 +1053,11 @@ class UsbipBindDriver:
         self._timeout = _timeout(timeout)
         self._sysfs_root = sysfs_root
         self._custom_status = export_status is not None
+        self._tlsd_status_path = (
+            tlsd_status_path
+            if tlsd_status_path is not None
+            else (None if self._custom_status else DEFAULT_TLSD_STATUS)
+        )
         self._status = export_status or self._sysfs_status
         self._exporting = False
         self._owned_bindings: set[str] = set()
@@ -1208,14 +1224,69 @@ class UsbipBindDriver:
             self._probe_interval if self._probe_ok else self._retry_interval
         )
 
+    def _usb_summary(
+        self,
+        *,
+        active_count: int = 0,
+        err_code: str | None = None,
+    ) -> tuple[UsbResourceSummary, str | None]:
+        """Build bounded USB resource summary plus optional saturation note."""
+        if not self._custom_status or self._tlsd_status_path is not None:
+            topology = build_device_usb_topology(
+                sysfs_dir=self._sysfs_root,
+                tlsd_status_path=self._tlsd_status_path or Path("/nonexistent"),
+                configured_busids=list(self._busids),
+            )
+            parsed = summary_from_topology(topology)
+            raw_summary = topology.get("summary")
+            err_msg = (
+                str(raw_summary["error"])
+                if isinstance(raw_summary, dict)
+                and isinstance(raw_summary.get("error"), str)
+                and raw_summary["error"]
+                else None
+            )
+            if parsed is not None:
+                if err_code and parsed.err_code is None:
+                    parsed = UsbResourceSummary(
+                        devices=parsed.devices,
+                        devices_max=parsed.devices_max,
+                        omitted=parsed.omitted,
+                        ep_in=parsed.ep_in,
+                        ep_in_max=parsed.ep_in_max,
+                        ep_out=parsed.ep_out,
+                        ep_out_max=parsed.ep_out_max,
+                        ifaces=parsed.ifaces,
+                        ifaces_max=parsed.ifaces_max,
+                        err_code=err_code,
+                    )
+                return parsed, err_msg
+        return (
+            UsbResourceSummary(
+                devices=min(active_count, DEFAULT_MAX_CHILDREN),
+                devices_max=DEFAULT_MAX_CHILDREN,
+                omitted=max(0, active_count - DEFAULT_MAX_CHILDREN),
+                ep_in=0,
+                ep_in_max=DEFAULT_MAX_EP_IN,
+                ep_out=0,
+                ep_out_max=DEFAULT_MAX_EP_OUT,
+                ifaces=0,
+                ifaces_max=DEFAULT_MAX_IFACES,
+                err_code=err_code
+                or ("max_devices" if active_count > DEFAULT_MAX_CHILDREN else None),
+            ),
+            None,
+        )
+
     def _empty_hub_status(self, empty_hubs: list[str]) -> DriverStatus:
         self._probed_status = None
         admission_state, note = self._admission.status()
+        usb, _ = self._usb_summary(active_count=0)
         if admission_state is not None:
-            return DriverStatus(admission_state, note)
+            return DriverStatus(admission_state, note, usb=usb)
         hubs = ", ".join(empty_hubs)
         return DriverStatus(
-            NodeState.IDLE, f"hub at {hubs} has no downstream devices{note}"
+            NodeState.IDLE, f"hub at {hubs} has no downstream devices{note}", usb=usb
         )
 
     def poll(self) -> DriverStatus:
@@ -1258,8 +1329,15 @@ class UsbipBindDriver:
                     f"usbipd is not advertising bound devices: {', '.join(missing)}"
                 )
             admission_state, note = self._admission.status()
+            usb, err_msg = self._usb_summary(active_count=len(status))
             if admission_state is not None:
-                return DriverStatus(admission_state, note)
+                return DriverStatus(admission_state, note, usb=usb)
+            if usb.devices == 0 and (usb.omitted > 0 or usb.err_code is not None):
+                return DriverStatus(
+                    NodeState.ERROR,
+                    err_msg or f"USB hub export failed ({usb.err_code or 'error'})",
+                    usb=usb,
+                )
             hub_expanded = leaf_busids != self._busids
             if hub_expanded:
                 hub_note = (
@@ -1269,11 +1347,23 @@ class UsbipBindDriver:
                 )
             else:
                 hub_note = ""
+            sat_note = ""
+            if usb.omitted > 0:
+                code_part = f" ({usb.err_code})" if usb.err_code else ""
+                sat_note = f"; {usb.omitted} omitted{code_part}"
+            elif usb.err_code is not None:
+                sat_note = f"; usb error: {usb.err_code}"
             return DriverStatus(
-                NodeState.ACTIVE, f"{len(status)} device(s) exported{hub_note}{note}"
+                NodeState.ACTIVE,
+                f"{len(status)} device(s) exported{hub_note}{sat_note}{note}",
+                usb=usb,
             )
         except DriverError as exc:
-            return DriverStatus(NodeState.ERROR, str(exc))
+            err_text = str(exc)
+            usb, _ = self._usb_summary(
+                active_count=0, err_code=classify_usb_error(err_text) or "other"
+            )
+            return DriverStatus(NodeState.ERROR, err_text, usb=usb)
 
     def describe(self) -> Body | None:
         host = self._host

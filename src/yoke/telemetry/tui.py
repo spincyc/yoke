@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from types import ModuleType
@@ -22,23 +22,30 @@ from typing import TYPE_CHECKING, Literal
 
 from yoke import __version__
 from yoke.control import drop_summary, render_inspect_text
+from yoke.core.types import Body
 from yoke.telemetry.collector import DebugContext
 from yoke.telemetry.model import DeviceSnapshot, Snapshot
 from yoke.telemetry.tui_rich import (
     build_theme,
     draw_styled,
+    format_usb_cell,
+    format_usb_detail,
     render_rich,
     supports_unicode,
+    usb_dropdown_lines,
+    usb_sort_key,
 )
 
 if TYPE_CHECKING:
     import curses
 
 HISTORY_LENGTH = 120
-SORT_KEYS = ("name", "type", "state", "age")
+SORT_KEYS = ("name", "type", "state", "usb", "age")
 _SPARKS = " .:-=+*#%@"
+USB_TOPOLOGY_REFRESH_SECONDS = 2.0
 
 ActionOp = Literal["pair", "unpair", "unpair-producer", "reapply"]
+TopologyFetcher = Callable[[DeviceSnapshot], Body | None]
 
 
 @dataclass(frozen=True)
@@ -201,6 +208,10 @@ class ViewState:
     action_in_flight: str | None = None
     action_status: str | None = None
     action_ok: bool | None = None
+    expanded_usb_nodes: set[str] = field(default_factory=set)
+    usb_topologies: dict[str, Body] = field(default_factory=dict)
+    usb_loading: set[str] = field(default_factory=set)
+    usb_fetch_errors: dict[str, str] = field(default_factory=dict)
     cpu_history: deque[float | None] = field(
         default_factory=lambda: deque(maxlen=HISTORY_LENGTH)
     )
@@ -268,6 +279,8 @@ class ViewState:
             return sorted(devices, key=lambda item: (item.kind, item.node_id))
         if self.sort_key == "state":
             return sorted(devices, key=lambda item: (item.state, item.node_id))
+        if self.sort_key == "usb":
+            return sorted(devices, key=usb_sort_key)
         if self.sort_key == "age":
             return sorted(
                 devices,
@@ -458,6 +471,24 @@ class ViewState:
             self.sort_index = (self.sort_index + 1) % len(SORT_KEYS)
         elif key in ("up", "down", "j", "k", "home", "end", "g", "G", "pgup", "pgdn"):
             self._move_selection(key, view_snapshot)
+        elif key in ("c", "\t", "tab", "right"):
+            self.show_help = False
+            selected = self.selected_device(view_snapshot)
+            if selected is not None:
+                if selected.kind == "usb":
+                    if selected.node_id in self.expanded_usb_nodes:
+                        self.expanded_usb_nodes.discard(selected.node_id)
+                    else:
+                        self.expanded_usb_nodes.add(selected.node_id)
+                elif key == "c":
+                    self.action_ok = False
+                    self.action_status = (
+                        f"{selected.node_id} is {selected.kind}, not usb"
+                    )
+        elif key == "left":
+            selected = self.selected_device(view_snapshot)
+            if selected is not None:
+                self.expanded_usb_nodes.discard(selected.node_id)
         elif key in ("i", "enter"):
             self.show_help = False
             self.modal = "inspect"
@@ -651,30 +682,97 @@ def _host_panels(canvas: _Canvas, snapshot: Snapshot, state: ViewState) -> int:
 
 
 def _fleet(
-    canvas: _Canvas, snapshot: Snapshot, state: ViewState, y: int, height: int
+    canvas: _Canvas,
+    snapshot: Snapshot,
+    state: ViewState,
+    y: int,
+    height: int,
+    *,
+    expanded_usb: Collection[str],
+    usb_topologies: Mapping[str, Body],
 ) -> None:
     devices = state.ordered_devices(snapshot)
     live = sum(item.live for item in devices)
+    err_count = sum(1 for item in devices if item.live and item.state == "error")
+    usb_err_count = sum(
+        1
+        for item in devices
+        if item.live
+        and item.usb is not None
+        and (item.usb.omitted > 0 or item.usb.err_code is not None)
+    )
     freshness = "cached" if state.source_error else f"{live} live"
     title = f"ENDPOINTS / {len(devices)} observed / {freshness}"
+    if err_count and not state.source_error:
+        title += f" / {err_count} err"
+    if usb_err_count and not state.source_error:
+        title += f" / {usb_err_count} usb err"
     if canvas.width >= 76:
         title += f" / sort: {state.sort_key}"
     canvas.box(0, y, canvas.width, height, title)
     inside = canvas.width - 4
-    if canvas.width < 60:
+    show_prefix = canvas.width >= 60
+    if canvas.width >= 76:
+        usb_w = 12
+        node_width = max(10, min(28, (inside - 4 - 38) // 2))
+        headings = (
+            f"    {'NODE':<{node_width}} TYPE  STATE     "
+            f"{'USB':<{usb_w}} {'AGE':>5} PAIR"
+        )
+    elif canvas.width >= 60:
+        usb_w = 7
+        node_width = max(8, min(18, (inside - 4 - 33) // 2))
+        headings = (
+            f"    {'NODE':<{node_width}} TYPE  STATE     "
+            f"{'USB':<{usb_w}} {'AGE':>5} PAIR"
+        )
+    else:
+        usb_w = 0
         node_width = max(6, min(14, inside - 25))
         headings = f"  {'NODE':<{node_width}} TYPE {'STATE':7} {'AGE':>4} PAIR"
-    else:
-        node_width = max(10, min(32, (inside - 29) // 2))
-        headings = f"  {'NODE':<{node_width}} TYPE  STATE     AGE   PAIR"
     canvas.put(2, y + 1, headings, inside)
     if height < 4:
         return
     selected = state.selected_device(snapshot)
     capacity = height - 3
-    position = devices.index(selected) if selected is not None else 0
-    start = max(0, position - capacity + 1)
-    for index, item in enumerate(devices[start : start + capacity]):
+
+    entries: list[tuple[str, DeviceSnapshot, str]] = []
+    sel_start = 0
+    sel_end = 0
+    for item in devices:
+        is_sel = item == selected
+        if is_sel:
+            sel_start = len(entries)
+            sel_end = sel_start
+        entries.append(("device", item, ""))
+        if item.kind == "usb" and item.node_id in expanded_usb:
+            sub_lines = usb_dropdown_lines(
+                item,
+                usb_topologies.get(item.node_id),
+                loading=item.node_id in state.usb_loading,
+                fetch_error=state.usb_fetch_errors.get(item.node_id),
+                ascii_only=True,
+            )
+            for line_text, _style in sub_lines:
+                entries.append(("usb_line", item, line_text))
+            if is_sel:
+                sel_end = len(entries) - 1
+
+    if capacity <= 0 or not entries:
+        start = 0
+    else:
+        desired_bottom = min(sel_end, sel_start + capacity - 1)
+        start = max(0, desired_bottom - capacity + 1)
+        start = min(start, sel_start)
+        start = min(start, max(0, len(entries) - capacity))
+
+    for index, (entry_kind, item, sub_text) in enumerate(
+        entries[start : start + capacity]
+    ):
+        if entry_kind == "usb_line":
+            indent = "    " if show_prefix else "  "
+            canvas.put(2 + len(indent), y + 2 + index, sub_text, inside - len(indent))
+            continue
         marker = ">" if item == selected else " "
         name = _clip(item.node_id, node_width).ljust(node_width)
         status = "stale" if not item.live else item.state
@@ -688,21 +786,29 @@ def _fleet(
                 f"{_clip(pair, inside - node_width - 21)}"
             )
         else:
+            chev = (
+                ("v" if item.node_id in expanded_usb else ">")
+                if item.kind == "usb"
+                else " "
+            )
+            usb_text = format_usb_cell(item, width=usb_w, unicode_box=False).ljust(
+                usb_w
+            )
             pair = item.pairing_producer or (
                 "source" if item.role == "producer" else "none"
             )
             row = (
-                f"{marker} {name} {item.kind:5} {status:8} "
-                f"{_age(item.last_seen_age_seconds):>5} {pair}"
+                f"{marker} {chev} {name} {item.kind:5} {status:8}  "
+                f"{usb_text} {_age(item.last_seen_age_seconds):>5} {pair}"
             )
         canvas.put(2, y + 2 + index, row, inside)
     if not devices:
         canvas.put(2, y + 2, "Waiting for endpoint announcements", inside)
-    if len(devices) > capacity and canvas.width >= 60:
+    if len(entries) > capacity and canvas.width >= 60:
         canvas.put(
             canvas.width - 21,
             y + height - 1,
-            f" {start + 1}-{min(start + capacity, len(devices))}/{len(devices)} ",
+            f" {start + 1}-{min(start + capacity, len(entries))}/{len(entries)} ",
             19,
         )
 
@@ -734,12 +840,12 @@ def _detail(
         else ("live" if item.live else "stale")
     )
     pair = item.pairing_producer or "none"
-    canvas.put(
-        2,
-        y + 2,
-        f"{item.kind} {item.role} / {item.state} / {freshness} / pair {pair}",
-        width,
-    )
+    summary_line = f"{item.kind} {item.role} / {item.state} / {freshness} / pair {pair}"
+    if item.usb is not None and height < 7:
+        summary_line += f" / USB {format_usb_cell(item, width=14, unicode_box=False)}"
+        if item.usb.err_code:
+            summary_line += f" [{item.usb.err_code}]"
+    canvas.put(2, y + 2, summary_line, width)
     if height >= 5:
         event_count = sum(item.events.values())
         drops = drop_summary(snapshot.observer)
@@ -759,14 +865,30 @@ def _detail(
         )
         canvas.put(2, y + 4, detail, width)
     if height >= 7:
-        canvas.put(2, y + 5, "Backend state is not proof of media flow.", width)
+        if item.usb is not None:
+            canvas.put(
+                2,
+                y + 5,
+                f"USB: {format_usb_detail(item.usb, unicode_box=False)}",
+                width,
+            )
+        else:
+            canvas.put(2, y + 5, "Backend state is not proof of media flow.", width)
     if height >= 8:
-        canvas.put(
-            2,
-            y + 6,
-            "Observed counters reset on collector restart or endpoint eviction.",
-            width,
-        )
+        if item.usb is not None:
+            canvas.put(
+                2,
+                y + 6,
+                "Backend state is not proof of media flow. (c/Tab toggles USB chain)",
+                width,
+            )
+        else:
+            canvas.put(
+                2,
+                y + 6,
+                "Observed counters reset on collector restart or endpoint eviction.",
+                width,
+            )
 
 
 def _help(canvas: _Canvas, state: ViewState) -> None:
@@ -778,7 +900,8 @@ def _help(canvas: _Canvas, state: ViewState) -> None:
     lines = (
         "q / Esc       quit (Esc closes active modal)",
         "arrows / j k  select endpoint",
-        "s             cycle name/type/state/age",
+        "c / Tab / ->  toggle USB chain (<- collapses)",
+        "s             cycle name/type/state/usb/age",
         "space         pause display; collection runs",
         "i / Enter     inspect selected endpoint (CLI: inspect)",
         "l             control-plane frame log (CLI: snoop)",
@@ -828,6 +951,10 @@ def _inspect_overlay(
                     f"Backend: {selected.driver_detail or '(none announced)'}",
                 ]
             )
+            if selected.usb is not None:
+                lines.append(
+                    f"USB:     {format_usb_detail(selected.usb, unicode_box=False)}"
+                )
             drops = drop_summary(snapshot.observer)
             if drops:
                 lines.append(f"Drops:   {drops}")
@@ -934,6 +1061,8 @@ def render(
     height: int,
     state: ViewState,
     debug: DebugContext | None = None,
+    expanded_usb: Collection[str] | None = None,
+    usb_topologies: Mapping[str, Body] | None = None,
 ) -> list[str]:
     """Return an exact-size printable-ASCII canvas without mutating state."""
     canvas = _Canvas(width, height)
@@ -944,6 +1073,12 @@ def render(
         canvas.put(0, 2, "q quit / resize to continue")
         return canvas.rows
     snapshot = state.display_snapshot(snapshot)
+    active_expanded: Collection[str] = (
+        state.expanded_usb_nodes if expanded_usb is None else expanded_usb
+    )
+    active_topologies: Mapping[str, Body] = (
+        state.usb_topologies if usb_topologies is None else usb_topologies
+    )
     ver = _version_tag(snapshot)
     mode = (
         "DISCONNECTED / CACHED"
@@ -994,7 +1129,15 @@ def render(
         else (6 if remaining >= 12 else (4 if remaining >= 9 else 1))
     )
     fleet_height = remaining - detail_height
-    _fleet(canvas, snapshot, state, fleet_y, fleet_height)
+    _fleet(
+        canvas,
+        snapshot,
+        state,
+        fleet_y,
+        fleet_height,
+        expanded_usb=active_expanded,
+        usb_topologies=active_topologies,
+    )
     _detail(canvas, snapshot, state, fleet_y + fleet_height, detail_height)
     if state.source_error:
         footer = f"SOURCE ERROR: {state.source_error} / q quit"
@@ -1007,14 +1150,20 @@ def render(
         footer = (
             "PAUSED display / collection continues / space resume / ? help / q quit"
         )
-    elif width >= 76:
+    elif width >= 116:
         ctrl = "p pair  u unpair  r reapply  " if state.writable else ""
         footer = (
-            f"q quit  jk select  {ctrl}i inspect  l log  s sort  space pause  ? help  "
+            f"q quit  jk select  {ctrl}c/Tab usb  i inspect  l log  s sort  "
+            "space pause  ? help  CONTROL != NIC/media"
+        )
+    elif width >= 76:
+        ctrl = "p/u/r " if state.writable else ""
+        footer = (
+            f"q quit jk sel {ctrl}c/Tab usb i insp l log s sort spc ?  "
             "CONTROL != NIC/media"
         )
     else:
-        footer = "q quit jk sel p/u/r i log s spc ?"
+        footer = "q quit jk sel c/Tab usb i log s spc ?"
     canvas.put(0, height - 1, footer)
     if state.modal == "inspect":
         _inspect_overlay(canvas, snapshot, state, debug)
@@ -1037,6 +1186,7 @@ def _run_screen(
     *,
     get_debug: Callable[[], DebugContext] | None = None,
     controls: ControlCallbacks | None = None,
+    fetch_topology: TopologyFetcher | None = None,
 ) -> int:
     state = ViewState()
     if controls is not None:
@@ -1049,6 +1199,9 @@ def _run_screen(
     theme = build_theme(terminal)
     use_unicode = supports_unicode()
     results: queue.Queue[ActionResult] = queue.Queue(maxsize=1)
+    topo_results: queue.Queue[tuple[str, Body | None, str | None]] = queue.Queue()
+    topo_in_flight: set[str] = set()
+    topo_last_fetched: dict[str, float] = {}
     screen.keypad(True)
     with suppress(terminal.error):
         terminal.curs_set(0)
@@ -1062,6 +1215,20 @@ def _run_screen(
             state.action_ok = done.ok
             state.action_status = _safe(done.summary)
             next_sample = 0.0
+
+        while True:
+            try:
+                topo_node, topo_doc, topo_err = topo_results.get_nowait()
+            except queue.Empty:
+                break
+            topo_in_flight.discard(topo_node)
+            state.usb_loading.discard(topo_node)
+            topo_last_fetched[topo_node] = time.monotonic()
+            if topo_doc is not None:
+                state.usb_topologies[topo_node] = topo_doc
+                state.usb_fetch_errors.pop(topo_node, None)
+            else:
+                state.usb_fetch_errors[topo_node] = _safe(topo_err or "unreachable")
 
         now = time.monotonic()
         if now >= next_sample:
@@ -1086,6 +1253,40 @@ def _run_screen(
                 state.source_error = None
                 state.observe(latest)
             next_sample = time.monotonic() + interval
+
+        if fetch_topology is not None and state.expanded_usb_nodes:
+            now_topo = time.monotonic()
+            by_id = {dev.node_id: dev for dev in latest.devices if dev.kind == "usb"}
+            for node_id in sorted(state.expanded_usb_nodes):
+                device = by_id.get(node_id)
+                if device is None or node_id in topo_in_flight:
+                    continue
+                last_ts = topo_last_fetched.get(node_id)
+                if (
+                    last_ts is not None
+                    and now_topo - last_ts < USB_TOPOLOGY_REFRESH_SECONDS
+                ):
+                    continue
+                topo_in_flight.add(node_id)
+                if node_id not in state.usb_topologies:
+                    state.usb_loading.add(node_id)
+
+                def _topo_worker(
+                    dev: DeviceSnapshot = device,
+                    fn: TopologyFetcher = fetch_topology,
+                ) -> None:
+                    try:
+                        doc = fn(dev)
+                        err_msg = None if doc is not None else "no topology returned"
+                    except Exception as exc:  # pragma: no cover - defensive
+                        doc = None
+                        err_msg = str(exc) or exc.__class__.__name__
+                    topo_results.put((dev.node_id, doc, err_msg))
+
+                threading.Thread(
+                    target=_topo_worker, name="yoke-tui-usb-topo", daemon=True
+                ).start()
+
         height, width = screen.getmaxyx()
         try:
             screen.erase()
@@ -1117,7 +1318,7 @@ def _run_screen(
         except terminal.error:
             # The size can change between reading it and updating the screen.
             pass
-        wait_limit = 100 if state.action_in_flight else 1000
+        wait_limit = 100 if (state.action_in_flight or topo_in_flight) else 1000
         wait_ms = max(
             1, min(wait_limit, math.ceil((next_sample - time.monotonic()) * 1000))
         )
@@ -1128,14 +1329,19 @@ def _run_screen(
         end_key = getattr(terminal, "KEY_END", -3)
         ppage_key = getattr(terminal, "KEY_PPAGE", -4)
         npage_key = getattr(terminal, "KEY_NPAGE", -5)
+        right_key = getattr(terminal, "KEY_RIGHT", -6)
+        left_key = getattr(terminal, "KEY_LEFT", -7)
         normalized = {
             terminal.KEY_UP: "up",
             terminal.KEY_DOWN: "down",
+            right_key: "right",
+            left_key: "left",
             enter_key: "enter",
             home_key: "home",
             end_key: "end",
             ppage_key: "pgup",
             npage_key: "pgdn",
+            9: "tab",
             10: "enter",
             13: "enter",
             27: "escape",
@@ -1179,6 +1385,7 @@ def run_top(
     *,
     get_debug: Callable[[], DebugContext] | None = None,
     controls: ControlCallbacks | None = None,
+    fetch_topology: TopologyFetcher | None = None,
 ) -> int:
     """Run a curses session, always restoring the terminal on exit or failure."""
     if not math.isfinite(interval) or interval <= 0:
@@ -1200,6 +1407,7 @@ def run_top(
             interval,
             get_debug=get_debug,
             controls=controls,
+            fetch_topology=fetch_topology,
         )
 
     try:

@@ -11,8 +11,9 @@ from http.client import HTTPConnection
 
 import pytest
 
-from yoke.core.types import MAX_TRACKED
+from yoke.core.types import MAX_TRACKED, Body, UsbResourceSummary
 from yoke.telemetry import http, prometheus
+from yoke.telemetry.demo import demo_snapshot, demo_usb_topology
 from yoke.telemetry.http import MetricsServer, SnapshotCache
 from yoke.telemetry.model import (
     EVENTS,
@@ -21,6 +22,7 @@ from yoke.telemetry.model import (
     DeviceSnapshot,
     Snapshot,
 )
+from yoke.telemetry.web_ui import FLEET_JS, HTML_CSP
 
 
 def sample(uptime: float = 1.0) -> Snapshot:
@@ -103,7 +105,16 @@ def test_scrapes_reuse_bytes_without_sampling_or_encoding(
             assert headers["Content-Length"] == str(len(body))
 
 
-@pytest.mark.parametrize("path", ["/", "/missing", "/metrics?x=1", "/v2/snapshot"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/missing",
+        "/metrics?x=1",
+        "/v2/snapshot",
+        "/assets/missing.js",
+        "/v1/usb/topology/extra",
+    ],
+)
 def test_unknown_routes(path: str) -> None:
     with MetricsServer(SnapshotCache(sample()), port=0) as server:
         assert request(server, path)[0] == 404
@@ -248,3 +259,171 @@ def test_maximum_fleet_has_a_separate_bounded_metrics_budget() -> None:
     representations = SnapshotCache(snapshot).representations()
     assert len(representations.json) < MAX_SNAPSHOT_BYTES
     assert MAX_SNAPSHOT_BYTES < len(representations.metrics) <= http.MAX_METRICS_BYTES
+
+
+def test_fleet_web_ui_html_csp_escaping_and_js_bundle() -> None:
+    snap = demo_snapshot(12.0)
+    poisoned = replace(
+        snap.devices[0],
+        name='Bad <script>alert("xss")</script> name',
+        driver_detail="<img src=x onerror=alert(1)>",
+    )
+    snap = replace(snap, devices=(poisoned, *snap.devices[1:]))
+    with MetricsServer(SnapshotCache(snap), port=0) as server:
+        status, headers, body = request(server, "/")
+        assert status == 200
+        assert headers["Content-Type"] == "text/html; charset=utf-8"
+        assert headers["Content-Security-Policy"] == HTML_CSP
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["Cache-Control"] == "no-store"
+        text = body.decode("utf-8")
+        assert '<script src="/assets/fleet.js" defer></script>' in text
+        # Strictly one external script tag; zero inline <script>.
+        assert text.count("<script") == 1
+        assert "<script>alert" not in text
+        assert "&lt;script&gt;alert" in text
+        assert "<img src=x" not in text
+        assert "usb-desk" in text
+        assert "3/8 dev" in text
+        assert "!1 omitted" in text
+        assert "ep_in_full" in text
+        assert "USB Saturation / Error Alert" in text
+        assert '<option value="usb">usb</option>' in text
+        assert 'id="btn-pause"' in text
+
+        head_status, head_headers, head_body = request(server, "/", "HEAD")
+        assert head_status == 200
+        assert head_body == b""
+        assert head_headers["Content-Length"] == str(len(body))
+        assert head_headers["Content-Security-Policy"] == HTML_CSP
+
+        js_status, js_headers, js_body = request(server, "/assets/fleet.js")
+        assert js_status == 200
+        assert js_headers["Content-Type"] == "application/javascript; charset=utf-8"
+        assert js_body == FLEET_JS.encode("utf-8")
+        assert "innerHTML" not in FLEET_JS
+        assert "outerHTML" not in FLEET_JS
+        assert "insertAdjacentHTML" not in FLEET_JS
+        assert "/v1/snapshot" in FLEET_JS
+        assert "/v1/usb/topology?node_id=" in FLEET_JS
+
+        js_head_status, js_head_headers, js_head_body = request(
+            server, "/assets/fleet.js", "HEAD"
+        )
+        assert js_head_status == 200
+        assert js_head_body == b""
+        assert js_head_headers["Content-Length"] == str(len(js_body))
+
+        for path in ("/", "/assets/fleet.js", "/v1/usb/topology?node_id=usb-desk"):
+            st, hdrs, _ = request(server, path, "POST", b"x")
+            assert st == 405
+            assert hdrs["Allow"] == "GET, HEAD"
+
+
+def test_usb_topology_route_demo_mock_fallback_and_ssrf_guard() -> None:
+    snap = demo_snapshot(5.0)
+    with MetricsServer(SnapshotCache(snap), port=0) as server:
+        status, headers, body = request(server, "/v1/usb/topology?node_id=usb-desk")
+        assert status == 200
+        assert headers["Content-Type"] == http.JSON_CONTENT_TYPE
+        doc = json.loads(body)
+        assert doc == demo_usb_topology("usb-desk")
+
+        h_status, h_headers, h_body = request(
+            server, "/v1/usb/topology?node_id=usb-desk", "HEAD"
+        )
+        assert h_status == 200
+        assert h_body == b""
+        assert h_headers["Content-Length"] == str(len(body))
+
+        # Non-USB or unknown nodes -> 404.
+        assert request(server, "/v1/usb/topology?node_id=camera-east")[0] == 404
+        assert request(server, "/v1/usb/topology?node_id=unknown-usb")[0] == 404
+        # Missing or extra query parameters -> 400.
+        assert request(server, "/v1/usb/topology")[0] == 400
+        assert request(server, "/v1/usb/topology?node_id=usb-desk&other=1")[0] == 400
+
+    # SSRF guard: fetcher is NEVER called for non-observed / non-USB / malformed ids.
+    seen_devices: list[str] = []
+
+    def custom_fetcher(device: DeviceSnapshot) -> Body | None:
+        seen_devices.append(device.node_id)
+        return {
+            "schema_version": 1,
+            "role": "device",
+            "node_id": device.node_id,
+            "summary": {"devices": 2, "devices_max": 8},
+            "roots": [],
+            "errors": [],
+        }
+
+    with MetricsServer(
+        SnapshotCache(snap), port=0, topology_fetcher=custom_fetcher
+    ) as server:
+        for ssrf_path in (
+            "/v1/usb/topology?node_id=127.0.0.1",
+            "/v1/usb/topology?node_id=http://169.254.169.254/",
+            "/v1/usb/topology?node_id=../v1/status",
+            "/v1/usb/topology?node_id=camera-east",
+            "/v1/usb/topology?node_id=missing-node",
+        ):
+            assert request(server, ssrf_path)[0] == 404
+        assert seen_devices == []
+
+        status, _, body = request(server, "/v1/usb/topology?node_id=usb-desk")
+        assert status == 200
+        assert seen_devices == ["usb-desk"]
+        assert json.loads(body)["summary"]["devices"] == 2
+
+    # Graceful YWP/1 fallback when fetcher raises or returns None or no admin_host.
+    def failing_fetcher(_device: DeviceSnapshot) -> Body | None:
+        raise OSError("connection refused")
+
+    usb_dev = DeviceSnapshot(
+        node_id="usb-lab",
+        name="Lab USB",
+        kind="usb",
+        role="producer",
+        state="active",
+        live=True,
+        last_seen_age_seconds=0.4,
+        pairing_producer=None,
+        driver_detail="1 omitted (ep_in_full)",
+        control_frames=12,
+        control_bytes=2400,
+        events={},
+        usb=UsbResourceSummary(
+            devices=3,
+            devices_max=8,
+            omitted=1,
+            ep_in=7,
+            ep_in_max=7,
+            ep_out=2,
+            ep_out_max=7,
+            ifaces=9,
+            ifaces_max=32,
+            err_code="ep_in_full",
+        ),
+        admin_host=None,
+    )
+    live_snap = Snapshot(5.0, "site-psk", (usb_dev,), {"ok": 12})
+    for fetcher in (failing_fetcher, lambda _d: None, None):
+        with MetricsServer(
+            SnapshotCache(live_snap), port=0, topology_fetcher=fetcher
+        ) as server:
+            status, _, body = request(server, "/v1/usb/topology?node_id=usb-lab")
+            assert status == 200
+            doc = json.loads(body)
+            assert doc["schema_version"] == 1
+            assert doc["source"] == "ywp-fallback"
+            assert doc["roots"] == []
+            assert doc["summary"]["devices"] == 3
+            assert doc["summary"]["omitted"] == 1
+            assert doc["summary"]["err_code"] == "ep_in_full"
+            assert doc["errors"]
+
+
+@pytest.mark.parametrize("admin_port", [0, -1, 65536, True])
+def test_invalid_admin_ports(admin_port: int) -> None:
+    with pytest.raises(ValueError, match="admin port"):
+        MetricsServer(SnapshotCache(sample()), admin_port=admin_port)

@@ -29,6 +29,8 @@ typedef struct {
     yusb_proxy_status_t status;
     yusb_proxy_counters_t counters;
     char link_speed[24];
+    uint8_t udc_ep_in_max;     /* non-EP0 IN endpoints from EPS_INFO or policy budget */
+    uint8_t udc_ep_out_max;    /* non-EP0 OUT endpoints from EPS_INFO or policy budget */
 } session_view_t;
 
 typedef struct session session_t;

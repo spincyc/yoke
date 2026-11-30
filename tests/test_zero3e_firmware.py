@@ -159,10 +159,13 @@ def test_systemd_units_dropins_and_post_build_wiring() -> None:
     }
     assert tlsd["Service.User"] == ["yoke"]
     assert tlsd["Service.Group"] == ["yoke"]
+    assert tlsd["Service.RuntimeDirectory"] == ["yoke-usbip-tlsd"]
+    assert tlsd["Service.RuntimeDirectoryMode"] == ["0755"]
     assert tlsd["Service.LoadCredential"] == ["psk:/etc/yoke/psk"]
     assert tlsd["Service.ExecStart"] == [
         "/usr/local/libexec/yoke/yoke-usbip-tlsd "
-        "--listen 0.0.0.0:3240 --upstream 127.0.0.1:3241"
+        "--listen 0.0.0.0:3240 --upstream 127.0.0.1:3241 "
+        "--status-file /run/yoke-usbip-tlsd/status.json"
     ]
     assert tlsd["Service.NoNewPrivileges"] == ["true"]
     assert tlsd["Service.ProtectSystem"] == ["strict"]
@@ -403,10 +406,15 @@ def test_coldplug_script_handles_missing_and_rejects_bad_busids(tmp_path: Path) 
     assert not (run_rules_dir / "70-yoke-usbip-bind.rules").exists()
 
 
-def _run_provision(stage: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _run_provision(
+    stage: Path, *args: str, env_extra: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "YOKE_PROVISION_ROOT": str(stage)}
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         ["sh", str(SBIN / "yoke-zero3e-provision"), *args],
-        env={**os.environ, "YOKE_PROVISION_ROOT": str(stage)},
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -556,6 +564,86 @@ def test_provision_supports_auto_host_busid_and_commission_only(tmp_path: Path) 
     assert len(data["driver"]["busids"]) >= 1
     provision_text = (SBIN / "yoke-zero3e-provision").read_text(encoding="utf-8")
     assert "--commission-only" in provision_text
+
+
+def test_provision_auto_busid_selects_root_hub_port(tmp_path: Path) -> None:
+    """--busid auto must select the root hub port (1-1) instead of pinning one leaf."""
+    sysfs = tmp_path / "sys-usb"
+    sysfs.mkdir()
+
+    def _add_usb(busid: str, dev_class: str, vendor: str = "1d6b") -> None:
+        d = sysfs / busid
+        d.mkdir()
+        (d / "idVendor").write_text(f"{vendor}\n", encoding="utf-8")
+        (d / "bDeviceClass").write_text(f"{dev_class}\n", encoding="utf-8")
+
+    # Root hub 1-1 with leaves 1-1.1, 1-1.2, nested hub 1-1.3 and leaf 1-1.3.1.
+    _add_usb("1-1", "09", "05e3")
+    _add_usb("1-1.1", "00", "046d")
+    _add_usb("1-1.2", "00", "046d")
+    _add_usb("1-1.3", "09", "05e3")
+    _add_usb("1-1.3.1", "00", "1209")
+    # Also an interface symlink/dir that must be ignored.
+    (sysfs / "1-1:1.0").mkdir()
+
+    stage1 = tmp_path / "stage1"
+    res1 = _run_provision(
+        stage1,
+        "device",
+        "--node-id",
+        "hub-auto",
+        "--host",
+        "auto",
+        "--busid",
+        "auto",
+        env_extra={"YOKE_USB_SYSFS": str(sysfs)},
+    )
+    assert res1.returncode == 0, res1.stderr
+    data1 = tomllib.loads(
+        (stage1 / "data/etc/yoke/agent.toml").read_text(encoding="utf-8")
+    )
+    assert data1["driver"]["busids"] == ["1-1"]
+
+    # Add a direct non-hub device on root port 2-1 -> both top-level ports selected.
+    _add_usb("2-1", "00", "1209")
+    stage2 = tmp_path / "stage2"
+    res2 = _run_provision(
+        stage2,
+        "device",
+        "--node-id",
+        "hub-plus-direct",
+        "--host",
+        "auto",
+        "--busid",
+        "auto",
+        env_extra={"YOKE_USB_SYSFS": str(sysfs)},
+    )
+    assert res2.returncode == 0, res2.stderr
+    data2 = tomllib.loads(
+        (stage2 / "data/etc/yoke/agent.toml").read_text(encoding="utf-8")
+    )
+    assert data2["driver"]["busids"] == ["1-1", "2-1"]
+
+    # Empty sysfs falls back to ["1-1"].
+    empty_sysfs = tmp_path / "sys-empty"
+    empty_sysfs.mkdir()
+    stage3 = tmp_path / "stage3"
+    res3 = _run_provision(
+        stage3,
+        "device",
+        "--node-id",
+        "empty-auto",
+        "--host",
+        "auto",
+        "--busid",
+        "auto",
+        env_extra={"YOKE_USB_SYSFS": str(empty_sysfs)},
+    )
+    assert res3.returncode == 0, res3.stderr
+    data3 = tomllib.loads(
+        (stage3 / "data/etc/yoke/agent.toml").read_text(encoding="utf-8")
+    )
+    assert data3["driver"]["busids"] == ["1-1"]
 
 
 def test_adr0036_mdns_hostname_clock_floor_and_persistent_keys(tmp_path: Path) -> None:

@@ -485,7 +485,7 @@ def test_collector_debug_context_captures_log_and_inspection() -> None:
 def test_top_cli_read_only_and_writable_wiring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    captured: list[ControlCallbacks | None] = []
+    captured: list[tuple[ControlCallbacks | None, Any]] = []
 
     def fake_run_top(
         get_snapshot: Any,
@@ -493,8 +493,9 @@ def test_top_cli_read_only_and_writable_wiring(
         *,
         get_debug: Any = None,
         controls: ControlCallbacks | None = None,
+        fetch_topology: Any = None,
     ) -> int:
-        captured.append(controls)
+        captured.append((controls, fetch_topology))
         return 0
 
     monkeypatch.setattr("yoke.telemetry.tui.run_top", fake_run_top)
@@ -522,16 +523,30 @@ def test_top_cli_read_only_and_writable_wiring(
 
     # With PSK -> writable by default.
     assert main(["--psk-file", str(psk_file), "top"]) == 0
-    assert captured[-1] is not None and captured[-1].writable is True
+    assert captured[-1][0] is not None and captured[-1][0].writable is True
+    assert callable(captured[-1][1])
 
     # With PSK + --read-only -> read-only.
     assert main(["--psk-file", str(psk_file), "top", "--read-only"]) == 0
-    assert captured[-1] is not None and captured[-1].writable is False
+    assert captured[-1][0] is not None and captured[-1][0].writable is False
 
     # With --open -> writable in lab mode.
     assert main(["--open", "top"]) == 0
-    assert captured[-1] is not None and captured[-1].writable is True
+    assert captured[-1][0] is not None and captured[-1][0].writable is True
 
-    # With --demo -> read-only.
+    # With --demo -> read-only and wired to synthetic demo USB topology.
     assert main(["top", "--demo"]) == 0
-    assert captured[-1] is not None and captured[-1].writable is False
+    assert captured[-1][0] is not None and captured[-1][0].writable is False
+    demo_fetcher = captured[-1][1]
+    assert callable(demo_fetcher)
+    desk_dev = next(d for d in demo_snapshot(0).devices if d.node_id == "usb-desk")
+    demo_topo = demo_fetcher(desk_dev)
+    assert demo_topo is not None and demo_topo["roots"][0]["busid"] == "1-1"
+
+    # With --url -> read-only and wired to SnapshotClient.usb_topology.
+    assert main(["top", "--url", "http://127.0.0.1:9754"]) == 0
+    assert captured[-1][0] is not None and captured[-1][0].writable is False
+    assert callable(captured[-1][1])
+
+    # Invalid --admin-port rejected cleanly.
+    assert main(["top", "--demo", "--admin-port", "0"]) == 2

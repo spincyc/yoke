@@ -367,7 +367,16 @@ def test_status_table_rendering() -> None:
     assert code == 0
     lines = table.splitlines()
     header = lines[0].split()
-    assert header == ["ID", "ROLE", "KIND", "STATE", "PAIRING", "NAME", "DETAIL"]
+    assert header == [
+        "ID",
+        "ROLE",
+        "KIND",
+        "STATE",
+        "USB",
+        "PAIRING",
+        "NAME",
+        "DETAIL",
+    ]
     cam_row = next(line for line in lines if line.startswith("cam-1"))
     assert "producer" in cam_row
     assert "hdmi" in cam_row
