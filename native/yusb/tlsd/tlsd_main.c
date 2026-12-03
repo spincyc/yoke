@@ -42,7 +42,7 @@
 #include "tls.h"
 #include "yusb_usbip.h"
 
-#define MAX_CLIENTS 8
+#define MAX_CLIENTS 16
 #define HANDSHAKE_TIMEOUT_MS 5000u
 #define HUB_POLL_MS 250u
 #define HUB_DEBOUNCE_TICKS 2u
@@ -50,8 +50,13 @@
 #define MUX_MAX_TOMBS 256u
 #define MUX_MAX_FANOUT 16u
 #define MUX_MAX_ISO_BYTES (YUSB_MAX_ISO_PACKETS * YUSB_ISO_DESC_SIZE)
-#define STATUS_MAX_ROOTS 16u
+#define STATUS_MAX_ROOTS 32u
+#define STATUS_MAX_HUBS 16u
 #define STATUS_MAX_CHILDREN HMUX_MAX_DISCOVERED
+#define HUB_MAX_COORDS 16u
+#define HUB_CACHE_SIZE HMUX_MAX_DISCOVERED
+#define SHARD_IMPORT_RETRIES 15u
+#define SHARD_IMPORT_RETRY_MS 10u
 
 enum { LOG_DEBUG, LOG_INFO, LOG_WARNING, LOG_ERROR };
 static const char *const level_names[] = {"DEBUG", "INFO", "WARNING", "ERROR"};
@@ -111,6 +116,8 @@ typedef struct {
     bool used;
     uint64_t session_id;
     char busid[YUSB_BUSID_SIZE];
+    char root_busid[YUSB_BUSID_SIZE];
+    int lane;            /* -1 when unsharded -> JSON null; 0..7 when sharded */
     char mode[16];       /* "direct", "empty", "single", "composite" */
     char speed[16];
     bool active;
@@ -131,7 +138,31 @@ typedef struct {
     size_t nchildren;
 } status_root_t;
 
+typedef struct {
+    char busid[YUSB_BUSID_SIZE];
+    int lane;            /* -1 when unassigned -> JSON null; 0..7 */
+    char vendor[8];
+    char product[8];
+    char speed[16];
+    unsigned ifaces;
+    unsigned ep_in;
+    unsigned ep_out;
+    char err_code[32];
+    char reason[200];
+    char spill_err_code[32];
+    char spill_reason[200];
+} status_hub_child_t;
+
+typedef struct {
+    bool used;
+    char root_busid[YUSB_BUSID_SIZE];
+    unsigned lanes_needed;
+    status_hub_child_t children[STATUS_MAX_CHILDREN];
+    size_t nchildren;
+} status_hub_t;
+
 static status_root_t status_roots[STATUS_MAX_ROOTS];
+static status_hub_t status_hubs[STATUS_MAX_HUBS];
 
 static const char *status_speed_name(unsigned speed)
 {
@@ -378,6 +409,11 @@ static void status_flush_locked(void)
         write_json_str(f, r->busid);
         fputs(":{\"busid\":", f);
         write_json_str(f, r->busid);
+        fputs(",\"root_busid\":", f);
+        write_json_str(f, r->root_busid[0] ? r->root_busid : r->busid);
+        fputs(",\"lane\":", f);
+        if (r->lane >= 0) fprintf(f, "%d", r->lane);
+        else fputs("null", f);
         fputs(",\"mode\":", f);
         write_json_str(f, r->mode[0] ? r->mode : "direct");
         fputs(",\"speed\":", f);
@@ -412,6 +448,42 @@ static void status_flush_locked(void)
             write_json_str_or_null(f, ch->err_code);
             fputs(",\"reason\":", f);
             write_json_str_or_null(f, ch->reason);
+            fputc('}', f);
+        }
+        fputs("]}", f);
+    }
+    fputs("},\"hubs\":{", f);
+    bool first_hub = true;
+    for (size_t i = 0; i < STATUS_MAX_HUBS; ++i) {
+        const status_hub_t *h = &status_hubs[i];
+        if (!h->used) continue;
+        if (!first_hub) fputc(',', f);
+        first_hub = false;
+        write_json_str(f, h->root_busid);
+        fprintf(f, ":{\"lanes_needed\":%u,\"children\":[", h->lanes_needed);
+        for (size_t c = 0; c < h->nchildren; ++c) {
+            const status_hub_child_t *ch = &h->children[c];
+            if (c) fputc(',', f);
+            fputs("{\"busid\":", f);
+            write_json_str(f, ch->busid);
+            fputs(",\"lane\":", f);
+            if (ch->lane >= 0) fprintf(f, "%d", ch->lane);
+            else fputs("null", f);
+            fputs(",\"vendor\":", f);
+            write_json_str(f, ch->vendor);
+            fputs(",\"product\":", f);
+            write_json_str(f, ch->product);
+            fputs(",\"speed\":", f);
+            write_json_str(f, ch->speed[0] ? ch->speed : "unknown");
+            fprintf(f, ",\"ifaces\":%u,\"ep_in\":%u,\"ep_out\":%u,\"err_code\":",
+                    ch->ifaces, ch->ep_in, ch->ep_out);
+            write_json_str_or_null(f, ch->err_code);
+            fputs(",\"reason\":", f);
+            write_json_str_or_null(f, ch->reason);
+            fputs(",\"spill_err_code\":", f);
+            write_json_str_or_null(f, ch->spill_err_code);
+            fputs(",\"spill_reason\":", f);
+            write_json_str_or_null(f, ch->spill_reason);
             fputc('}', f);
         }
         fputs("]}", f);
@@ -487,11 +559,33 @@ static void status_mark_all_inactive(void)
     pthread_mutex_unlock(&status_lock);
 }
 
-static void status_root_init(status_root_t *st, const char *busid, const char *mode,
-                             unsigned devices_max)
+static void status_publish_hub(const status_hub_t *hub)
+{
+    if (!status_file_path[0] || !hub || !hub->root_busid[0]) return;
+    pthread_mutex_lock(&status_lock);
+    size_t slot = STATUS_MAX_HUBS;
+    for (size_t i = 0; i < STATUS_MAX_HUBS; ++i) {
+        if (status_hubs[i].used && !strcmp(status_hubs[i].root_busid, hub->root_busid)) {
+            slot = i;
+            break;
+        }
+        if (!status_hubs[i].used && slot == STATUS_MAX_HUBS) slot = i;
+    }
+    if (slot == STATUS_MAX_HUBS) slot = 0;
+    status_hubs[slot] = *hub;
+    status_hubs[slot].used = true;
+    status_flush_locked();
+    pthread_mutex_unlock(&status_lock);
+}
+
+static void status_root_init(status_root_t *st, const char *busid, const char *root_busid,
+                             int lane, const char *mode, unsigned devices_max)
 {
     memset(st, 0, sizeof(*st));
     snprintf(st->busid, sizeof(st->busid), "%s", busid ? busid : "");
+    snprintf(st->root_busid, sizeof(st->root_busid), "%s",
+             (root_busid && *root_busid) ? root_busid : (busid ? busid : ""));
+    st->lane = lane;
     snprintf(st->mode, sizeof(st->mode), "%s", mode ? mode : "direct");
     snprintf(st->speed, sizeof(st->speed), "unknown");
     st->devices_max = devices_max;
@@ -650,10 +744,18 @@ static int connect_upstream(const char *host, uint16_t port)
 
 typedef struct {
     char sysfs[256];
+    char up_host[128];
+    uint16_t up_port;
     char root_busid[YUSB_BUSID_SIZE];
+    bool sharded;
+    bool is_direct;
+    bool direct_present_at_start;
+    unsigned lane;
     char active[HMUX_MAX_CHILDREN][YUSB_BUSID_SIZE];
     size_t active_count;
     size_t total_found;
+    char last_all[HMUX_MAX_DISCOVERED][YUSB_BUSID_SIZE];
+    size_t last_all_count;
     unsigned diff_ticks;
     uint64_t next_check_ms;
 } hub_watch_t;
@@ -667,25 +769,7 @@ static bool hub_lists_equal(const char a[][YUSB_BUSID_SIZE], size_t na,
     return true;
 }
 
-/* Returns true once hub topology has differed for HUB_DEBOUNCE_TICKS checks. */
-static bool hub_watch_changed(hub_watch_t *w)
-{
-    uint64_t t = now_ms();
-    if (t < w->next_check_ms) return false;
-    w->next_check_ms = t + HUB_POLL_MS;
-    char cur[HMUX_MAX_CHILDREN][YUSB_BUSID_SIZE];
-    bool is_hub = false;
-    size_t total = 0;
-    size_t n = hmux_scan_hub_ex(w->sysfs, w->root_busid, cur, HMUX_MAX_CHILDREN,
-                                &is_hub, NULL, 0, &total);
-    if (is_hub && total == w->total_found &&
-        hub_lists_equal(w->active, w->active_count, cur, n)) {
-        w->diff_ticks = 0;
-        return false;
-    }
-    if (++w->diff_ticks >= HUB_DEBOUNCE_TICKS) return true;
-    return false;
-}
+static bool hub_watch_changed(hub_watch_t *w);
 
 /* --- Mode 1 & 3: bidirectional byte relay -------------------------------- */
 
@@ -839,29 +923,62 @@ static int child_control_in(mux_child_t *ch, const yusb_setup_t *setup,
     return 0;
 }
 
-static int child_open_and_fetch(const char *up_host, uint16_t up_port, const char *busid,
-                                mux_child_t *ch, char *why, size_t cap)
+/* Open an upstream USB/IP socket and complete OP_REQ_IMPORT / OP_REP_IMPORT.
+ * Returns >= 0 (connected fd) on status == 0; -2 if upstream answered with
+ * non-zero status (with rep_op filled); -1 on transport/protocol error. */
+static int open_upstream_import(const char *up_host, uint16_t up_port, const char *busid,
+                                bool retry_refused, uint8_t rep_op[YUSB_OP_HEADER_SIZE],
+                                uint32_t *out_rstatus, char *why, size_t cap)
+{
+    unsigned max_attempts = retry_refused ? SHARD_IMPORT_RETRIES : 1u;
+    for (unsigned attempt = 0; attempt < max_attempts; ++attempt) {
+        int fd = connect_upstream(up_host, up_port);
+        if (fd < 0) {
+            snprintf(why, cap, "connect upstream failed");
+            return -1;
+        }
+        uint8_t req[YUSB_REQ_IMPORT_SIZE];
+        if (yusb_req_import_encode(busid, req) != YUSB_OK ||
+            fd_write_all(fd, req, sizeof(req)) != 0) {
+            snprintf(why, cap, "OP_REQ_IMPORT send failed");
+            close(fd);
+            return -1;
+        }
+        uint16_t rcode = 0;
+        uint32_t rstatus = 1;
+        if (fd_read_exact(fd, rep_op, YUSB_OP_HEADER_SIZE, 5000) != 0 ||
+            yusb_op_decode(rep_op, &rcode, &rstatus) != YUSB_OK ||
+            rcode != YUSB_OP_REP_IMPORT) {
+            snprintf(why, cap, "OP_REP_IMPORT failed");
+            close(fd);
+            return -1;
+        }
+        if (out_rstatus) *out_rstatus = rstatus;
+        if (rstatus == 0) return fd;
+        close(fd);
+        if (retry_refused && attempt + 1u < max_attempts && !stopping()) {
+            struct pollfd sp = {stop_pipe[0], POLLIN, 0};
+            (void)poll(&sp, 1, (int)SHARD_IMPORT_RETRY_MS);
+            continue;
+        }
+        snprintf(why, cap, "OP_REP_IMPORT refused");
+        return -2;
+    }
+    snprintf(why, cap, "OP_REP_IMPORT refused");
+    return -2;
+}
+
+static int child_open_and_fetch_ex(const char *up_host, uint16_t up_port, const char *busid,
+                                   mux_child_t *ch, bool retry_refused, char *why, size_t cap)
 {
     memset(ch, 0, sizeof(*ch));
     ch->fd = -1;
     snprintf(ch->busid, sizeof(ch->busid), "%.*s", (int)(sizeof(ch->busid) - 1), busid);
-    ch->fd = connect_upstream(up_host, up_port);
-    if (ch->fd < 0) { snprintf(why, cap, "connect upstream failed"); return -1; }
-    uint8_t req[YUSB_REQ_IMPORT_SIZE];
-    if (yusb_req_import_encode(busid, req) != YUSB_OK ||
-        fd_write_all(ch->fd, req, sizeof(req)) != 0) {
-        snprintf(why, cap, "OP_REQ_IMPORT send failed");
-        goto fail;
-    }
     uint8_t ophdr[YUSB_OP_HEADER_SIZE];
-    uint16_t code;
-    uint32_t status;
-    if (fd_read_exact(ch->fd, ophdr, sizeof(ophdr), 5000) != 0 ||
-        yusb_op_decode(ophdr, &code, &status) != YUSB_OK ||
-        code != YUSB_OP_REP_IMPORT || status != 0) {
-        snprintf(why, cap, "OP_REP_IMPORT refused");
-        goto fail;
-    }
+    uint32_t rstatus = 0;
+    ch->fd = open_upstream_import(up_host, up_port, busid, retry_refused, ophdr, &rstatus,
+                                  why, cap);
+    if (ch->fd < 0) return -1;
     uint8_t dinfo[YUSB_DEVICE_INFO_SIZE];
     if (fd_read_exact(ch->fd, dinfo, sizeof(dinfo), 5000) != 0 ||
         yusb_device_info_decode(dinfo, &ch->info) != YUSB_OK) {
@@ -904,6 +1021,421 @@ fail:
     if (ch->fd >= 0) close(ch->fd);
     ch->fd = -1;
     return -1;
+}
+
+static int child_open_and_fetch(const char *up_host, uint16_t up_port, const char *busid,
+                                mux_child_t *ch, char *why, size_t cap)
+{
+    return child_open_and_fetch_ex(up_host, up_port, busid, ch, false, why, cap);
+}
+
+/* --- Multi-lane hub coordinator & shard-aware watch (ADR 0039) ----------- */
+
+typedef struct {
+    char id_vendor[16];
+    char id_product[16];
+    char devnum[16];
+    bool has_stat;
+    dev_t st_dev;
+    ino_t st_ino;
+} leaf_sysfs_id_t;
+
+typedef struct {
+    bool valid;
+    char busid[YUSB_BUSID_SIZE];
+    leaf_sysfs_id_t id;
+    hmux_child_in_t profile;
+    uint8_t cfg_buf[HMUX_MAX_CONFIG_RAW];
+} hub_leaf_cache_t;
+
+typedef struct {
+    bool used;
+    char root_busid[YUSB_BUSID_SIZE];
+    bool lane_active[HMUX_MAX_SHARDS];
+    uint64_t lane_sid[HMUX_MAX_SHARDS];
+    char lane_children[HMUX_MAX_SHARDS][HMUX_MAX_CHILDREN][YUSB_BUSID_SIZE];
+    size_t lane_nchildren[HMUX_MAX_SHARDS];
+    hub_leaf_cache_t *cache;
+} hub_coord_t;
+
+typedef struct {
+    bool is_hub;
+    char all_leaves[HMUX_MAX_DISCOVERED][YUSB_BUSID_SIZE];
+    size_t n_all;
+    char lane_leaves[HMUX_MAX_CHILDREN][YUSB_BUSID_SIZE];
+    size_t n_lane;
+    bool any_probe_failed;
+    status_hub_t hub_snap;
+} hub_plan_result_t;
+
+static pthread_mutex_t hub_lock = PTHREAD_MUTEX_INITIALIZER;
+static hub_coord_t hub_coords[HUB_MAX_COORDS];
+static uint64_t hub_next_lane_sid;
+
+static void read_leaf_sysfs_id(const char *sysfs_dir, const char *busid, leaf_sysfs_id_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!sysfs_dir || !*sysfs_dir || !busid || !*busid) return;
+    char dev_dir[PATH_MAX], path[PATH_MAX];
+    if (snprintf(dev_dir, sizeof(dev_dir), "%s/%s", sysfs_dir, busid) >= (int)sizeof(dev_dir))
+        return;
+    struct stat st;
+    if (stat(dev_dir, &st) == 0) {
+        out->has_stat = true;
+        out->st_dev = st.st_dev;
+        out->st_ino = st.st_ino;
+    }
+    if (snprintf(path, sizeof(path), "%s/idVendor", dev_dir) < (int)sizeof(path))
+        read_sysfs_trimmed(path, out->id_vendor, sizeof(out->id_vendor));
+    if (snprintf(path, sizeof(path), "%s/idProduct", dev_dir) < (int)sizeof(path))
+        read_sysfs_trimmed(path, out->id_product, sizeof(out->id_product));
+    if (snprintf(path, sizeof(path), "%s/devnum", dev_dir) < (int)sizeof(path))
+        read_sysfs_trimmed(path, out->devnum, sizeof(out->devnum));
+}
+
+static bool leaf_sysfs_id_equal(const leaf_sysfs_id_t *a, const leaf_sysfs_id_t *b)
+{
+    return a->has_stat == b->has_stat && a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+           strcmp(a->id_vendor, b->id_vendor) == 0 &&
+           strcmp(a->id_product, b->id_product) == 0 &&
+           strcmp(a->devnum, b->devnum) == 0;
+}
+
+static hub_coord_t *hub_coord_get_locked(const char *root_busid)
+{
+    hub_coord_t *empty_slot = NULL;
+    for (size_t i = 0; i < HUB_MAX_COORDS; ++i) {
+        if (hub_coords[i].used && !strcmp(hub_coords[i].root_busid, root_busid))
+            return &hub_coords[i];
+        if (!hub_coords[i].used && !empty_slot) empty_slot = &hub_coords[i];
+    }
+    if (!empty_slot) return NULL;
+    memset(empty_slot, 0, sizeof(*empty_slot));
+    empty_slot->used = true;
+    snprintf(empty_slot->root_busid, sizeof(empty_slot->root_busid), "%s", root_busid);
+    return empty_slot;
+}
+
+static uint64_t hub_coord_claim_lane_locked(hub_coord_t *coord, unsigned lane,
+                                            const char leaves[][YUSB_BUSID_SIZE], size_t nleaves)
+{
+    if (!coord || lane >= HMUX_MAX_SHARDS) return 0;
+    if (nleaves > HMUX_MAX_CHILDREN) nleaves = HMUX_MAX_CHILDREN;
+    uint64_t lsid = ++hub_next_lane_sid;
+    coord->lane_active[lane] = true;
+    coord->lane_sid[lane] = lsid;
+    coord->lane_nchildren[lane] = nleaves;
+    for (size_t i = 0; i < nleaves; ++i)
+        memcpy(coord->lane_children[lane][i], leaves[i], YUSB_BUSID_SIZE);
+    return lsid;
+}
+
+static void hub_coord_release_lane(const char *root_busid, unsigned lane, uint64_t lsid)
+{
+    if (!root_busid || !*root_busid || !lsid || lane >= HMUX_MAX_SHARDS) return;
+    pthread_mutex_lock(&hub_lock);
+    for (size_t i = 0; i < HUB_MAX_COORDS; ++i) {
+        if (hub_coords[i].used && !strcmp(hub_coords[i].root_busid, root_busid)) {
+            if (hub_coords[i].lane_active[lane] && hub_coords[i].lane_sid[lane] == lsid) {
+                hub_coords[i].lane_active[lane] = false;
+                hub_coords[i].lane_sid[lane] = 0;
+                hub_coords[i].lane_nchildren[lane] = 0;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&hub_lock);
+}
+
+static void hub_coord_cleanup(void)
+{
+    pthread_mutex_lock(&hub_lock);
+    for (size_t i = 0; i < HUB_MAX_COORDS; ++i) {
+        free(hub_coords[i].cache);
+        hub_coords[i].cache = NULL;
+    }
+    pthread_mutex_unlock(&hub_lock);
+}
+
+static void hub_cache_store_locked(hub_coord_t *coord, const char *busid,
+                                   const leaf_sysfs_id_t *id, const hmux_child_in_t *in,
+                                   const uint8_t *cfg_src)
+{
+    if (!coord || !coord->cache || !in || !cfg_src || in->cfg_len > HMUX_MAX_CONFIG_RAW) return;
+    hub_leaf_cache_t *slot = NULL;
+    for (size_t i = 0; i < HUB_CACHE_SIZE; ++i) {
+        if (coord->cache[i].valid && !strcmp(coord->cache[i].busid, busid)) {
+            slot = &coord->cache[i];
+            break;
+        }
+        if (!coord->cache[i].valid && !slot) slot = &coord->cache[i];
+    }
+    if (!slot) slot = &coord->cache[0];
+    slot->valid = true;
+    snprintf(slot->busid, sizeof(slot->busid), "%s", busid);
+    slot->id = *id;
+    slot->profile = *in;
+    memcpy(slot->cfg_buf, cfg_src, in->cfg_len);
+    slot->profile.cfg_raw = slot->cfg_buf;
+}
+
+static bool busid_in_list(const char list[][YUSB_BUSID_SIZE], size_t n, const char *busid)
+{
+    for (size_t i = 0; i < n; ++i)
+        if (!strcmp(list[i], busid)) return true;
+    return false;
+}
+
+/* Plan shards for `coord->root_busid` under `hub_lock`. Populates `res`. */
+static void hub_plan_for_root_locked(hub_coord_t *coord, const char *sysfs,
+                                     const char *up_host, uint16_t up_port,
+                                     unsigned my_lane, bool pin_self,
+                                     hub_plan_result_t *res)
+{
+    memset(res, 0, sizeof(*res));
+    res->n_all = hmux_scan_hub_ex(sysfs, coord->root_busid, res->all_leaves,
+                                  HMUX_MAX_DISCOVERED, &res->is_hub, NULL, 0, NULL);
+    if (!res->is_hub) return;
+
+    if (!coord->cache) coord->cache = calloc(HUB_CACHE_SIZE, sizeof(*coord->cache));
+    if (coord->cache) {
+        for (size_t i = 0; i < HUB_CACHE_SIZE; ++i) {
+            if (coord->cache[i].valid &&
+                !busid_in_list(res->all_leaves, res->n_all, coord->cache[i].busid)) {
+                coord->cache[i].valid = false;
+            }
+        }
+    }
+
+    int8_t pinned[HMUX_MAX_DISCOVERED];
+    for (size_t i = 0; i < HMUX_MAX_DISCOVERED; ++i) pinned[i] = HMUX_LANE_UNASSIGNED;
+    for (unsigned l = 0; l < HMUX_MAX_SHARDS; ++l) {
+        if (!coord->lane_active[l]) continue;
+        if (!pin_self && l == my_lane) continue;
+        for (size_t k = 0; k < coord->lane_nchildren[l]; ++k) {
+            for (size_t i = 0; i < res->n_all; ++i) {
+                if (pinned[i] == HMUX_LANE_UNASSIGNED &&
+                    !strcmp(res->all_leaves[i], coord->lane_children[l][k])) {
+                    pinned[i] = (int8_t)l;
+                    break;
+                }
+            }
+        }
+    }
+
+    hmux_child_in_t *children = calloc(HMUX_MAX_DISCOVERED, sizeof(*children));
+    uint8_t (*cfg_bufs)[HMUX_MAX_CONFIG_RAW] =
+        calloc(HMUX_MAX_DISCOVERED, HMUX_MAX_CONFIG_RAW);
+    bool ready[HMUX_MAX_DISCOVERED];
+    char fetch_why[HMUX_MAX_DISCOVERED][160];
+    memset(ready, 0, sizeof(ready));
+    memset(fetch_why, 0, sizeof(fetch_why));
+    if (!children || !cfg_bufs) {
+        free(children);
+        free(cfg_bufs);
+        res->any_probe_failed = true;
+        return;
+    }
+
+    for (size_t i = 0; i < res->n_all; ++i) {
+        const char *leaf = res->all_leaves[i];
+        leaf_sysfs_id_t id;
+        read_leaf_sysfs_id(sysfs, leaf, &id);
+
+        /* (a) Valid cache hit */
+        bool cached = false;
+        if (coord->cache) {
+            for (size_t c = 0; c < HUB_CACHE_SIZE; ++c) {
+                if (!coord->cache[c].valid || strcmp(coord->cache[c].busid, leaf) != 0)
+                    continue;
+                if (leaf_sysfs_id_equal(&coord->cache[c].id, &id)) {
+                    children[i] = coord->cache[c].profile;
+                    memcpy(cfg_bufs[i], coord->cache[c].cfg_buf, coord->cache[c].profile.cfg_len);
+                    children[i].cfg_raw = cfg_bufs[i];
+                    ready[i] = true;
+                    cached = true;
+                } else {
+                    coord->cache[c].valid = false;
+                }
+                break;
+            }
+        }
+        if (cached) continue;
+
+        /* (b) Direct sysfs binary descriptors (zero usbipd import) */
+        if (hmux_read_sysfs_descriptors(sysfs, leaf, &children[i], cfg_bufs[i])) {
+            hub_cache_store_locked(coord, leaf, &id, &children[i], cfg_bufs[i]);
+            ready[i] = true;
+            continue;
+        }
+
+        /* (c) One-shot usbipd probe ONLY if not currently owned by any active lane */
+        if (pinned[i] != HMUX_LANE_UNASSIGNED) {
+            snprintf(fetch_why[i], sizeof(fetch_why[i]),
+                     "owned by active lane without cached descriptors");
+            res->any_probe_failed = true;
+            continue;
+        }
+        mux_child_t *probe = calloc(1, sizeof(*probe));
+        if (!probe) {
+            snprintf(fetch_why[i], sizeof(fetch_why[i]), "out of memory");
+            res->any_probe_failed = true;
+            continue;
+        }
+        if (child_open_and_fetch(up_host, up_port, leaf, probe,
+                                 fetch_why[i], sizeof(fetch_why[i])) == 0) {
+            close(probe->fd);
+            probe->fd = -1;
+            children[i].info = probe->info;
+            children[i].dev_desc = probe->dev_desc;
+            children[i].cfg = probe->cfg;
+            children[i].cfg_len = probe->cfg_len;
+            memcpy(cfg_bufs[i], probe->cfg_raw, probe->cfg_len);
+            children[i].cfg_raw = cfg_bufs[i];
+            hub_cache_store_locked(coord, leaf, &id, &children[i], cfg_bufs[i]);
+            ready[i] = true;
+        } else {
+            res->any_probe_failed = true;
+        }
+        free(probe);
+    }
+
+    hmux_shard_plan_t plan;
+    hmux_plan_shards(children, ready, pinned, res->n_all, HMUX_MAX_SHARDS, &plan);
+
+    for (size_t i = 0; i < res->n_all; ++i) {
+        if (plan.lane[i] == (int8_t)my_lane && res->n_lane < HMUX_MAX_CHILDREN)
+            memcpy(res->lane_leaves[res->n_lane++], res->all_leaves[i], YUSB_BUSID_SIZE);
+    }
+
+    res->hub_snap.used = true;
+    snprintf(res->hub_snap.root_busid, sizeof(res->hub_snap.root_busid), "%s", coord->root_busid);
+    res->hub_snap.lanes_needed = plan.lanes_used;
+    size_t nsnap = res->n_all < STATUS_MAX_CHILDREN ? res->n_all : STATUS_MAX_CHILDREN;
+    res->hub_snap.nchildren = nsnap;
+    for (size_t i = 0; i < nsnap; ++i) {
+        status_hub_child_t *hc = &res->hub_snap.children[i];
+        snprintf(hc->busid, sizeof(hc->busid), "%s", res->all_leaves[i]);
+        hc->lane = plan.lane[i];
+        if (ready[i]) {
+            snprintf(hc->vendor, sizeof(hc->vendor), "%04x", children[i].info.vendor);
+            snprintf(hc->product, sizeof(hc->product), "%04x", children[i].info.product);
+            snprintf(hc->speed, sizeof(hc->speed), "%s", status_speed_name(children[i].info.speed));
+            count_config_resources(&children[i].cfg, &hc->ifaces, &hc->ep_in, &hc->ep_out);
+        } else {
+            status_child_t tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            snprintf(tmp.speed, sizeof(tmp.speed), "unknown");
+            read_sysfs_child_meta(sysfs, res->all_leaves[i], &tmp);
+            snprintf(hc->vendor, sizeof(hc->vendor), "%s", tmp.vendor);
+            snprintf(hc->product, sizeof(hc->product), "%s", tmp.product);
+            snprintf(hc->speed, sizeof(hc->speed), "%s", tmp.speed);
+            hc->ifaces = tmp.ifaces;
+            hc->ep_in = tmp.ep_in;
+            hc->ep_out = tmp.ep_out;
+        }
+        if (plan.lane[i] == HMUX_LANE_UNASSIGNED) {
+            const char *why = ready[i]
+                ? plan.why[i]
+                : (fetch_why[i][0] ? fetch_why[i] : "descriptor probe failed");
+            snprintf(hc->reason, sizeof(hc->reason), "%.*s",
+                     (int)(sizeof(hc->reason) - 1), why);
+            const char *ec = classify_err_code(why);
+            if (ec) snprintf(hc->err_code, sizeof(hc->err_code), "%s", ec);
+        } else if (plan.why[i][0]) {
+            snprintf(hc->spill_reason, sizeof(hc->spill_reason), "%.*s",
+                     (int)(sizeof(hc->spill_reason) - 1), plan.why[i]);
+            const char *sc = classify_err_code(plan.why[i]);
+            if (sc) snprintf(hc->spill_err_code, sizeof(hc->spill_err_code), "%s", sc);
+        }
+    }
+
+    free(children);
+    free(cfg_bufs);
+}
+
+/* Returns true once hub topology has differed for HUB_DEBOUNCE_TICKS checks
+ * (and for sharded hubs, once this lane's assigned leaf list actually changed). */
+static bool hub_watch_changed(hub_watch_t *w)
+{
+    uint64_t t = now_ms();
+    if (t < w->next_check_ms) return false;
+    w->next_check_ms = t + HUB_POLL_MS;
+
+    if (w->is_direct) {
+        bool is_hub = false;
+        (void)hmux_scan_hub_ex(w->sysfs, w->root_busid, NULL, 0, &is_hub, NULL, 0, NULL);
+        bool still_present = true;
+        if (w->direct_present_at_start) {
+            char dev_dir[PATH_MAX];
+            struct stat st;
+            still_present =
+                snprintf(dev_dir, sizeof(dev_dir), "%s/%s", w->sysfs, w->root_busid) <
+                    (int)sizeof(dev_dir) &&
+                stat(dev_dir, &st) == 0;
+        }
+        if (!is_hub && still_present) {
+            w->diff_ticks = 0;
+            return false;
+        }
+        return ++w->diff_ticks >= HUB_DEBOUNCE_TICKS;
+    }
+
+    if (!w->sharded) {
+        char cur[HMUX_MAX_CHILDREN][YUSB_BUSID_SIZE];
+        bool is_hub = false;
+        size_t total = 0;
+        size_t n = hmux_scan_hub_ex(w->sysfs, w->root_busid, cur, HMUX_MAX_CHILDREN,
+                                    &is_hub, NULL, 0, &total);
+        if (is_hub && total == w->total_found &&
+            hub_lists_equal(w->active, w->active_count, cur, n)) {
+            w->diff_ticks = 0;
+            return false;
+        }
+        return ++w->diff_ticks >= HUB_DEBOUNCE_TICKS;
+    }
+
+    char cur_all[HMUX_MAX_DISCOVERED][YUSB_BUSID_SIZE];
+    bool is_hub = false;
+    size_t total = 0;
+    size_t n_all = hmux_scan_hub_ex(w->sysfs, w->root_busid, cur_all,
+                                    HMUX_MAX_DISCOVERED, &is_hub, NULL, 0, &total);
+    if (is_hub && hub_lists_equal(w->last_all, w->last_all_count, cur_all, n_all)) {
+        w->diff_ticks = 0;
+        return false;
+    }
+    if (++w->diff_ticks < HUB_DEBOUNCE_TICKS) return false;
+    if (!is_hub) return true;
+
+    hub_plan_result_t *res = calloc(1, sizeof(*res));
+    if (!res) return true;
+
+    pthread_mutex_lock(&hub_lock);
+    hub_coord_t *coord = hub_coord_get_locked(w->root_busid);
+    if (coord) {
+        hub_plan_for_root_locked(coord, w->sysfs, w->up_host, w->up_port,
+                                 w->lane, true, res);
+    }
+    pthread_mutex_unlock(&hub_lock);
+
+    if (!coord || !res->is_hub) {
+        free(res);
+        return true;
+    }
+    status_publish_hub(&res->hub_snap);
+
+    bool changed = !hub_lists_equal(w->active, w->active_count,
+                                    res->lane_leaves, res->n_lane);
+    if (!changed) {
+        if (!res->any_probe_failed) {
+            w->last_all_count = res->n_all;
+            for (size_t i = 0; i < res->n_all; ++i)
+                memcpy(w->last_all[i], res->all_leaves[i], YUSB_BUSID_SIZE);
+        }
+        w->diff_ticks = 0;
+    }
+    free(res);
+    return changed;
 }
 
 static int send_ret_submit_local(conn_t *client, uint32_t seq, int32_t status,
@@ -1326,6 +1858,13 @@ static void send_import_refused(conn_t *client)
     conn_write_all(client, op, sizeof(op));
 }
 
+static void send_import_empty(conn_t *client)
+{
+    uint8_t op[YUSB_OP_HEADER_SIZE];
+    yusb_op_encode(YUSB_OP_REP_IMPORT, YUSB_IMPORT_EMPTY, op);
+    conn_write_all(client, op, sizeof(op));
+}
+
 static bool child_is_fs_bulk(const mux_child_t *ch)
 {
     if (yusb_presented_speed_for(ch->info.speed, false) == YUSB_SPEED_HIGH)
@@ -1339,6 +1878,7 @@ static bool child_is_fs_bulk(const mux_child_t *ch)
 
 static void run_composite_mux(conn_t *client, const char *up_host, uint16_t up_port,
                               const char *sysfs, const char *req_busid,
+                              const char *root_busid, int lane, bool retry_refused,
                               const char children[][YUSB_BUSID_SIZE], size_t count,
                               const char overflow[][YUSB_BUSID_SIZE], size_t noverflow,
                               hub_watch_t *watch)
@@ -1359,7 +1899,7 @@ static void run_composite_mux(conn_t *client, const char *up_host, uint16_t up_p
         ms->children[i].fd = -1;
         cand[i].fd = -1;
     }
-    status_root_init(st, req_busid, "composite", HMUX_MAX_CHILDREN);
+    status_root_init(st, req_busid, root_busid, lane, "composite", HMUX_MAX_CHILDREN);
     if (count > HMUX_MAX_CHILDREN) count = HMUX_MAX_CHILDREN;
 
     enum { CAND_FAILED, CAND_READY, CAND_INCLUDED, CAND_OMITTED } cstate[HMUX_MAX_CHILDREN];
@@ -1371,8 +1911,8 @@ static void run_composite_mux(conn_t *client, const char *up_host, uint16_t up_p
         read_sysfs_child_meta(sysfs, children[i], sc);
 
         char why[160] = {0};
-        if (child_open_and_fetch(up_host, up_port, children[i], &cand[i],
-                                 why, sizeof(why)) != 0) {
+        if (child_open_and_fetch_ex(up_host, up_port, children[i], &cand[i],
+                                    retry_refused, why, sizeof(why)) != 0) {
             tlogf(LOG_WARNING, "hub %s: skipping child %s: %s", req_busid, children[i], why);
             snprintf(sc->status, sizeof(sc->status), "error");
             snprintf(sc->reason, sizeof(sc->reason), "%s", why);
@@ -1601,6 +2141,10 @@ static void *client_thread(void *arg)
     set_tcp_opts(cfg.fd);
     conn_t client = {.fd = cfg.fd, .ssl = NULL};
     char err[200] = {0};
+    char root_busid[YUSB_BUSID_SIZE] = {0};
+    bool sharded = false;
+    unsigned lane = 0;
+    uint64_t my_lane_sid = 0;
 
     if (cfg.tls_ctx) {
         client.ssl = ytls_wrap(cfg.tls_ctx, cfg.fd, true, err, sizeof(err));
@@ -1642,19 +2186,114 @@ static void *client_thread(void *arg)
         goto done;
     }
 
+    if (!hmux_parse_busid(req_busid, root_busid, &sharded, &lane)) {
+        tlogf(LOG_WARNING, "invalid busid '%s' in OP_REQ_IMPORT", req_busid);
+        send_import_refused(&client);
+        goto done;
+    }
+
     char children[HMUX_MAX_CHILDREN][YUSB_BUSID_SIZE];
     char overflow[STATUS_MAX_CHILDREN][YUSB_BUSID_SIZE];
     bool is_hub = false;
     size_t total_found = 0;
-    size_t nchildren = hmux_scan_hub_ex(cfg.sysfs, req_busid, children, HMUX_MAX_CHILDREN,
-                                        &is_hub, overflow, STATUS_MAX_CHILDREN, &total_found);
-    size_t noverflow = total_found > nchildren ? total_found - nchildren : 0;
-    if (noverflow > STATUS_MAX_CHILDREN) noverflow = STATUS_MAX_CHILDREN;
+    size_t nchildren = 0;
+    size_t noverflow = 0;
+    unsigned single_ep_in = 0, single_ep_out = 0, single_ifaces = 0;
+
+    hub_watch_t watch;
+    memset(&watch, 0, sizeof(watch));
+    snprintf(watch.sysfs, sizeof(watch.sysfs), "%s", cfg.sysfs);
+    snprintf(watch.up_host, sizeof(watch.up_host), "%s", cfg.up_host);
+    watch.up_port = cfg.up_port;
+    snprintf(watch.root_busid, sizeof(watch.root_busid), "%s", root_busid);
+    watch.sharded = sharded;
+    watch.lane = lane;
+
+    if (!sharded) {
+        nchildren = hmux_scan_hub_ex(cfg.sysfs, root_busid, children, HMUX_MAX_CHILDREN,
+                                     &is_hub, overflow, STATUS_MAX_CHILDREN, &total_found);
+        noverflow = total_found > nchildren ? total_found - nchildren : 0;
+        if (noverflow > STATUS_MAX_CHILDREN) noverflow = STATUS_MAX_CHILDREN;
+        watch.active_count = nchildren;
+        watch.total_found = total_found;
+        for (size_t i = 0; i < nchildren; ++i)
+            memcpy(watch.active[i], children[i], YUSB_BUSID_SIZE);
+    } else {
+        hub_plan_result_t *pres = calloc(1, sizeof(*pres));
+        if (!pres) {
+            send_import_refused(&client);
+            goto done;
+        }
+        pthread_mutex_lock(&hub_lock);
+        hub_coord_t *coord = hub_coord_get_locked(root_busid);
+        if (!coord) {
+            pthread_mutex_unlock(&hub_lock);
+            free(pres);
+            send_import_refused(&client);
+            goto done;
+        }
+        if (coord->lane_active[lane]) {
+            pthread_mutex_unlock(&hub_lock);
+            free(pres);
+            tlogf(LOG_WARNING, "hub %s lane %u already active; refusing duplicate import of %s",
+                  root_busid, lane, req_busid);
+            send_import_refused(&client);
+            goto done;
+        }
+        hub_plan_for_root_locked(coord, cfg.sysfs, cfg.up_host, cfg.up_port, lane, false, pres);
+        is_hub = pres->is_hub;
+        if (!is_hub) {
+            if (lane == 0) my_lane_sid = hub_coord_claim_lane_locked(coord, 0, NULL, 0);
+            pthread_mutex_unlock(&hub_lock);
+            free(pres);
+            if (lane > 0) {
+                status_root_t *st = calloc(1, sizeof(*st));
+                if (st) {
+                    status_root_init(st, req_busid, root_busid, (int)lane,
+                                     "empty", HMUX_MAX_CHILDREN);
+                    status_publish(st);
+                    free(st);
+                }
+                tlogf(LOG_INFO, "direct device %s: lane %u is empty", root_busid, lane);
+                send_import_empty(&client);
+                goto done;
+            }
+        } else {
+            if (pres->n_lane > 0) {
+                my_lane_sid = hub_coord_claim_lane_locked(coord, lane,
+                                                          pres->lane_leaves, pres->n_lane);
+            }
+            pthread_mutex_unlock(&hub_lock);
+            status_publish_hub(&pres->hub_snap);
+            nchildren = pres->n_lane;
+            for (size_t i = 0; i < nchildren; ++i) {
+                memcpy(children[i], pres->lane_leaves[i], YUSB_BUSID_SIZE);
+                memcpy(watch.active[i], pres->lane_leaves[i], YUSB_BUSID_SIZE);
+            }
+            watch.active_count = nchildren;
+            watch.last_all_count = pres->n_all;
+            for (size_t i = 0; i < pres->n_all; ++i)
+                memcpy(watch.last_all[i], pres->all_leaves[i], YUSB_BUSID_SIZE);
+            if (nchildren == 1) {
+                for (size_t i = 0; i < pres->hub_snap.nchildren; ++i) {
+                    if (!strcmp(pres->hub_snap.children[i].busid, children[0])) {
+                        single_ifaces = pres->hub_snap.children[i].ifaces;
+                        single_ep_in = pres->hub_snap.children[i].ep_in;
+                        single_ep_out = pres->hub_snap.children[i].ep_out;
+                        break;
+                    }
+                }
+            }
+            free(pres);
+        }
+    }
+    watch.next_check_ms = now_ms() + HUB_POLL_MS;
 
     if (!is_hub) {
-        /* Mode 1: Direct device passthrough (preserves exact bytes including YX offer) */
+        /* Mode 1: Direct device passthrough (unsharded preserves raw bytes including YX;
+         * sharded lane 0 rewrites req_busid <-> root_busid and monitors sysfs). */
         status_root_t *st = calloc(1, sizeof(*st));
-        if (st) status_root_init(st, req_busid, "direct", 1u);
+        if (st) status_root_init(st, req_busid, root_busid, sharded ? (int)lane : -1, "direct", 1u);
         int up = connect_upstream(cfg.up_host, cfg.up_port);
         if (up < 0) {
             tlogf(LOG_WARNING, "upstream %s:%u unreachable for %s", cfg.up_host, cfg.up_port, req_busid);
@@ -1668,8 +2307,21 @@ static void *client_thread(void *arg)
             goto done;
         }
         uint8_t req[YUSB_REQ_IMPORT_SIZE];
-        memcpy(req, op, YUSB_OP_HEADER_SIZE);
-        memcpy(req + YUSB_OP_HEADER_SIZE, busid_field, YUSB_BUSID_SIZE);
+        if (sharded) {
+            if (yusb_req_import_encode(root_busid, req) != YUSB_OK) {
+                if (st) {
+                    status_set_first_error(st, "import_failed", "OP_REQ_IMPORT encode failed");
+                    status_publish(st);
+                    free(st);
+                }
+                close(up);
+                send_import_refused(&client);
+                goto done;
+            }
+        } else {
+            memcpy(req, op, YUSB_OP_HEADER_SIZE);
+            memcpy(req + YUSB_OP_HEADER_SIZE, busid_field, YUSB_BUSID_SIZE);
+        }
         if (fd_write_all(up, req, sizeof(req)) != 0) {
             if (st) {
                 status_set_first_error(st, "import_failed", "OP_REQ_IMPORT send failed");
@@ -1717,16 +2369,31 @@ static void *client_thread(void *arg)
             send_import_refused(&client);
             goto done;
         }
+        bool decoded_info = yusb_device_info_decode(dinfo, &info) == YUSB_OK;
+        if (sharded) {
+            if (!decoded_info) {
+                if (st) {
+                    status_set_first_error(st, "import_failed", "device info decode failed");
+                    status_publish(st);
+                    free(st);
+                }
+                close(up);
+                send_import_refused(&client);
+                goto done;
+            }
+            snprintf(info.busid, sizeof(info.busid), "%s", req_busid);
+            yusb_device_info_encode(&info, dinfo);
+        }
         uint64_t sid = 0;
         if (st) {
             st->active = true;
             st->devices = 1;
             status_child_t *sc = &st->children[0];
-            snprintf(sc->busid, sizeof(sc->busid), "%s", req_busid);
+            snprintf(sc->busid, sizeof(sc->busid), "%s", root_busid);
             snprintf(sc->speed, sizeof(sc->speed), "unknown");
             snprintf(sc->status, sizeof(sc->status), "passthrough");
-            read_sysfs_child_meta(cfg.sysfs, req_busid, sc);
-            if (yusb_device_info_decode(dinfo, &info) == YUSB_OK) {
+            read_sysfs_child_meta(cfg.sysfs, root_busid, sc);
+            if (decoded_info) {
                 snprintf(sc->vendor, sizeof(sc->vendor), "%04x", info.vendor);
                 snprintf(sc->product, sizeof(sc->product), "%04x", info.product);
                 snprintf(sc->speed, sizeof(sc->speed), "%s", status_speed_name(info.speed));
@@ -1740,9 +2407,20 @@ static void *client_thread(void *arg)
             sid = status_publish(st);
             free(st);
         }
+        hub_watch_t *dwatch = NULL;
+        if (sharded) {
+            watch.is_direct = true;
+            char dev_dir[PATH_MAX];
+            struct stat dst;
+            watch.direct_present_at_start =
+                snprintf(dev_dir, sizeof(dev_dir), "%s/%s", cfg.sysfs, root_busid) <
+                    (int)sizeof(dev_dir) &&
+                stat(dev_dir, &dst) == 0;
+            dwatch = &watch;
+        }
         if (conn_write_all(&client, rep_op, sizeof(rep_op)) == 0 &&
             conn_write_all(&client, dinfo, sizeof(dinfo)) == 0) {
-            relay_loop(&client, up, NULL);
+            relay_loop(&client, up, dwatch);
         }
         if (sid) status_mark_inactive(req_busid, sid);
         close(up);
@@ -1752,102 +2430,56 @@ static void *client_thread(void *arg)
     if (nchildren == 0) {
         status_root_t *st = calloc(1, sizeof(*st));
         if (st) {
-            status_root_init(st, req_busid, "empty", HMUX_MAX_CHILDREN);
+            status_root_init(st, req_busid, root_busid, sharded ? (int)lane : -1,
+                             "empty", HMUX_MAX_CHILDREN);
             status_child_t tmp;
             memset(&tmp, 0, sizeof(tmp));
-            read_sysfs_child_meta(cfg.sysfs, req_busid, &tmp);
+            read_sysfs_child_meta(cfg.sysfs, root_busid, &tmp);
             if (tmp.speed[0]) snprintf(st->speed, sizeof(st->speed), "%s", tmp.speed);
             status_publish(st);
             free(st);
         }
-        tlogf(LOG_INFO, "hub %s has no bound downstream devices", req_busid);
-        send_import_refused(&client);
+        if (sharded)
+            tlogf(LOG_INFO, "hub %s (lane %u) has no assigned devices", req_busid, lane);
+        else
+            tlogf(LOG_INFO, "hub %s has no bound downstream devices", req_busid);
+        send_import_empty(&client);
         goto done;
     }
-
-    hub_watch_t watch;
-    memset(&watch, 0, sizeof(watch));
-    snprintf(watch.sysfs, sizeof(watch.sysfs), "%s", cfg.sysfs);
-    snprintf(watch.root_busid, sizeof(watch.root_busid), "%s", req_busid);
-    watch.active_count = nchildren;
-    watch.total_found = total_found;
-    for (size_t i = 0; i < nchildren; ++i)
-        memcpy(watch.active[i], children[i], YUSB_BUSID_SIZE);
-    watch.next_check_ms = now_ms() + HUB_POLL_MS;
 
     if (nchildren == 1 && !cfg.force_composite) {
         /* Mode 3: Single device behind hub -> transparent passthrough with busid rewrite */
         tlogf(LOG_INFO, "hub %s: proxying single child %s", req_busid, children[0]);
         status_root_t *st = calloc(1, sizeof(*st));
         if (st) {
-            status_root_init(st, req_busid, "single", HMUX_MAX_CHILDREN);
+            status_root_init(st, req_busid, root_busid, sharded ? (int)lane : -1,
+                             "single", HMUX_MAX_CHILDREN);
             status_child_t *sc = &st->children[0];
             snprintf(sc->busid, sizeof(sc->busid), "%s", children[0]);
             snprintf(sc->speed, sizeof(sc->speed), "unknown");
             read_sysfs_child_meta(cfg.sysfs, children[0], sc);
+            if (single_ifaces > sc->ifaces) sc->ifaces = single_ifaces;
+            if (single_ep_in > sc->ep_in) sc->ep_in = single_ep_in;
+            if (single_ep_out > sc->ep_out) sc->ep_out = single_ep_out;
             st->nchildren = 1;
         }
-        int up = connect_upstream(cfg.up_host, cfg.up_port);
+        uint8_t rep_op[YUSB_OP_HEADER_SIZE];
+        uint32_t rstatus = 0;
+        char iwhy[160] = {0};
+        int up = open_upstream_import(cfg.up_host, cfg.up_port, children[0], sharded,
+                                      rep_op, &rstatus, iwhy, sizeof(iwhy));
         if (up < 0) {
             if (st) {
                 snprintf(st->children[0].status, sizeof(st->children[0].status), "error");
                 snprintf(st->children[0].err_code, sizeof(st->children[0].err_code), "import_failed");
-                snprintf(st->children[0].reason, sizeof(st->children[0].reason), "connect upstream failed");
+                snprintf(st->children[0].reason, sizeof(st->children[0].reason), "%s", iwhy);
                 st->omitted = 1;
-                status_set_first_error(st, "import_failed", "omitted %s: connect upstream failed", children[0]);
+                status_set_first_error(st, "import_failed", "omitted %s: %s", children[0], iwhy);
                 status_publish(st);
                 free(st);
             }
-            send_import_refused(&client);
-            goto done;
-        }
-        uint8_t req[YUSB_REQ_IMPORT_SIZE];
-        if (yusb_req_import_encode(children[0], req) != YUSB_OK ||
-            fd_write_all(up, req, sizeof(req)) != 0) {
-            if (st) {
-                snprintf(st->children[0].status, sizeof(st->children[0].status), "error");
-                snprintf(st->children[0].err_code, sizeof(st->children[0].err_code), "import_failed");
-                snprintf(st->children[0].reason, sizeof(st->children[0].reason), "OP_REQ_IMPORT send failed");
-                st->omitted = 1;
-                status_set_first_error(st, "import_failed", "omitted %s: OP_REQ_IMPORT send failed", children[0]);
-                status_publish(st);
-                free(st);
-            }
-            close(up);
-            send_import_refused(&client);
-            goto done;
-        }
-        uint8_t rep_op[YUSB_OP_HEADER_SIZE];
-        uint16_t rcode;
-        uint32_t rstatus;
-        if (fd_read_exact(up, rep_op, sizeof(rep_op), 5000) != 0 ||
-            yusb_op_decode(rep_op, &rcode, &rstatus) != YUSB_OK ||
-            rcode != YUSB_OP_REP_IMPORT) {
-            if (st) {
-                snprintf(st->children[0].status, sizeof(st->children[0].status), "error");
-                snprintf(st->children[0].err_code, sizeof(st->children[0].err_code), "import_failed");
-                snprintf(st->children[0].reason, sizeof(st->children[0].reason), "OP_REP_IMPORT failed");
-                st->omitted = 1;
-                status_set_first_error(st, "import_failed", "omitted %s: OP_REP_IMPORT failed", children[0]);
-                status_publish(st);
-                free(st);
-            }
-            close(up);
-            send_import_refused(&client);
-            goto done;
-        }
-        if (rstatus != 0) {
-            if (st) {
-                snprintf(st->children[0].status, sizeof(st->children[0].status), "error");
-                snprintf(st->children[0].err_code, sizeof(st->children[0].err_code), "import_failed");
-                snprintf(st->children[0].reason, sizeof(st->children[0].reason), "OP_REP_IMPORT refused");
-                st->omitted = 1;
-                status_set_first_error(st, "import_failed", "omitted %s: OP_REP_IMPORT refused", children[0]);
-                status_publish(st);
-                free(st);
-            }
-            close(up);
-            conn_write_all(&client, rep_op, sizeof(rep_op));
+            if (up == -2) conn_write_all(&client, rep_op, sizeof(rep_op));
+            else send_import_refused(&client);
             goto done;
         }
         uint8_t dinfo[YUSB_DEVICE_INFO_SIZE];
@@ -1897,9 +2529,11 @@ static void *client_thread(void *arg)
 
     /* Mode 4: >=2 children behind hub -> USB 2.0 IAD composite multiplexer */
     run_composite_mux(&client, cfg.up_host, cfg.up_port, cfg.sysfs, req_busid,
+                      root_busid, sharded ? (int)lane : -1, sharded,
                       children, nchildren, overflow, noverflow, &watch);
 
 done:
+    if (my_lane_sid) hub_coord_release_lane(root_busid, lane, my_lane_sid);
     ytls_close(client.ssl);
     close(cfg.fd);
     return NULL;
@@ -2108,6 +2742,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < MAX_CLIENTS; ++i)
         if (active[i]) pthread_join(threads[i], NULL);
     status_mark_all_inactive();
+    hub_coord_cleanup();
     close(stop_pipe[0]);
     close(stop_pipe[1]);
     ytls_ctx_free(tls_ctx);

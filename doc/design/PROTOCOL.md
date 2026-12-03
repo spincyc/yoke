@@ -222,7 +222,10 @@ startup (after state restore), and immediately after any state change.
   bracketed, with an optional `%zone` of letters, digits, `_ . -`), or a
   DNS name of LDH labels (≤ 63 bytes each, ≤ 253 bytes total, optional
   trailing dot); `port` is 1–65535; `busids` are 1–64 unique
-  `<bus>-<port>[.<port>…]` strings of ≤ 31 bytes; each
+  `<bus>-<port>[.<port>…][#<lane>]` strings of ≤ 31 bytes (where optional
+  `#<lane>` selects virtual hub shard lane `0`–`7` per ADR 0039, and one
+  producer MUST NOT mix bare `<root>` with sharded `<root>#<lane>` for the
+  same physical root); each
   `"<host> <port> <busid>\n"` connection record must fit 99 bytes. A
   producer that enforces data-plane admission advertises an IPv4 literal
   (ADR 0024). A consumer whose driver rejects the media shape surfaces

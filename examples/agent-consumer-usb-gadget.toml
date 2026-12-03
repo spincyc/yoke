@@ -16,4 +16,5 @@ type = "usb-gadget"
 udc = "fcc00000.usb"
 # socket = "/run/yoke-gadget/control.sock"
 # busid = "1-1"   # required when the producer advertises several devices
+# lane = 0        # select a sharded room producer lane (ADR 0039); mutually exclusive with busid
 # source = "10.20.30.2"   # defaults to the agent's interface address

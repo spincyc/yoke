@@ -46,6 +46,7 @@ is normative for control behavior.
 | [0036 — Decoupled admin auth, signed OTA, and SPAKE2+ onboarding](../../../doc/decisions/0036-decoupled-admin-auth-signed-ota-and-onboarding.md) | zero-PSK signed RAUC OTA, household admin sessions, SPAKE2+ PIN enrollment, mDNS |
 | [0037 — Linux raw_gadget SuperSpeed patch and USB 3.0 userspace support](../../../doc/decisions/0037-usb3-raw-gadget-superspeed.md) | ABI-additive Linux 6.12.6 `raw_gadget` SuperSpeed ioctls and USB 3.0 parity |
 | [0038 — USB resource observability, saturation diagnostics, and fleet web parity](../../../doc/decisions/0038-usb-resource-observability.md) | `driver_status.usb`, `tlsd` status, `/v1/usb/topology`, TUI chain dropdown, fleet Web UI, Prometheus USB metrics |
+| [0039 — Multi-lane USB hub sharding across parallel UDCs](../../../doc/decisions/0039-multi-lane-usb-hub-sharding.md) | `<busid>#<lane>` hub shards, deterministic First-Fit packing with active-owner affinity, standby status `2`, `driver.lanes`/`driver.lane` |
 
 Protocol behavior changes require updating the normative protocol and
 recording the decision before implementation. See

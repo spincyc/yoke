@@ -667,7 +667,7 @@ FLEET_JS: str = """(function () {
 
   function statusClass(status) {
     if (status === "active" || status === "included" || status === "passthrough" ||
-        status === "configured" || status === "bound") {
+        status === "assigned" || status === "configured" || status === "bound") {
       return "pill ok";
     }
     if (status === "pending") return "pill warn";
@@ -806,7 +806,10 @@ FLEET_JS: str = """(function () {
       const row = el("div", "usb-node");
       row.appendChild(el("code", "", node.busid || "?"));
       const st = String(node.status || (node.is_hub ? "hub" : "?"));
-      row.appendChild(el("span", statusClass(st.toLowerCase()), st.toUpperCase()));
+      const stLabel = (!node.is_hub && typeof node.lane === "number")
+        ? st.toUpperCase() + " L" + node.lane
+        : st.toUpperCase();
+      row.appendChild(el("span", statusClass(st.toLowerCase()), stLabel));
       const nameParts = [node.manufacturer, node.product_name].filter(Boolean);
       const label = nameParts.join(" ") || (node.is_hub ? "USB Hub" : "USB Device");
       row.appendChild(el("span", "", label));
@@ -815,6 +818,14 @@ FLEET_JS: str = """(function () {
       }
       const meta = [];
       if (node.speed && node.speed !== "unknown") meta.push(node.speed);
+      if (Array.isArray(node.lanes) && node.lanes.length > 1) {
+        const laneBits = node.lanes.map(function (ln, idx) {
+          const lnum = typeof ln.lane === "number" ? ln.lane : idx;
+          return "L" + lnum + ":" + (ln.devices || 0) + "/" +
+            (typeof ln.devices_max === "number" ? ln.devices_max : 8);
+        });
+        meta.push(node.lanes.length + " lanes " + laneBits.join(" "));
+      }
       if (!node.is_hub) {
         meta.push(
           (node.ifaces || 0) + "if " + (node.ep_in || 0) + "IN " +

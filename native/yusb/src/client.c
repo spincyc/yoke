@@ -337,6 +337,10 @@ static int on_import(yusb_proxy_t *p)
     if (yusb_op_decode(p->rx.record, &code, &status))
         return protocol(p, "unsupported USB/IP version %u", (unsigned)(p->rx.record[0] << 8 | p->rx.record[1]));
     if (code != YUSB_OP_REP_IMPORT) return protocol(p, "expected op 0x0003, got 0x%04x", code);
+    if (status == YUSB_IMPORT_EMPTY) {
+        px_end(p, YUSB_END_IMPORT_REFUSED, "lane '%s' is empty (awaiting devices)", p->busid);
+        return YUSB_ERR_PROTOCOL;
+    }
     if (status) {
         px_end(p, YUSB_END_IMPORT_REFUSED, "exporter refused busid '%s' (status %u)", p->busid,
                (unsigned)status);

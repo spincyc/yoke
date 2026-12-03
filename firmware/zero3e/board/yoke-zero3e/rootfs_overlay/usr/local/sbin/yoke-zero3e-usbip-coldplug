@@ -33,7 +33,7 @@ from pathlib import Path
 
 config_path = Path(sys.argv[1])
 out_path = Path(sys.argv[2])
-busid_re = re.compile(r"^[0-9]+-[0-9]+(?:\.[0-9]+)*$")
+busid_re = re.compile(r"^[0-9]+-[0-9]+(?:\.[0-9]+)*(?:#[0-7])?$")
 
 with config_path.open("rb") as fh:
     data = tomllib.load(fh)
@@ -47,12 +47,17 @@ lines = [
     "# Generated at boot by yoke-zero3e-usbip-coldplug from agent.toml.",
     "# Overrides any legacy single-busid rule on /data/etc/udev/.",
 ]
+seen_phys: set[str] = set()
 for item in raw_busids:
     if not isinstance(item, str) or len(item) > 31 or not busid_re.fullmatch(item):
         raise SystemExit(f"yoke-zero3e-usbip-coldplug: invalid busid: {item!r}")
+    phys = item.split("#", 1)[0]
+    if phys in seen_phys:
+        continue
+    seen_phys.add(phys)
     lines.append(
         f'ACTION=="add", SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", '
-        f'KERNEL=="{item}|{item}.*", ATTR{{bDeviceClass}}!="09", '
+        f'KERNEL=="{phys}|{phys}.*", ATTR{{bDeviceClass}}!="09", '
         f'TAG+="systemd", ENV{{SYSTEMD_WANTS}}+="yoke-usbip-bind@%k.service"'
     )
 

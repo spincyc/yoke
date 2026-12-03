@@ -58,6 +58,7 @@ def _node_status_pill_class(status_raw: str, err_code: object) -> str:
     if low in {
         "included",
         "passthrough",
+        "assigned",
         "bound",
         "configured",
         "presenting",
@@ -75,7 +76,13 @@ def _render_usb_node_html(node: dict[str, Any], *, depth: int = 0) -> str:
     status_raw = str(node.get("status") or ("hub" if is_hub else "unknown"))
     err_code = node.get("err_code")
     pill_cls = _node_status_pill_class(status_raw, err_code)
-    status_label = _esc(f"[{status_raw.upper()}]")
+    lane = node.get("lane")
+    status_tag = (
+        f"{status_raw.upper()} L{lane}"
+        if type(lane) is int and not is_hub
+        else status_raw.upper()
+    )
+    status_label = _esc(f"[{status_tag}]")
 
     mfr = str(node.get("manufacturer") or "").strip()
     prod = str(node.get("product_name") or "").strip()
@@ -98,6 +105,16 @@ def _render_usb_node_html(node: dict[str, Any], *, depth: int = 0) -> str:
     mode = str(node.get("mode") or "").strip()
     if mode:
         meta_parts.append(f"mode={_esc(mode)}")
+    lanes = node.get("lanes")
+    if isinstance(lanes, list) and len(lanes) > 1:
+        lane_bits = [
+            f"L{_safe_int(ln.get('lane'), i)}:{_safe_int(ln.get('devices'), 0)}/"
+            f"{_safe_int(ln.get('devices_max'), 8)}"
+            for i, ln in enumerate(lanes)
+            if isinstance(ln, dict)
+        ]
+        if lane_bits:
+            meta_parts.append(f"{len(lanes)} lanes ({_esc(' '.join(lane_bits))})")
     ifaces = _safe_int(node.get("ifaces"), 0)
     ep_in = _safe_int(node.get("ep_in"), 0)
     ep_out = _safe_int(node.get("ep_out"), 0)
@@ -823,6 +840,7 @@ ADMIN_JS: bytes = b"""(function () {
     if (
       low === "included" ||
       low === "passthrough" ||
+      low === "assigned" ||
       low === "bound" ||
       low === "configured" ||
       low === "presenting" ||
@@ -840,11 +858,15 @@ ADMIN_JS: bytes = b"""(function () {
     const isHub = Boolean(node.is_hub);
     const statusRaw = String(node.status || (isHub ? "hub" : "unknown"));
     row.appendChild(makeEl("code", "", node.busid || "?"));
+    const statusTag =
+      !isHub && typeof node.lane === "number"
+        ? statusRaw.toUpperCase() + " L" + node.lane
+        : statusRaw.toUpperCase();
     row.appendChild(
       makeEl(
         "span",
         nodePillClass(statusRaw, node.err_code),
-        "[" + statusRaw.toUpperCase() + "]"
+        "[" + statusTag + "]"
       )
     );
     const mfr = String(node.manufacturer || "").trim();
@@ -862,6 +884,14 @@ ADMIN_JS: bytes = b"""(function () {
     if (speed && speed !== "unknown") meta.push(speed);
     const mode = String(node.mode || "").trim();
     if (mode) meta.push("mode=" + mode);
+    if (Array.isArray(node.lanes) && node.lanes.length > 1) {
+      const laneBits = node.lanes.map(function (ln, idx) {
+        const lnum = typeof ln.lane === "number" ? ln.lane : idx;
+        return "L" + lnum + ":" + numOrZero(ln.devices) + "/" +
+          (typeof ln.devices_max === "number" ? ln.devices_max : 8);
+      });
+      meta.push(node.lanes.length + " lanes (" + laneBits.join(" ") + ")");
+    }
     const ifaces = typeof node.ifaces === "number" ? node.ifaces : 0;
     const epIn = typeof node.ep_in === "number" ? node.ep_in : 0;
     const epOut = typeof node.ep_out === "number" ? node.ep_out : 0;

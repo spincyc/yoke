@@ -373,12 +373,300 @@ static void test_config_raw_4096_cap_and_limit_diagnostics(void)
     CHECK(strstr(why, "interfaces") != NULL);
 }
 
+static void write_bin_file(const char *path, const uint8_t *data, size_t len)
+{
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    CHECK(fwrite(data, 1, len, f) == len);
+    fclose(f);
+}
+
+static void test_parse_busid(void)
+{
+    char root[YUSB_BUSID_SIZE];
+    bool sharded = false;
+    unsigned lane = 99;
+
+    /* Valid unsharded */
+    CHECK(hmux_parse_busid("1-1", root, &sharded, &lane));
+    CHECK(strcmp(root, "1-1") == 0 && !sharded && lane == 0);
+    CHECK(hmux_parse_busid("1-1.2.3", root, &sharded, &lane));
+    CHECK(strcmp(root, "1-1.2.3") == 0 && !sharded && lane == 0);
+    CHECK(hmux_parse_busid("10-20.30", root, &sharded, &lane));
+    CHECK(strcmp(root, "10-20.30") == 0 && !sharded && lane == 0);
+
+    /* Valid sharded 0..7 and max 31-byte boundary */
+    for (unsigned l = 0; l < HMUX_MAX_SHARDS; ++l) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "1-1#%u", l);
+        CHECK(hmux_parse_busid(buf, root, &sharded, &lane));
+        CHECK(strcmp(root, "1-1") == 0 && sharded && lane == l);
+    }
+    CHECK(hmux_parse_busid("1-1.2.3#4", root, &sharded, &lane));
+    CHECK(strcmp(root, "1-1.2.3") == 0 && sharded && lane == 4);
+    CHECK(hmux_parse_busid("1-123456789012345678901234567#7", root, &sharded, &lane));
+    CHECK(strcmp(root, "1-123456789012345678901234567") == 0 && sharded && lane == 7);
+    CHECK(hmux_parse_busid("1-1#3", NULL, NULL, NULL));
+
+    /* Invalid syntax */
+    static const char *const bad[] = {
+        "", "1-", "-1", "1-1.", "1-.1", "1-1..2", "1-1:1.0", "1-1:1.0#0",
+        "1-1#8", "1-1#9", "1-1#", "1-1#00", "1-1#01", "1-1#a", "1-1#0#1",
+        "1-1.#0", "1-#0", "#0", "1-1234567890123456789012345678#0",
+    };
+    CHECK(!hmux_parse_busid(NULL, root, &sharded, &lane));
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        CHECK(!hmux_parse_busid(bad[i], root, &sharded, &lane));
+    }
+}
+
+static void test_read_sysfs_descriptors(void)
+{
+    char tmpl[] = "/tmp/yoke-sysfs-desc-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    CHECK(root != NULL);
+    if (!root) return;
+
+    char sysfs[256];
+    snprintf(sysfs, sizeof(sysfs), "%s/devices", root);
+    CHECK(mkdir(sysfs, 0755) == 0);
+
+    /* 18-byte USB 2.0 Device Descriptor: VID=0x1209, PID=0x5678, bcdDevice=0x0102, 2 configs */
+    static const uint8_t dev_desc[18] = {
+        18, YUSB_DT_DEVICE, 0x00, 0x02, 0x00, 0x00, 0x00, 64,
+        0x09, 0x12, 0x78, 0x56, 0x02, 0x01, 1, 2, 3, 2,
+    };
+    uint8_t cfg1[128], cfg2[128];
+    size_t l1 = build_multi_ep_config(cfg1, sizeof(cfg1), 1, 0);
+    size_t l2 = build_multi_ep_config(cfg2, sizeof(cfg2), 2, 1);
+    cfg1[5] = 1; /* bConfigurationValue = 1 */
+    cfg2[5] = 2; /* bConfigurationValue = 2 */
+
+    uint8_t dual[512];
+    memcpy(dual, dev_desc, 18);
+    memcpy(dual + 18, cfg1, l1);
+    memcpy(dual + 18 + l1, cfg2, l2);
+    size_t dual_len = 18 + l1 + l2;
+
+    char dir[512], path[1024];
+    hmux_child_in_t out;
+    uint8_t cfg_buf[HMUX_MAX_CONFIG_RAW];
+
+    /* 1. Single config HS device */
+    snprintf(dir, sizeof(dir), "%s/1-1.1", sysfs);
+    CHECK(mkdir(dir, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/descriptors", dir);
+    write_bin_file(path, dual, 18 + l1);
+    snprintf(path, sizeof(path), "%s/speed", dir);
+    write_text_file(path, "480\n");
+    CHECK(hmux_read_sysfs_descriptors(sysfs, "1-1.1", &out, cfg_buf));
+    CHECK(strcmp(out.info.busid, "1-1.1") == 0);
+    CHECK(out.info.speed == YUSB_SPEED_HIGH);
+    CHECK(out.info.vendor == 0x1209 && out.info.product == 0x5678);
+    CHECK(out.info.bcd_device == 0x0102);
+    CHECK(out.info.num_configurations == 2 && out.info.configuration_value == 1);
+    CHECK(out.info.num_interfaces == 1);
+    CHECK(out.cfg_raw == cfg_buf && out.cfg_len == l1 && out.cfg.num_endpoints == 1);
+
+    /* 2. Dual config with bConfigurationValue=2 selected */
+    snprintf(dir, sizeof(dir), "%s/1-1.2", sysfs);
+    CHECK(mkdir(dir, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/descriptors", dir);
+    write_bin_file(path, dual, dual_len);
+    snprintf(path, sizeof(path), "%s/bConfigurationValue", dir);
+    write_text_file(path, "2\n");
+    snprintf(path, sizeof(path), "%s/speed", dir);
+    write_text_file(path, "12\n");
+    CHECK(hmux_read_sysfs_descriptors(sysfs, "1-1.2", &out, cfg_buf));
+    CHECK(out.info.speed == YUSB_SPEED_FULL);
+    CHECK(out.info.configuration_value == 2);
+    CHECK(out.cfg_len == l2 && out.cfg.num_endpoints == 3);
+
+    /* 3. Unmatched bConfigurationValue falls back to first config; test speed variants */
+    snprintf(path, sizeof(path), "%s/bConfigurationValue", dir);
+    write_text_file(path, "9\n");
+    snprintf(path, sizeof(path), "%s/speed", dir);
+    write_text_file(path, "1.5\n");
+    CHECK(hmux_read_sysfs_descriptors(sysfs, "1-1.2", &out, cfg_buf));
+    CHECK(out.info.configuration_value == 1 && out.info.speed == YUSB_SPEED_LOW);
+
+    write_text_file(path, "5000\n");
+    CHECK(hmux_read_sysfs_descriptors(sysfs, "1-1.2", &out, cfg_buf));
+    CHECK(out.info.speed == YUSB_SPEED_SUPER);
+
+    write_text_file(path, "10000\n");
+    CHECK(hmux_read_sysfs_descriptors(sysfs, "1-1.2", &out, cfg_buf));
+    CHECK(out.info.speed == YUSB_SPEED_SUPER_PLUS);
+
+    write_text_file(path, "high\n");
+    CHECK(hmux_read_sysfs_descriptors(sysfs, "1-1.2", &out, cfg_buf));
+    CHECK(out.info.speed == YUSB_SPEED_HIGH);
+
+    /* 4. Absent, truncated, oversized, and missing-speed descriptors fail cleanly */
+    CHECK(!hmux_read_sysfs_descriptors(sysfs, "1-1.99", &out, cfg_buf));
+
+    snprintf(dir, sizeof(dir), "%s/1-1.3", sysfs);
+    CHECK(mkdir(dir, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/speed", dir);
+    write_text_file(path, "12\n");
+    snprintf(path, sizeof(path), "%s/descriptors", dir);
+    write_bin_file(path, dual, 20); /* truncated config header */
+    CHECK(!hmux_read_sysfs_descriptors(sysfs, "1-1.3", &out, cfg_buf));
+
+    write_bin_file(path, dual, 18 + l1 - 3); /* truncated config body */
+    CHECK(!hmux_read_sysfs_descriptors(sysfs, "1-1.3", &out, cfg_buf));
+
+    /* Oversized single config (> HMUX_MAX_CONFIG_RAW = 4096) */
+    uint8_t *huge = calloc(1, 18 + 4109);
+    CHECK(huge != NULL);
+    if (huge) {
+        memcpy(huge, dev_desc, 18);
+        size_t hl = build_padded_config(huge + 18, 4109, 20); /* 9+9+4000+7 = 4025 -> make 21 */
+        (void)hl;
+        /* Craft valid-header config with wTotalLength = 4100 > 4096 */
+        memset(huge + 18, 0, 4100);
+        huge[18 + 0] = 9;
+        huge[18 + 1] = YUSB_DT_CONFIG;
+        huge[18 + 2] = (uint8_t)(4100u & 0xffu);
+        huge[18 + 3] = (uint8_t)(4100u >> 8);
+        huge[18 + 4] = 1;
+        huge[18 + 5] = 1;
+        huge[18 + 7] = 0x80;
+        huge[18 + 8] = 50;
+        write_bin_file(path, huge, 18 + 4100);
+        CHECK(!hmux_read_sysfs_descriptors(sysfs, "1-1.3", &out, cfg_buf));
+        free(huge);
+    }
+
+    /* Missing speed file fails cleanly */
+    snprintf(dir, sizeof(dir), "%s/1-1.4", sysfs);
+    CHECK(mkdir(dir, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/descriptors", dir);
+    write_bin_file(path, dual, 18 + l1);
+    CHECK(!hmux_read_sysfs_descriptors(sysfs, "1-1.4", &out, cfg_buf));
+
+    char cmd[PATH_MAX + 32];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
+    CHECK(system(cmd) == 0);
+}
+
+static void test_plan_shards(void)
+{
+    hmux_shard_plan_t plan;
+
+    /* 1. 10 IN endpoints (3 + 3 + 2 + 2) packed cleanly across 2 lanes */
+    uint8_t ep_cfgs[4][128];
+    hmux_child_in_t ep_kids[4];
+    bool ep_ready[4] = {true, true, true, true};
+    static const unsigned in_counts[4] = {3, 3, 2, 2};
+    for (size_t i = 0; i < 4; ++i) {
+        char bid[16];
+        snprintf(bid, sizeof(bid), "1-1.%zu", i + 1);
+        size_t len = build_multi_ep_config(ep_cfgs[i], sizeof(ep_cfgs[i]), in_counts[i], 0);
+        fill_child(&ep_kids[i], bid, YUSB_SPEED_FULL, 0x1209, (uint16_t)(0x4100 + i),
+                   ep_cfgs[i], len);
+    }
+    hmux_plan_shards(ep_kids, ep_ready, NULL, 4, HMUX_MAX_SHARDS, &plan);
+    CHECK(plan.lanes_used == 2);
+    CHECK(plan.lane_count[0] == 2 && plan.lane_count[1] == 2);
+    CHECK(plan.lane[0] == 0 && plan.lane[1] == 0 && plan.lane[2] == 1 && plan.lane[3] == 1);
+    CHECK(plan.why[0][0] == '\0' && plan.why[1][0] == '\0');
+    CHECK(strstr(plan.why[2], "IN endpoints") != NULL);
+    CHECK(strstr(plan.why[3], "IN endpoints") != NULL);
+
+    /* 2. 10 devices packed across 2 lanes (8 on Lane 0, 2 on Lane 1) */
+    uint8_t dev_cfgs[10][64];
+    hmux_child_in_t dev_kids[10];
+    bool dev_ready[10];
+    for (size_t i = 0; i < 10; ++i) {
+        char bid[16];
+        snprintf(bid, sizeof(bid), "1-1.%zu", i + 1);
+        size_t len = build_multi_ep_config(dev_cfgs[i], sizeof(dev_cfgs[i]),
+                                           (i % 2 == 0) ? 1u : 0u,
+                                           (i % 2 == 0) ? 0u : 1u);
+        fill_child(&dev_kids[i], bid, YUSB_SPEED_FULL, 0x1209, (uint16_t)(0x4200 + i),
+                   dev_cfgs[i], len);
+        dev_ready[i] = true;
+    }
+    hmux_plan_shards(dev_kids, dev_ready, NULL, 10, HMUX_MAX_SHARDS, &plan);
+    CHECK(plan.lanes_used == 2);
+    CHECK(plan.lane_count[0] == 8 && plan.lane_count[1] == 2);
+    for (size_t i = 0; i < 8; ++i) CHECK(plan.lane[i] == 0);
+    CHECK(plan.lane[8] == 1 && plan.lane[9] == 1);
+    CHECK(strstr(plan.why[8], "exceeds max 8 hub devices") != NULL);
+    CHECK(strstr(plan.why[9], "exceeds max 8 hub devices") != NULL);
+
+    /* 3. HS + FS-Bulk split cleanly across 2 lanes (HS+FS-INT on Lane 0, FS-Bulk on Lane 1) */
+    static const uint8_t fs_bulk[] = {
+        9, 2, 25, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 0xff, 0, 0, 0,
+        7, 5, 0x81, YUSB_XFER_BULK, 64, 0, 0,
+    };
+    static const uint8_t hs_bulk[] = {
+        9, 2, 25, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 0xff, 0, 0, 0,
+        7, 5, 0x81, YUSB_XFER_BULK, 0, 2, 0,
+    };
+    static const uint8_t fs_int[] = {
+        9, 2, 25, 0, 1, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 0x03, 0, 0, 0,
+        7, 5, 0x81, YUSB_XFER_INT, 8, 0, 10,
+    };
+    hmux_child_in_t mix_kids[3];
+    bool mix_ready[3] = {true, true, true};
+    fill_child(&mix_kids[0], "1-1.1", YUSB_SPEED_FULL, 0x1111, 0x0001, fs_bulk, sizeof(fs_bulk));
+    fill_child(&mix_kids[1], "1-1.2", YUSB_SPEED_HIGH, 0x2222, 0x0002, hs_bulk, sizeof(hs_bulk));
+    fill_child(&mix_kids[2], "1-1.3", YUSB_SPEED_FULL, 0x3333, 0x0003, fs_int, sizeof(fs_int));
+    hmux_plan_shards(mix_kids, mix_ready, NULL, 3, HMUX_MAX_SHARDS, &plan);
+    CHECK(plan.lanes_used == 2);
+    CHECK(plan.lane[0] == 1 && plan.lane[1] == 0 && plan.lane[2] == 0);
+    CHECK(plan.lane_count[0] == 2 && plan.lane_count[1] == 1);
+    CHECK(strstr(plan.why[0], "full-speed bulk") != NULL);
+
+    /* 4. Active-owner affinity: pinning preserves Lane 1 when Lane 0 removes a child */
+    uint8_t aff_cfgs[3][128];
+    hmux_child_in_t aff_kids[3];
+    bool aff_ready[3] = {true, true, true};
+    int8_t pinned[3] = {HMUX_LANE_UNASSIGNED, 1, 1};
+    for (size_t i = 0; i < 3; ++i) {
+        char bid[16];
+        snprintf(bid, sizeof(bid), "1-1.%zu", i + 2);
+        size_t len = build_multi_ep_config(aff_cfgs[i], sizeof(aff_cfgs[i]), 3, 0);
+        fill_child(&aff_kids[i], bid, YUSB_SPEED_FULL, 0x1209, (uint16_t)(0x4300 + i),
+                   aff_cfgs[i], len);
+    }
+    hmux_plan_shards(aff_kids, aff_ready, pinned, 3, HMUX_MAX_SHARDS, &plan);
+    CHECK(plan.lanes_used == 2);
+    CHECK(plan.lane[0] == 0 && plan.lane[1] == 1 && plan.lane[2] == 1);
+    CHECK(plan.lane_count[0] == 1 && plan.lane_count[1] == 2);
+
+    /* 5. Permanently incompatible devices stay unassigned (lane == -1) */
+    uint8_t bad8_cfg[128];
+    size_t bad8_len = build_multi_ep_config(bad8_cfg, sizeof(bad8_cfg), 8, 0);
+    hmux_child_in_t bad_kids[4];
+    bool bad_ready[4] = {true, true, true, false};
+    fill_child(&bad_kids[0], "1-1.1", YUSB_SPEED_FULL, 0x1209, 0x4401, fs_int, sizeof(fs_int));
+    fill_child(&bad_kids[1], "1-1.2", YUSB_SPEED_SUPER, 0x1209, 0x4402, hs_bulk, sizeof(hs_bulk));
+    fill_child(&bad_kids[2], "1-1.3", YUSB_SPEED_FULL, 0x1209, 0x4403, bad8_cfg, bad8_len);
+    fill_child(&bad_kids[3], "1-1.4", YUSB_SPEED_FULL, 0x1209, 0x4404, fs_int, sizeof(fs_int));
+    hmux_plan_shards(bad_kids, bad_ready, NULL, 4, HMUX_MAX_SHARDS, &plan);
+    CHECK(plan.lanes_used == 1);
+    CHECK(plan.lane[0] == 0);
+    CHECK(plan.lane[1] == HMUX_LANE_UNASSIGNED && strstr(plan.why[1], "unsupported speed") != NULL);
+    CHECK(plan.lane[2] == HMUX_LANE_UNASSIGNED && strstr(plan.why[2], "IN endpoints") != NULL);
+    CHECK(plan.lane[3] == HMUX_LANE_UNASSIGNED);
+}
+
 int main(void)
 {
     test_uac1_and_cdc_relocation_and_mixed_speed();
     test_mixed_fs_bulk_rejected_and_key_derivation();
     test_scan_hub_gt8_sorted_truncation_and_overflow();
     test_config_raw_4096_cap_and_limit_diagnostics();
+    test_parse_busid();
+    test_read_sysfs_descriptors();
+    test_plan_shards();
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;

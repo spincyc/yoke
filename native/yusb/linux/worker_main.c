@@ -143,6 +143,8 @@ static const char *classify_worker_err_code(yusb_wstate_t state, const char *det
         if (!has_detail || state == YUSB_W_CONNECTING) return NULL;
     }
     if (!has_detail) return state == YUSB_W_ERROR ? "udc_fault" : "other";
+    if (strcasestr(detail, "is empty") || strcasestr(detail, "awaiting devices"))
+        return NULL;
     if (strcasestr(detail, "descriptor limit") || strcasestr(detail, "descriptors exceed"))
         return "descriptor_limit";
     if (strcasestr(detail, "ep_in") ||

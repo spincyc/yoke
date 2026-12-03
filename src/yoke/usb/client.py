@@ -99,6 +99,8 @@ def import_device(stream: ByteStream, busid: str, *, timeout: float) -> DeviceIn
     status = usbip.parse_op_header(
         _recv(stream, usbip.OP_HEADER_SIZE), usbip.OP_REP_IMPORT
     )
+    if status == usbip.IMPORT_STATUS_EMPTY:
+        raise ImportRejectedError(f"lane {busid!r} is empty (awaiting devices)")
     if status != 0:
         raise ImportRejectedError(f"exporter refused busid {busid!r} (status {status})")
     info = DeviceInfo.unpack(_recv(stream, usbip.DEVICE_INFO_SIZE))

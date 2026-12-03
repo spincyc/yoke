@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include "hub_mux.h"
 
@@ -65,15 +66,157 @@ static bool valid_busid_name(const char *name)
 {
     size_t len = strlen(name);
     if (len < 3 || len >= YUSB_BUSID_SIZE) return false;
-    if (strchr(name, ':') != NULL) return false; /* interface, not device */
-    const char *dash = strchr(name, '-');
-    if (!dash || dash == name || !dash[1]) return false;
-    for (const char *p = name; p < dash; ++p)
-        if (!isdigit((unsigned char)*p)) return false;
-    for (const char *p = dash + 1; *p; ++p)
-        if (!isdigit((unsigned char)*p) && *p != '.') return false;
-    if (name[len - 1] == '.') return false;
+    size_t i = 0;
+    while (i < len && isdigit((unsigned char)name[i])) ++i;
+    if (!i || i >= len || name[i] != '-') return false;
+    for (++i;; ++i) {
+        size_t start = i;
+        while (i < len && isdigit((unsigned char)name[i])) ++i;
+        if (i == start) return false;
+        if (i == len) return true;
+        if (name[i] != '.') return false;
+    }
+}
+
+bool hmux_parse_busid(const char *req_busid, char root_out[YUSB_BUSID_SIZE],
+                      bool *sharded, unsigned *lane)
+{
+    if (root_out) root_out[0] = '\0';
+    if (sharded) *sharded = false;
+    if (lane) *lane = 0;
+    if (!req_busid || !*req_busid) return false;
+    size_t len = strlen(req_busid);
+    if (len >= YUSB_BUSID_SIZE) return false;
+
+    const char *hash = strchr(req_busid, '#');
+    if (!hash) {
+        if (!valid_busid_name(req_busid)) return false;
+        if (root_out) memcpy(root_out, req_busid, len + 1u);
+        return true;
+    }
+    if (hash[1] < '0' || hash[1] > (char)('0' + (int)HMUX_MAX_SHARDS - 1) || hash[2] != '\0')
+        return false;
+    size_t rlen = (size_t)(hash - req_busid);
+    if (rlen == 0 || rlen >= YUSB_BUSID_SIZE) return false;
+    char root[YUSB_BUSID_SIZE];
+    memcpy(root, req_busid, rlen);
+    root[rlen] = '\0';
+    if (!valid_busid_name(root)) return false;
+    if (root_out) memcpy(root_out, root, rlen + 1u);
+    if (sharded) *sharded = true;
+    if (lane) *lane = (unsigned)(hash[1] - '0');
     return true;
+}
+
+static yusb_speed_t parse_sysfs_speed(const char *raw)
+{
+    if (!raw || !*raw) return YUSB_SPEED_UNKNOWN;
+    if (!strcmp(raw, "1.5") || !strcasecmp(raw, "low") || !strcasecmp(raw, "low-speed"))
+        return YUSB_SPEED_LOW;
+    if (!strcmp(raw, "12") || !strcasecmp(raw, "full") || !strcasecmp(raw, "full-speed"))
+        return YUSB_SPEED_FULL;
+    if (!strcmp(raw, "480") || !strcasecmp(raw, "high") || !strcasecmp(raw, "high-speed"))
+        return YUSB_SPEED_HIGH;
+    if (!strcmp(raw, "5000") || !strcasecmp(raw, "super") || !strcasecmp(raw, "super-speed"))
+        return YUSB_SPEED_SUPER;
+    if (!strcmp(raw, "10000") || !strcmp(raw, "20000") ||
+        !strcasecmp(raw, "super-plus") || !strcasecmp(raw, "super-speed-plus"))
+        return YUSB_SPEED_SUPER_PLUS;
+    return yusb_speed_from_name(raw, strlen(raw));
+}
+
+bool hmux_read_sysfs_descriptors(const char *sysfs_dir, const char *busid,
+                                 hmux_child_in_t *out,
+                                 uint8_t cfg_buf[HMUX_MAX_CONFIG_RAW])
+{
+    if (!sysfs_dir || !*sysfs_dir || !busid || !*busid || !out || !cfg_buf) return false;
+    if (!valid_busid_name(busid)) return false;
+    memset(out, 0, sizeof(*out));
+
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%s/descriptors", sysfs_dir, busid) >= (int)sizeof(path))
+        return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+
+    const size_t raw_cap = 18u + (size_t)YUSB_MAX_CONFIGS * HMUX_MAX_CONFIG_RAW;
+    uint8_t *raw = malloc(raw_cap + 1u);
+    if (!raw) {
+        fclose(f);
+        return false;
+    }
+    size_t n = fread(raw, 1, raw_cap + 1u, f);
+    bool io_err = ferror(f) != 0;
+    fclose(f);
+    if (io_err || n > raw_cap || n < 18u + 9u) goto fail;
+
+    if (yusb_parse_device(raw, 18u, &out->dev_desc, NULL, 0) != YUSB_OK) goto fail;
+
+    bool have_want_cfg = false;
+    uint8_t want_cfg = 0;
+    char txt[64];
+    if (snprintf(path, sizeof(path), "%s/%s/bConfigurationValue", sysfs_dir, busid) <
+            (int)sizeof(path) &&
+        read_trimmed(path, txt, sizeof(txt))) {
+        char *end = NULL;
+        long v = strtol(txt, &end, 10);
+        if (end != txt && *end == '\0' && v >= 1 && v <= 255) {
+            have_want_cfg = true;
+            want_cfg = (uint8_t)v;
+        }
+    }
+
+    size_t first_off = 0, first_len = 0;
+    size_t match_off = 0, match_len = 0;
+    size_t off = 18u;
+    while (off < n) {
+        if (off + 9u > n) goto fail;
+        if (raw[off] < 9u || raw[off + 1u] != YUSB_DT_CONFIG) goto fail;
+        uint16_t wtot = (uint16_t)(raw[off + 2u] | ((uint16_t)raw[off + 3u] << 8));
+        if (wtot < 9u || off + (size_t)wtot > n) goto fail;
+        if (!first_len) {
+            first_off = off;
+            first_len = wtot;
+        }
+        if (have_want_cfg && !match_len && raw[off + 5u] == want_cfg) {
+            match_off = off;
+            match_len = wtot;
+        }
+        off += wtot;
+    }
+
+    size_t chosen_off = match_len ? match_off : first_off;
+    size_t chosen_len = match_len ? match_len : first_len;
+    if (!chosen_len || chosen_len > HMUX_MAX_CONFIG_RAW) goto fail;
+    memcpy(cfg_buf, raw + chosen_off, chosen_len);
+    if (yusb_parse_config(cfg_buf, chosen_len, &out->cfg, NULL, 0) != YUSB_OK) goto fail;
+
+    if (snprintf(path, sizeof(path), "%s/%s/speed", sysfs_dir, busid) >= (int)sizeof(path) ||
+        !read_trimmed(path, txt, sizeof(txt)))
+        goto fail;
+    yusb_speed_t spd = parse_sysfs_speed(txt);
+    if (spd == YUSB_SPEED_UNKNOWN) goto fail;
+
+    snprintf(out->info.busid, sizeof(out->info.busid), "%s", busid);
+    out->info.speed = (uint32_t)spd;
+    out->info.vendor = out->dev_desc.vendor;
+    out->info.product = out->dev_desc.product;
+    out->info.bcd_device = out->dev_desc.bcd_device;
+    out->info.device_class = out->dev_desc.cls;
+    out->info.device_subclass = out->dev_desc.subclass;
+    out->info.device_protocol = out->dev_desc.protocol;
+    out->info.num_configurations = out->dev_desc.num_configurations;
+    out->info.configuration_value = out->cfg.value;
+    out->info.num_interfaces = out->cfg.num_interfaces;
+    out->cfg_raw = cfg_buf;
+    out->cfg_len = chosen_len;
+    free(raw);
+    return true;
+
+fail:
+    memset(out, 0, sizeof(*out));
+    free(raw);
+    return false;
 }
 
 static int cmp_busid(const void *a, const void *b)
@@ -501,4 +644,126 @@ int hmux_route_setup(const hmux_composite_t *m, const yusb_setup_t *in, yusb_set
         return (int)m->ep_map[dir][v_num].child;
     }
     return -1;
+}
+
+static bool child_in_is_fs_bulk(const hmux_child_in_t *ch)
+{
+    if (yusb_presented_speed_for(ch->info.speed, false) == YUSB_SPEED_HIGH)
+        return false;
+    for (unsigned i = 0; i < ch->cfg.num_endpoints; ++i) {
+        if (yusb_ep_type(&ch->cfg.endpoints[i]) == YUSB_XFER_BULK)
+            return true;
+    }
+    return false;
+}
+
+typedef struct {
+    hmux_child_in_t trial[HMUX_MAX_CHILDREN];
+    hmux_composite_t probe;
+} shard_scratch_t;
+
+void hmux_plan_shards(const hmux_child_in_t *children, const bool *ready,
+                      const int8_t *pinned_lane, size_t count,
+                      unsigned max_lanes, hmux_shard_plan_t *plan)
+{
+    if (!plan) return;
+    memset(plan, 0, sizeof(*plan));
+    for (size_t i = 0; i < HMUX_MAX_DISCOVERED; ++i) plan->lane[i] = HMUX_LANE_UNASSIGNED;
+    if (!children || !ready || count == 0) return;
+    if (count > HMUX_MAX_DISCOVERED) count = HMUX_MAX_DISCOVERED;
+    if (max_lanes < 1u) max_lanes = 1u;
+    if (max_lanes > HMUX_MAX_SHARDS) max_lanes = HMUX_MAX_SHARDS;
+
+    shard_scratch_t *sc = calloc(1, sizeof(*sc));
+    if (!sc) return;
+
+    size_t lane_idx[HMUX_MAX_SHARDS][HMUX_MAX_CHILDREN];
+    memset(lane_idx, 0, sizeof(lane_idx));
+
+    /* Pass 0: active-owner affinity — keep leaves pinned to their active lane. */
+    for (size_t i = 0; i < count; ++i) {
+        if (!ready[i] || !pinned_lane || pinned_lane[i] < 0) continue;
+        unsigned target_lane = (unsigned)pinned_lane[i];
+        if (target_lane >= max_lanes) continue;
+        if (yusb_presented_speed_for(children[i].info.speed, false) == YUSB_SPEED_UNKNOWN)
+            continue;
+        size_t cur_n = plan->lane_count[target_lane];
+        if (cur_n >= HMUX_MAX_CHILDREN) continue;
+        for (size_t k = 0; k < cur_n; ++k)
+            sc->trial[k] = children[lane_idx[target_lane][k]];
+        sc->trial[cur_n] = children[i];
+        char why[160] = {0};
+        if (hmux_build(sc->trial, cur_n + 1u, &sc->probe, why, sizeof(why)) == YUSB_OK) {
+            lane_idx[target_lane][cur_n] = i;
+            plan->lane_count[target_lane] = (uint8_t)(cur_n + 1u);
+            plan->lane[i] = (int8_t)target_lane;
+        }
+    }
+
+    /* Probe order: if any ready child is High-Speed, probe non-FS-bulk before
+     * FS-bulk so HS children pack into Lane 0 while FS-bulk spills cleanly. */
+    bool any_hs = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (ready[i] &&
+            yusb_presented_speed_for(children[i].info.speed, false) == YUSB_SPEED_HIGH) {
+            any_hs = true;
+            break;
+        }
+    }
+    size_t order[HMUX_MAX_DISCOVERED];
+    size_t norder = 0;
+    if (!any_hs) {
+        for (size_t i = 0; i < count; ++i)
+            if (ready[i] && plan->lane[i] == HMUX_LANE_UNASSIGNED) order[norder++] = i;
+    } else {
+        for (size_t i = 0; i < count; ++i)
+            if (ready[i] && plan->lane[i] == HMUX_LANE_UNASSIGNED &&
+                !child_in_is_fs_bulk(&children[i]))
+                order[norder++] = i;
+        for (size_t i = 0; i < count; ++i)
+            if (ready[i] && plan->lane[i] == HMUX_LANE_UNASSIGNED &&
+                child_in_is_fs_bulk(&children[i]))
+                order[norder++] = i;
+    }
+
+    /* Pass 1: First-Fit bin-packing validated against hmux_build(). */
+    for (size_t oi = 0; oi < norder; ++oi) {
+        size_t idx = order[oi];
+        if (yusb_presented_speed_for(children[idx].info.speed, false) == YUSB_SPEED_UNKNOWN) {
+            snprintf(plan->why[idx], sizeof(plan->why[idx]), "unsupported speed %u",
+                     (unsigned)children[idx].info.speed);
+            continue;
+        }
+        for (unsigned lane = 0; lane < max_lanes; ++lane) {
+            size_t cur_n = plan->lane_count[lane];
+            if (cur_n >= HMUX_MAX_CHILDREN) {
+                if (!plan->why[idx][0])
+                    snprintf(plan->why[idx], sizeof(plan->why[idx]),
+                             "exceeds max %u hub devices", HMUX_MAX_CHILDREN);
+                continue;
+            }
+            for (size_t k = 0; k < cur_n; ++k)
+                sc->trial[k] = children[lane_idx[lane][k]];
+            sc->trial[cur_n] = children[idx];
+            char why[160] = {0};
+            if (hmux_build(sc->trial, cur_n + 1u, &sc->probe, why, sizeof(why)) == YUSB_OK) {
+                lane_idx[lane][cur_n] = idx;
+                plan->lane_count[lane] = (uint8_t)(cur_n + 1u);
+                plan->lane[idx] = (int8_t)lane;
+                break;
+            }
+            if (cur_n == 0) {
+                snprintf(plan->why[idx], sizeof(plan->why[idx]), "%s", why);
+                break;
+            }
+            if (!plan->why[idx][0])
+                snprintf(plan->why[idx], sizeof(plan->why[idx]), "%s", why);
+        }
+    }
+
+    plan->lanes_used = 0;
+    for (unsigned lane = 0; lane < max_lanes; ++lane) {
+        if (plan->lane_count[lane] > 0) plan->lanes_used = (uint8_t)(lane + 1u);
+    }
+    free(sc);
 }

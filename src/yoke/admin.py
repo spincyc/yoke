@@ -44,7 +44,9 @@ from yoke import __version__, admin_auth, admin_ui, discover, pake, statefile
 from yoke import config as config_mod
 from yoke import rename as rename_mod
 from yoke.core.types import NODE_ID_RE
+from yoke.drivers.base import DriverError
 from yoke.drivers.factory import build_driver
+from yoke.drivers.usbip import MAX_SHARDS, expand_lane_busids
 from yoke.net.notify import SystemdNotifier
 from yoke.net.runner import commission_state
 from yoke.update import (
@@ -91,7 +93,8 @@ render_admin_status_html = admin_ui.render_admin_status_html
 
 _NONCE_RE = re.compile(r"[0-9a-fA-F]{16,64}\Z")
 _HOSTNAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
-_BUSID_RE = re.compile(r"[0-9]+-[0-9]+(?:\.[0-9]+)*\Z")
+_BUSID_RE = re.compile(r"[0-9]+-[0-9]+(?:\.[0-9]+)*(?:#[0-7])?\Z")
+_PHYSICAL_BUSID_RE = re.compile(r"[0-9]+-[0-9]+(?:\.[0-9]+)*\Z")
 _MODE_VALUES = frozenset({"auto", "rauc", "updater"})
 _SIGNED_POLICY_VALUES = frozenset({"auto", "open", "session", "psk"})
 _CONFIG_FIELDS = frozenset(
@@ -703,7 +706,7 @@ class _AdminBackend:
         devices: list[dict[str, str]] = []
         for entry in sorted(root.iterdir(), key=lambda p: p.name):
             name = entry.name
-            if not _BUSID_RE.fullmatch(name) or not entry.is_dir():
+            if not _PHYSICAL_BUSID_RE.fullmatch(name) or not entry.is_dir():
                 continue
             dev_class = _read_optional_text(entry / "bDeviceClass") or ""
             if dev_class.lower() == "09":
@@ -734,12 +737,16 @@ class _AdminBackend:
             valid_names = [
                 entry.name
                 for entry in entries
-                if _BUSID_RE.fullmatch(entry.name) and entry.is_dir()
+                if _PHYSICAL_BUSID_RE.fullmatch(entry.name) and entry.is_dir()
             ]
             top_hubs: list[str] = []
             for entry in entries:
                 name = entry.name
-                if "." in name or not _BUSID_RE.fullmatch(name) or not entry.is_dir():
+                if (
+                    "." in name
+                    or not _PHYSICAL_BUSID_RE.fullmatch(name)
+                    or not entry.is_dir()
+                ):
                     continue
                 dev_class = (_read_optional_text(entry / "bDeviceClass") or "").lower()
                 if dev_class == "09":
@@ -798,12 +805,17 @@ class _AdminBackend:
         configured_busids: list[str] | None = None
         if agent_cfg is not None:
             raw_busids = agent_cfg.driver.get("busids")
+            raw_lanes = agent_cfg.driver.get("lanes")
             if isinstance(raw_busids, list):
                 cleaned = [
                     b.strip() for b in raw_busids if isinstance(b, str) and b.strip()
                 ]
                 if cleaned:
-                    configured_busids = cleaned
+                    lanes_val = raw_lanes if type(raw_lanes) is int else None
+                    try:
+                        configured_busids = expand_lane_busids(cleaned, lanes_val)
+                    except DriverError:
+                        configured_busids = cleaned
         return build_device_usb_topology(
             sysfs_dir=self.cfg.usb_sysfs_root,
             tlsd_status_path=self.cfg.tlsd_status_path,
@@ -826,6 +838,8 @@ class _AdminBackend:
         name: str | None,
         psk_hex: str,
         busids: list[str] | None = None,
+        lanes: int | None = None,
+        lane: int | None = None,
         host: str = "auto",
         interface: str = "0.0.0.0",
         udc: str = "fcc00000.usb",
@@ -863,6 +877,10 @@ class _AdminBackend:
 
         resolved_busids: list[str] = []
         if role == "device":
+            if lanes is not None and (
+                type(lanes) is not int or not 1 <= lanes <= MAX_SHARDS
+            ):
+                raise AdminError(f"lanes must be an integer 1..{MAX_SHARDS}: {lanes!r}")
             raw_busids = busids or ["auto"]
             if raw_busids == ["auto"]:
                 resolved_busids = self._detect_auto_usb_busids()
@@ -872,6 +890,11 @@ class _AdminBackend:
                         raise AdminError(f"invalid USB busid: {bid!r}")
                     if bid not in resolved_busids:
                         resolved_busids.append(bid)
+            if lanes is not None and lanes > 1:
+                try:
+                    expand_lane_busids(resolved_busids, lanes)
+                except DriverError as exc:
+                    raise AdminError(str(exc)) from exc
             if host != "auto":
                 try:
                     ipaddress.IPv4Address(host)
@@ -879,6 +902,8 @@ class _AdminBackend:
                     raise AdminError(
                         f"device driver host must be 'auto' or IPv4: {host!r}"
                     ) from exc
+        elif lane is not None and (type(lane) is not int or not 0 <= lane < 64):
+            raise AdminError(f"lane must be an integer 0..63: {lane!r}")
 
         psk_path = self.cfg.psk_file or config_mod.DEFAULT_PSK_PATH
         admin_auth._atomic_write_text(psk_path, f"{cleaned_psk}\n", mode=0o600)
@@ -896,6 +921,7 @@ class _AdminBackend:
 
         if role == "device":
             bus_list = ", ".join(_toml_quote(b) for b in resolved_busids)
+            lanes_line = f"lanes = {lanes}\n" if lanes is not None and lanes > 1 else ""
             toml_text = (
                 f"node_id = {_toml_quote(node_id)}\n"
                 'role = "producer"\n'
@@ -909,10 +935,12 @@ class _AdminBackend:
                 f"host = {_toml_quote(host)}\n"
                 f"port = {int(port)}\n"
                 f"busids = [{bus_list}]\n"
+                f"{lanes_line}"
                 'bindings = "external"\n'
                 'admission = "nftables"\n'
             )
         else:
+            lane_line = f"lane = {lane}\n" if lane is not None else ""
             toml_text = (
                 f"node_id = {_toml_quote(node_id)}\n"
                 'role = "consumer"\n'
@@ -924,6 +952,7 @@ class _AdminBackend:
                 "[driver]\n"
                 'type = "usb-gadget"\n'
                 f"udc = {_toml_quote(udc)}\n"
+                f"{lane_line}"
             )
 
         # Validate generated agent.toml + driver contract before replacing config_path
@@ -941,7 +970,7 @@ class _AdminBackend:
                 svc = self.make_service_controller()
                 svc.start()
 
-        return {
+        out: dict[str, Any] = {
             "status": "provisioned",
             "role": role,
             "node_id": node_id,
@@ -951,6 +980,11 @@ class _AdminBackend:
             "busids": resolved_busids if role == "device" else None,
             "commissioned": commission_msg,
         }
+        if role == "device" and lanes is not None and lanes > 1:
+            out["lanes"] = lanes
+        if role == "computer" and lane is not None:
+            out["lane"] = lane
+        return out
 
     def _endpoint_summary(self) -> dict[str, Any] | None:
         if not self.cfg.config_path.exists():
@@ -2353,6 +2387,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
         busids = params.get("busids")
         if busids is not None and not isinstance(busids, list):
             raise _HttpRejectError(400, "busids must be a list of strings")
+        lanes = params.get("lanes")
+        lane = params.get("lane")
         host = str(params.get("host", "auto"))
         interface = str(params.get("interface", "0.0.0.0"))
         new_hostname = params.get("hostname")
@@ -2368,6 +2404,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 name=name if isinstance(name, str) else None,
                 psk_hex=fresh_psk_hex,
                 busids=busids,
+                lanes=lanes,
+                lane=lane,
                 host=host,
                 interface=interface,
                 passphrase=passphrase,
@@ -2415,6 +2453,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
         busids = params.get("busids")
         if busids is not None and not isinstance(busids, list):
             raise _HttpRejectError(400, "busids must be a list of strings")
+        lanes = params.get("lanes")
+        lane = params.get("lane")
         host = str(params.get("host", "auto"))
         interface = str(params.get("interface", "0.0.0.0"))
         new_hostname = params.get("hostname")
@@ -2434,6 +2474,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 name=name if isinstance(name, str) else None,
                 psk_hex=psk_hex,
                 busids=busids,
+                lanes=lanes,
+                lane=lane,
                 host=host,
                 interface=interface,
                 passphrase=passphrase,
@@ -2469,6 +2511,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
         busids = body.get("busids")
         if busids is not None and not isinstance(busids, list):
             raise _HttpRejectError(400, "busids must be a list of strings")
+        lanes = body.get("lanes")
+        lane = body.get("lane")
         host = str(body.get("host", "auto"))
         interface = str(body.get("interface", "0.0.0.0"))
         new_hostname = body.get("hostname")
@@ -2483,6 +2527,8 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 node_id=node_id,
                 name=name if isinstance(name, str) else None,
                 busids=busids,
+                lanes=lanes,
+                lane=lane,
                 host=host,
                 interface=interface,
                 auth_verifier=verifier,
@@ -3338,6 +3384,8 @@ def http_join_box_spake2(
     node_id: str,
     name: str | None = None,
     busids: list[str] | None = None,
+    lanes: int | None = None,
+    lane: int | None = None,
     host: str = "auto",
     interface: str = "0.0.0.0",
     auth_verifier: dict[str, Any] | None = None,
@@ -3361,6 +3409,10 @@ def http_join_box_spake2(
         payload["name"] = name
     if busids is not None:
         payload["busids"] = busids
+    if lanes is not None:
+        payload["lanes"] = lanes
+    if lane is not None:
+        payload["lane"] = lane
     if auth_verifier is not None:
         payload["auth_verifier"] = auth_verifier
     if passphrase is not None:

@@ -51,19 +51,35 @@ CONFIGURED = frozenset({"configured", "suspended"})
 
 
 def target_from_media(
-    media: Body, busid: str | None, source: str | None = None
+    media: Body,
+    busid: str | None,
+    source: str | None = None,
+    *,
+    lane: int | None = None,
 ) -> Target:
-    """Select one device from a producer's advertised USB/IP exports."""
+    """Select one device or shard lane from a producer's advertised USB/IP exports."""
     busids = media.get("busids")
     if not isinstance(busids, list) or not busids or len(busids) > 64:
         raise DriverError(f"usb-gadget media: bad busids: {busids!r}")
+    if busid is not None and lane is not None:
+        raise DriverError("usb-gadget: busid and lane are mutually exclusive")
     if busid is None:
-        if len(busids) != 1:
-            raise DriverError(
-                f"producer advertises {len(busids)} devices; a gadget presents one. "
-                "Set driver.busid"
-            )
-        busid = busids[0]
+        if lane is not None:
+            if type(lane) is not int or lane < 0:
+                raise DriverError(f"usb-gadget: bad lane: {lane!r}")
+            if lane >= len(busids):
+                raise DriverError(
+                    f"producer advertises {len(busids)} lane(s)/device(s); "
+                    f"driver.lane={lane} is out of range"
+                )
+            busid = busids[lane]
+        else:
+            if len(busids) != 1:
+                raise DriverError(
+                    f"producer advertises {len(busids)} devices; "
+                    "a gadget presents one. Set driver.busid or driver.lane"
+                )
+            busid = busids[0]
     if busid not in busids:
         raise DriverError(f"producer does not advertise busid {busid!r}")
     try:
@@ -81,6 +97,7 @@ class UsbGadgetDriver:
         udc: str,
         socket_path: str = DEFAULT_SOCKET,
         busid: str | None = None,
+        lane: int | None = None,
         source: str | None = None,
         ack_timeout: float = 10.0,
         stale_after: float = 5.0,
@@ -90,17 +107,22 @@ class UsbGadgetDriver:
     ) -> None:
         if not _UDC_NAME.fullmatch(udc):
             raise DriverError(f"bad UDC name: {udc!r}")
+        if busid is not None and lane is not None:
+            raise DriverError("usb-gadget: busid and lane are mutually exclusive")
         if busid is not None:
             try:
                 validate_busid(busid)
             except ControlError as exc:
                 raise DriverError(str(exc)) from exc
+        if lane is not None and (type(lane) is not int or not 0 <= lane < 64):
+            raise DriverError(f"bad lane: {lane!r}")
         try:
             self._source = validate_source(source)
         except ControlError as exc:
             raise DriverError(str(exc)) from exc
         self._udc = udc
         self._busid = busid
+        self._lane = lane
         self._timeout = positive_timeout(ack_timeout, "usb-gadget ack timeout")
         self._stale_after = positive_timeout(stale_after, "usb-gadget stale bound")
         self._client = client or ControlClient(socket_path, timeout=self._timeout)
@@ -139,7 +161,7 @@ class UsbGadgetDriver:
         the computer re-enumerate, so repeated attaches (including after an
         agent restart) only confirm the worker's evidence.
         """
-        target = target_from_media(media, self._busid, self._source)
+        target = target_from_media(media, self._busid, self._source, lane=self._lane)
         self._routed = True
         self._wanted = target
         current = self._status()
@@ -335,7 +357,16 @@ def build_usb_gadget_driver(cfg: AgentConfig) -> UsbGadgetDriver:
     if cfg.node.role is not Role.CONSUMER or cfg.node.kind is not Kind.USB:
         raise ConfigError("driver.type: usb-gadget requires a usb consumer")
     table = cfg.driver
-    known = {"type", "udc", "socket", "busid", "source", "ack_timeout", "stale_after"}
+    known = {
+        "type",
+        "udc",
+        "socket",
+        "busid",
+        "lane",
+        "source",
+        "ack_timeout",
+        "stale_after",
+    }
     unknown = sorted(set(table) - known)
     if unknown:
         raise ConfigError(f"driver.{unknown[0]}: unknown usb-gadget key")
@@ -351,6 +382,12 @@ def build_usb_gadget_driver(cfg: AgentConfig) -> UsbGadgetDriver:
             validate_busid(busid)
         except ControlError as exc:
             raise ConfigError(f"driver.busid: {exc}") from exc
+    lane = table.get("lane")
+    if lane is not None:
+        if type(lane) is not int or not 0 <= lane < 64:
+            raise ConfigError("driver.lane: expected an integer 0..63")
+        if busid is not None:
+            raise ConfigError("driver.lane and driver.busid are mutually exclusive")
     # Producer admission accepts the address this consumer announces from.
     source = table.get("source")
     if source is None and cfg.interface != "0.0.0.0":
@@ -363,6 +400,7 @@ def build_usb_gadget_driver(cfg: AgentConfig) -> UsbGadgetDriver:
         udc=udc,
         socket_path=socket_path,
         busid=busid if isinstance(busid, str) else None,
+        lane=lane if type(lane) is int else None,
         source=source,
         ack_timeout=_number(table, "ack_timeout", 10.0),
         stale_after=_number(table, "stale_after", 5.0),

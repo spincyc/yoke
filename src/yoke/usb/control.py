@@ -41,7 +41,7 @@ STATES = frozenset(
     }
 )
 
-_BUSID = re.compile(r"[0-9]+-[0-9]+(?:\.[0-9]+)*\Z")
+_BUSID = re.compile(r"[0-9]+-[0-9]+(?:\.[0-9]+)*(?:#[0-7])?\Z")
 _HOST = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?\Z")
 _NAME = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
 

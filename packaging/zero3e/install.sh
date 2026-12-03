@@ -9,7 +9,7 @@
 # is never overwritten.
 #
 #   install.sh device --node-id ID --host IPV4|auto --busid BUSID [--busid ...]
-#              [--port 3240] [--with-admin] [--root DIR]
+#              [--lanes N] [--port 3240] [--with-admin] [--root DIR]
 #   install.sh computer [--native-worker PATH] [--with-admin] [--root DIR]
 #   install.sh vhci-lab [--with-admin] [--root DIR]
 #
@@ -50,10 +50,11 @@ node_id=""
 host=""
 port=3240
 busids=""
+lanes=""
 with_admin=0
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--root | --node-id | --host | --port | --busid | --native-worker)
+	--root | --node-id | --host | --port | --busid | --lanes | --native-worker)
 		[ $# -ge 2 ] || fail "$1 needs a value"
 		case "$1" in
 		--root) root=$2 ;;
@@ -62,6 +63,7 @@ while [ $# -gt 0 ]; do
 		--host) host=$2 ;;
 		--port) port=$2 ;;
 		--busid) busids="$busids $2" ;;
+		--lanes) lanes=$2 ;;
 		esac
 		shift 2
 		;;
@@ -93,12 +95,20 @@ if [ "$role" = device ]; then
 			fail "--host must be 'auto' or this box's IPv4 address on the control VLAN"
 	fi
 	[ -n "$busids" ] || fail "at least one --busid is required (see usbip list -l)"
+	if [ -n "$lanes" ]; then
+		matches "$lanes" '^[1-8]$' || fail "--lanes must be 1 through 8"
+	fi
 	for busid in $busids; do
-		matches "$busid" '^[0-9]+-[0-9]+(\.[0-9]+)*$' && [ ${#busid} -le 31 ] ||
+		matches "$busid" '^[0-9]+-[0-9]+(\.[0-9]+)*(#[0-7])?$' && [ ${#busid} -le 31 ] ||
 			fail "invalid --busid: $busid"
+		if [ -n "$lanes" ] && [ "$lanes" -gt 1 ]; then
+			case "$busid" in
+			*#*) fail "--lanes cannot be combined with explicit shard --busid $busid" ;;
+			esac
+		fi
 	done
-elif [ -n "$node_id$host$busids" ]; then
-	fail "--node-id, --host and --busid apply to the device role only"
+elif [ -n "$node_id$host$busids$lanes" ]; then
+	fail "--node-id, --host, --busid and --lanes apply to the device role only"
 fi
 if [ -n "$native_worker" ]; then
 	[ "$role" = computer ] || fail "--native-worker applies to the computer role only"
@@ -141,10 +151,18 @@ device)
 	put "$here/device/modules-load.d/yoke-usbip-host.conf" \
 		/etc/modules-load.d/yoke-usbip-host.conf 0644
 	rules=""
+	seen_phys=" "
 	list=""
 	for busid in $busids; do
-		rules="${rules}ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", KERNEL==\"$busid|$busid.*\", ATTR{bDeviceClass}!=\"09\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"yoke-usbip-bind@%k.service\"
+		phys="${busid%%#*}"
+		case "$seen_phys" in
+		*" $phys "*) ;;
+		*)
+			seen_phys="${seen_phys}${phys} "
+			rules="${rules}ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", KERNEL==\"$phys|$phys.*\", ATTR{bDeviceClass}!=\"09\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"yoke-usbip-bind@%k.service\"
 "
+			;;
+		esac
 		list="${list:+$list, }\"$busid\""
 	done
 	install -d -m 0755 "$root/etc/udev/rules.d"
@@ -160,6 +178,9 @@ device)
 		sed -e "s/@NODE_ID@/$node_id/g" -e "s/@HOST@/$host/g" \
 			-e "s/@PORT@/$port/g" -e "s/@BUSIDS@/$list/g" \
 			"$here/device/agent.toml.in" >"$config.tmp"
+		if [ -n "$lanes" ] && [ "$lanes" -gt 1 ]; then
+			printf 'lanes = %s\n' "$lanes" >>"$config.tmp"
+		fi
 		chmod 0640 "$config.tmp"
 		[ -n "$root" ] || chgrp yoke "$config.tmp"
 		mv -f "$config.tmp" "$config"

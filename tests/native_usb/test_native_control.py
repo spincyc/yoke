@@ -239,6 +239,9 @@ PORTS = [
 BUSIDS = [
     b'"1-1"', b'"1-1.2.3"', b'"01-001"', b'"1-"', b'"-1"', b'"1-1."', b'"1--1"',
     b'"1-1..2"', b'"1-' + b"1" * 29 + b'"', b'"1-' + b"1" * 30 + b'"',
+    b'"1-1#0"', b'"1-1#7"', b'"1-1.2.3#4"', b'"1-' + b"1" * 27 + b'#0"',
+    b'"1-' + b"1" * 28 + b'#0"', b'"1-1#8"', b'"1-1#9"', b'"1-1#"',
+    b'"1-1#00"', b'"1-1#01"', b'"1-1#a"', b'"1-1#0#1"', b'"1-1.#0"',
     b'"\xd9\xa1-\xd9\xa1"', b"5", b"null", b'"1-1\\u0000"', b'"1-1 "',
 ]  # fmt: skip
 SOURCES_V4 = [
@@ -450,7 +453,14 @@ def random_target(rng: random.Random) -> Value:
     items: list[tuple[str, Value]] = [
         ("host", pick(rng, GOOD_HOSTS, BAD_VALUES)),
         ("port", pick(rng, [1, 3240, 65535], [0, 65536, *BAD_VALUES])),
-        ("busid", pick(rng, ["1-1", "3-1.4.2", "10-20"], ["1-", "1.1", *BAD_VALUES])),
+        (
+            "busid",
+            pick(
+                rng,
+                ["1-1", "3-1.4.2", "10-20", "1-1#0", "1-1.2#7"],
+                ["1-", "1.1", "1-1#8", "1-1#", "1-1#01", *BAD_VALUES],
+            ),
+        ),
         ("source", pick(rng, [None, "10.0.0.1", "192.168.1.200"], BAD_VALUES)),
     ]
     return Pairs(shuffle_keys(items, rng))
@@ -632,11 +642,30 @@ def test_validators(cli: Runner) -> None:
         cases.append(("host", ipv4_text(rng)))
         cases.append(("ipv4", ipv4_text(rng)))
         cases.append(("ipv4", corrupt(ipv4_text(rng), rng)))
-        busid = "".join(rng.choice("0123456789-.") for _ in range(rng.randint(0, 35)))
+        busid = "".join(rng.choice("0123456789-.#") for _ in range(rng.randint(0, 35)))
         cases.append(("busid", busid))
         cases.append(("busid", f"{rng.randrange(99)}-{rng.randrange(99)}.1" * 2))
     cases += [
-        ("busid", b) for b in ("1-1", "1-" + "1" * 29, "1-" + "1" * 30, "\u0661-\u0661")
+        ("busid", b)
+        for b in (
+            "1-1",
+            "1-" + "1" * 29,
+            "1-" + "1" * 30,
+            "1-1#0",
+            "1-1#7",
+            "1-1.2.3#4",
+            "1-" + "1" * 27 + "#7",
+            "1-" + "1" * 28 + "#0",
+            "1-1#8",
+            "1-1#9",
+            "1-1#",
+            "1-1#00",
+            "1-1#01",
+            "1-1#a",
+            "1-1#0#1",
+            "1-1.#0",
+            "\u0661-\u0661",
+        )
     ]
     cases += [("ipv4", s) for s in ("", "1.2.3.4/8", "1.2.3.4\n", "\u0661.2.3.4")]
     lines = [f"{k} {hx(t.encode('utf-8', 'surrogatepass'))}" for k, t in cases]

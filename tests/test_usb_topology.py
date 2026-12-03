@@ -7,7 +7,12 @@ import os
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from yoke.admin import AdminConfig, _AdminBackend
+from yoke.admin_ui import render_admin_status_html
 from yoke.cli import render_status_table
+from yoke.config import AgentConfig, ConfigError
 from yoke.control import render_inspect_text
 from yoke.core.node import Node
 from yoke.core.types import (
@@ -21,12 +26,14 @@ from yoke.core.types import (
     SendFrame,
     UsbResourceSummary,
 )
-from yoke.drivers.gadget import UsbGadgetDriver
+from yoke.drivers.base import DriverError
+from yoke.drivers.factory import build_driver
+from yoke.drivers.gadget import UsbGadgetDriver, target_from_media
 from yoke.drivers.shellcmd import CommandResult
-from yoke.drivers.usbip import UsbipBindDriver
+from yoke.drivers.usbip import UsbipBindDriver, expand_lane_busids, split_sharded_busid
 from yoke.snoop import NodeView
-from yoke.usb import ch9
-from yoke.usb.control import Route, Target, WorkerStatus
+from yoke.usb import ch9, client, usbip
+from yoke.usb.control import ControlError, Route, Target, WorkerStatus, validate_busid
 from yoke.usb.descriptors import (
     AltSetting,
     Configuration,
@@ -611,3 +618,425 @@ def test_cli_status_and_inspect_render_usb_summary() -> None:
         classify_usb_error("config descriptor exceeds 4096 B EP0 limit")
         == "config_too_large"
     )
+    assert classify_usb_error("lane '1-1#1' is empty (awaiting devices)") is None
+
+
+def test_sharded_busid_validation_expansion_and_driver_contracts(
+    tmp_path: Path,
+) -> None:
+    assert validate_busid("1-1#0") == "1-1#0"
+    assert validate_busid("1-1.2#7") == "1-1.2#7"
+    assert split_sharded_busid("1-1#1") == ("1-1", 1)
+    assert split_sharded_busid("1-1") == ("1-1", None)
+    assert expand_lane_busids(["1-1"], 2) == ["1-1#0", "1-1#1"]
+    assert expand_lane_busids(["1-1"], 1) == ["1-1"]
+
+    for bad in ("1-1#8", "1-1#", "1-1#01", "1-1#a", "1-1#0#1", "1-1.#0"):
+        with pytest.raises(ControlError):
+            validate_busid(bad)
+
+    with pytest.raises(DriverError, match="cannot mix bare and sharded"):
+        UsbipBindDriver(
+            runner=Any,  # type: ignore[arg-type]
+            host="192.0.2.10",
+            busids=["1-1", "1-1#0"],
+        )
+
+    with pytest.raises(DriverError, match="cannot combine"):
+        expand_lane_busids(["1-1#0"], 2)
+
+    prod_cfg = AgentConfig(
+        node=NodeConfig("room-living", Role.PRODUCER, Kind.USB, "Living Room"),
+        state_file=tmp_path / "prod.state",
+        psk=b"a" * 64,
+        driver={
+            "type": "usbip",
+            "host": "192.0.2.10",
+            "port": 3240,
+            "busids": ["1-1"],
+            "lanes": 2,
+        },
+    )
+    prod_drv = build_driver(prod_cfg)
+    assert isinstance(prod_drv, UsbipBindDriver)
+    assert prod_drv.describe() == {
+        "host": "192.0.2.10",
+        "port": 3240,
+        "busids": ["1-1#0", "1-1#1"],
+    }
+
+    with pytest.raises(ConfigError, match=r"driver\.lanes"):
+        build_driver(
+            AgentConfig(
+                node=prod_cfg.node,
+                state_file=tmp_path / "bad.state",
+                psk=b"a" * 64,
+                driver={
+                    "type": "usbip",
+                    "host": "192.0.2.10",
+                    "port": 3240,
+                    "busids": ["1-1"],
+                    "lanes": 9,
+                },
+            )
+        )
+
+    media = {"host": "192.0.2.10", "port": 3240, "busids": ["1-1#0", "1-1#1"]}
+    assert target_from_media(media, None, lane=0).busid == "1-1#0"
+    assert target_from_media(media, None, lane=1).busid == "1-1#1"
+    # Backwards-compatible: lane=0 also works against unsharded 1-lane room
+    assert (
+        target_from_media(
+            {"host": "192.0.2.10", "port": 3240, "busids": ["3-1"]}, None, lane=0
+        ).busid
+        == "3-1"
+    )
+    with pytest.raises(DriverError, match="out of range"):
+        target_from_media(media, None, lane=2)
+    with pytest.raises(DriverError, match=r"driver\.lane"):
+        target_from_media(media, None)
+
+    cons_cfg = AgentConfig(
+        node=NodeConfig("pc-lane1", Role.CONSUMER, Kind.USB, "PC Lane 1"),
+        state_file=tmp_path / "cons.state",
+        psk=b"a" * 64,
+        driver={"type": "usb-gadget", "udc": "fcc00000.usb", "lane": 1},
+    )
+    cons_drv = build_driver(cons_cfg)
+    assert isinstance(cons_drv, UsbGadgetDriver)
+
+    with pytest.raises(ConfigError, match="mutually exclusive"):
+        build_driver(
+            AgentConfig(
+                node=cons_cfg.node,
+                state_file=tmp_path / "cons2.state",
+                psk=b"a" * 64,
+                driver={
+                    "type": "usb-gadget",
+                    "udc": "fcc00000.usb",
+                    "lane": 1,
+                    "busid": "1-1#1",
+                },
+            )
+        )
+
+
+def test_sharded_device_topology_projection_and_tlsd_merge(tmp_path: Path) -> None:
+    sysfs = tmp_path / "usb"
+    _mk_usb_sysfs_dev(
+        sysfs,
+        "1-1",
+        dev_class="09",
+        driver="hub",
+        usbip_status=None,
+        product_name="Room Hub",
+    )
+    # 5 bound devices totaling 12 IN EPs: fits cleanly across 2 lanes (14 IN cap),
+    # whereas 6th heavy device (3 IN) overflows 2 lanes into lane 2 -> omitted!
+    _mk_usb_sysfs_dev(
+        sysfs,
+        "1-1.1",
+        product_name="Keyboard",
+        eps=[(0x81, 0x03, 8), (0x82, 0x03, 8), (0x83, 0x03, 8)],
+    )
+    _mk_usb_sysfs_dev(
+        sysfs,
+        "1-1.2",
+        product_name="Mouse",
+        eps=[(0x81, 0x03, 8), (0x82, 0x03, 8), (0x83, 0x03, 8)],
+    )
+    _mk_usb_sysfs_dev(
+        sysfs,
+        "1-1.3",
+        product_name="Headset",
+        eps=[(0x81, 0x01, 64), (0x82, 0x01, 64), (0x01, 0x01, 64)],
+    )
+    _mk_usb_sysfs_dev(
+        sysfs,
+        "1-1.4",
+        product_name="Gamepad",
+        eps=[(0x81, 0x03, 8), (0x01, 0x03, 8)],
+    )
+    _mk_usb_sysfs_dev(
+        sysfs,
+        "1-1.5",
+        product_name="Webcam",
+        eps=[(0x81, 0x01, 512), (0x82, 0x03, 8), (0x83, 0x03, 8)],
+    )
+
+    # 1. Pure sysfs projection across 2 configured lanes: 5/16 devices, 12/14 IN
+    proj = build_device_usb_topology(
+        sysfs_dir=sysfs,
+        tlsd_status_path=tmp_path / "missing.json",
+        configured_busids=["1-1#0", "1-1#1"],
+        node_id="room-living",
+    )
+    assert proj["summary"]["devices"] == 5
+    assert proj["summary"]["devices_max"] == 16
+    assert proj["summary"]["ep_in"] == 12
+    assert proj["summary"]["ep_in_max"] == 14
+    assert proj["summary"]["omitted"] == 0
+    assert proj["summary"]["err_code"] is None
+    assert len(proj["roots"]) == 1
+    assert len(proj["roots"][0]["lanes"]) == 2
+    tree_text = "\n".join(format_usb_tree_lines(proj, ascii_only=True))
+    assert "5/16 dev" in tree_text
+    assert "12/14 IN" in tree_text
+    assert "2 lanes" in tree_text
+    assert "L0]" in tree_text and "L1]" in tree_text
+
+    # 2. Add 6th device (3 IN) + live tlsd status.json (Lane 0 active, Lane 1 standby,
+    #    and 1-1.6 spilling to lane 2 -> omitted with ep_in_full!
+    _mk_usb_sysfs_dev(
+        sysfs,
+        "1-1.6",
+        product_name="Extra DAC",
+        eps=[(0x81, 0x01, 64), (0x82, 0x01, 64), (0x83, 0x03, 8)],
+    )
+    tlsd_file = tmp_path / "status.json"
+    tlsd_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "roots": {
+                    "1-1#0": {
+                        "busid": "1-1#0",
+                        "root_busid": "1-1",
+                        "lane": 0,
+                        "mode": "composite",
+                        "speed": "high",
+                        "active": True,
+                        "devices": 3,
+                        "devices_max": 8,
+                        "omitted": 0,
+                        "ep_in": 7,
+                        "ep_in_max": 7,
+                        "ep_out": 1,
+                        "ep_out_max": 7,
+                        "ifaces": 5,
+                        "ifaces_max": 32,
+                        "config_bytes": 240,
+                        "config_bytes_max": 4096,
+                        "err_code": None,
+                        "error": None,
+                        "children": [
+                            {
+                                "busid": "1-1.1",
+                                "status": "included",
+                                "ifaces": 2,
+                                "ep_in": 3,
+                                "ep_out": 0,
+                            },
+                            {
+                                "busid": "1-1.2",
+                                "status": "included",
+                                "ifaces": 2,
+                                "ep_in": 3,
+                                "ep_out": 0,
+                            },
+                            {
+                                "busid": "1-1.4",
+                                "status": "included",
+                                "ifaces": 1,
+                                "ep_in": 1,
+                                "ep_out": 1,
+                            },
+                        ],
+                    }
+                },
+                "hubs": {
+                    "1-1": {
+                        "lanes_needed": 3,
+                        "children": [
+                            {
+                                "busid": "1-1.1",
+                                "lane": 0,
+                                "ifaces": 2,
+                                "ep_in": 3,
+                                "ep_out": 0,
+                            },
+                            {
+                                "busid": "1-1.2",
+                                "lane": 0,
+                                "ifaces": 2,
+                                "ep_in": 3,
+                                "ep_out": 0,
+                            },
+                            {
+                                "busid": "1-1.3",
+                                "lane": 1,
+                                "ifaces": 2,
+                                "ep_in": 2,
+                                "ep_out": 1,
+                            },
+                            {
+                                "busid": "1-1.4",
+                                "lane": 0,
+                                "ifaces": 1,
+                                "ep_in": 1,
+                                "ep_out": 1,
+                            },
+                            {
+                                "busid": "1-1.5",
+                                "lane": 1,
+                                "ifaces": 3,
+                                "ep_in": 3,
+                                "ep_out": 0,
+                            },
+                            {
+                                "busid": "1-1.6",
+                                "lane": 2,
+                                "ifaces": 3,
+                                "ep_in": 3,
+                                "ep_out": 0,
+                                "spill_err_code": "ep_in_full",
+                                "spill_reason": "composite exceeds 7 IN endpoints",
+                            },
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    merged = build_device_usb_topology(
+        sysfs_dir=sysfs,
+        tlsd_status_path=tlsd_file,
+        configured_busids=["1-1#0", "1-1#1"],
+        node_id="room-living",
+    )
+    assert merged["summary"]["devices"] == 5
+    assert merged["summary"]["devices_max"] == 16
+    assert merged["summary"]["omitted"] == 1
+    assert merged["summary"]["ep_in"] == 12
+    assert merged["summary"]["ep_in_max"] == 14
+    assert merged["summary"]["err_code"] == "ep_in_full"
+    children_by_id = {c["busid"]: c for c in merged["roots"][0]["children"]}
+    assert children_by_id["1-1.1"]["status"] == "included"
+    assert children_by_id["1-1.1"]["lane"] == 0
+    assert children_by_id["1-1.3"]["status"] == "assigned"
+    assert children_by_id["1-1.3"]["lane"] == 1
+    assert children_by_id["1-1.6"]["status"] == "omitted"
+    assert children_by_id["1-1.6"]["err_code"] == "ep_in_full"
+    assert "overflowed 2 configured lanes" in children_by_id["1-1.6"]["reason"]
+
+    # Admin SSR HTML renders lane badges cleanly
+    html = render_admin_status_html(
+        {"hostname": "yoke-room", "yoke_version": "0.1.0", "auth_mode": "site-psk"},
+        usb_topology=merged,
+    ).decode("utf-8")
+    assert "[INCLUDED L0]" in html
+    assert "[ASSIGNED L1]" in html
+    assert "2 lanes (L0:3/8 L1:2/8)" in html
+
+
+def test_standby_empty_lane_status_2_is_not_an_error(tmp_path: Path) -> None:
+    # 1. Python USB/IP client interprets OP_REP_IMPORT status 2 cleanly
+    class _StubStream:
+        def __init__(self, reply: bytes) -> None:
+            self._buf = bytearray(reply)
+
+        def settimeout(self, timeout: float | None) -> None:
+            del timeout
+
+        def sendall(self, data: bytes | bytearray | memoryview) -> None:
+            del data
+
+        def recv_into(self, buffer: bytearray | memoryview, nbytes: int = 0) -> int:
+            want = len(buffer) if nbytes == 0 else nbytes
+            chunk = self._buf[:want]
+            del self._buf[: len(chunk)]
+            buffer[: len(chunk)] = chunk
+            return len(chunk)
+
+        def shutdown(self, how: int) -> None:
+            del how
+
+        def close(self) -> None:
+            pass
+
+    empty_rep = usbip.op_header(usbip.OP_REP_IMPORT, usbip.IMPORT_STATUS_EMPTY)
+    with pytest.raises(client.ImportRejectedError, match="is empty"):
+        client.import_device(_StubStream(empty_rep), "1-1#1", timeout=1.0)
+
+    # 2. UsbGadgetDriver reports healthy PENDING with err_code=None for standby lane
+    udc_dir = tmp_path / "udc" / "fcc00000.usb"
+    udc_dir.mkdir(parents=True)
+    (udc_dir / "state").write_text("not attached\n", encoding="utf-8")
+    target = Target("192.0.2.10", 3240, "1-1#1")
+    standby_status = WorkerStatus(
+        generation=1,
+        state="connecting",
+        detail="lane '1-1#1' is empty (awaiting devices)",
+        target=target,
+        udc="fcc00000.usb",
+        updated=100.0,
+    )
+
+    class _StandbyClient:
+        def status(self) -> WorkerStatus:
+            return standby_status
+
+        def route(self, route: Route) -> WorkerStatus:
+            assert route.target == target
+            return standby_status
+
+    drv = UsbGadgetDriver(
+        udc="fcc00000.usb",
+        lane=1,
+        sysfs_udc=tmp_path / "udc",
+        client=_StandbyClient(),  # type: ignore[arg-type]
+        clock=lambda: 100.5,
+    )
+    drv.attach(
+        "room-living",
+        {"host": "192.0.2.10", "port": 3240, "busids": ["1-1#0", "1-1#1"]},
+    )
+    st = drv.poll()
+    assert st.state is NodeState.PENDING
+    assert st.usb is not None
+    assert st.usb.err_code is None
+
+
+def test_admin_provision_supports_device_lanes_and_computer_lane(
+    tmp_path: Path,
+) -> None:
+    sysfs = tmp_path / "usb"
+    _mk_usb_sysfs_dev(sysfs, "1-1", dev_class="09", driver="hub", usbip_status=None)
+    _mk_usb_sysfs_dev(sysfs, "1-1.1", eps=[(0x81, 0x03, 8)])
+    role_dir = tmp_path / "role"
+    role_dir.mkdir()
+    cfg = AdminConfig(
+        config_path=tmp_path / "agent.toml",
+        psk_file=tmp_path / "psk",
+        state_file=tmp_path / "state.json",
+        role_dir=role_dir,
+        staging_dir=tmp_path / "staging",
+        usb_sysfs_root=sysfs,
+        tlsd_status_path=tmp_path / "tlsd.json",
+    )
+    backend = _AdminBackend(cfg, clock=lambda: 1733250000.0)
+    res_dev = backend.provision_endpoint(
+        role="device",
+        node_id="room-living",
+        name="Living Room",
+        psk_hex="a" * 64,
+        busids=["1-1"],
+        lanes=2,
+        host="192.0.2.10",
+    )
+    assert res_dev["lanes"] == 2
+    assert "lanes = 2" in (tmp_path / "agent.toml").read_text(encoding="utf-8")
+    topo = backend.usb_topology()
+    assert topo["summary"]["devices_max"] == 16
+
+    res_comp = backend.provision_endpoint(
+        role="computer",
+        node_id="pc-lane1",
+        name="PC Lane 1",
+        psk_hex="a" * 64,
+        lane=1,
+    )
+    assert res_comp["lane"] == 1
+    assert "lane = 1" in (tmp_path / "agent.toml").read_text(encoding="utf-8")

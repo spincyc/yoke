@@ -20,6 +20,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,7 +30,7 @@ from conftest import HERE, USB, library_sources
 from conftest import build as build_unit
 from tests.usbsim import build as desc_build
 from tests.usbsim.classes import HidHost
-from tests.usbsim.device import DeviceModel
+from tests.usbsim.device import DeviceModel, InPipe
 from tests.usbsim.devices import (
     FullSpeedOnly,
     HidKeyboard,
@@ -148,10 +149,36 @@ class _FakeSysfs:
         if not drv.exists() and not drv.is_symlink():
             drv.symlink_to(self._drivers / "hub")
 
-    def add_device(self, busid: str, *, bound: bool = True, cls: str = "00") -> None:
+    def add_device(
+        self,
+        busid: str,
+        *,
+        bound: bool = True,
+        cls: str = "00",
+        device: DeviceModel | None = None,
+        devnum: int | None = None,
+    ) -> None:
         d = self.root / busid
         d.mkdir(exist_ok=True)
         (d / "bDeviceClass").write_text(f"{cls}\n")
+        if device is not None:
+            speed_map = {
+                Speed.LOW: "1.5",
+                Speed.FULL: "12",
+                Speed.HIGH: "480",
+                Speed.SUPER: "5000",
+                Speed.SUPER_PLUS: "10000",
+            }
+            (d / "descriptors").write_bytes(
+                device.device_descriptor + b"".join(device.config_descriptors)
+            )
+            (d / "speed").write_text(f"{speed_map.get(device.speed, '12')}\n")
+            (d / "bConfigurationValue").write_text(f"{device.configuration}\n")
+            vid, pid = struct.unpack_from("<HH", device.device_descriptor, 8)
+            (d / "idVendor").write_text(f"{vid:04x}\n")
+            (d / "idProduct").write_text(f"{pid:04x}\n")
+            if devnum is not None:
+                (d / "devnum").write_text(f"{devnum}\n")
         drv = d / "driver"
         if drv.exists() or drv.is_symlink():
             drv.unlink()
@@ -928,3 +955,485 @@ def test_tlsd_mixed_speed_fs_bulk_does_not_evict_hs_child(tmp_path: Path) -> Non
         assert by_id["1-1.1"]["err_code"] == "speed_mismatch"
         assert by_id["1-1.2"]["status"] == "included"
         assert by_id["1-1.3"]["status"] == "included"
+
+
+# --- Multi-lane USB hub sharding end-to-end tests (ADR 0039) -----------------
+
+
+def _emit_int(dev: DeviceModel, ep: int, data: bytes) -> None:
+    with dev.locked():
+        pipe = dev.pipes[ep]
+        assert isinstance(pipe, InPipe)
+        pipe.send(data)
+
+
+@contextmanager
+def _multi_lane_rig(
+    devices: dict[str, DeviceModel],
+    busids: tuple[str, ...],
+    *,
+    psk: Path,
+    sysfs: Path,
+    status_file: Path,
+    host_speed: Speed = Speed.HIGH,
+) -> Iterator[tuple[list[NativeRig], _TlsdProc, FakeUsbipd]]:
+    """Run N concurrent NativeRig workers over TLS 1.3 PSK against one tlsd."""
+    usbipd = FakeUsbipd(devices)
+    up_addr = usbipd.listen()
+    tlsd = _TlsdProc(
+        up_addr,
+        psk_file=psk,
+        sysfs=sysfs,
+        status_file=status_file,
+    )
+    first_dev = next(iter(devices.values()))
+    worker_bin = build("sim")
+    rigs: list[NativeRig] = []
+    for _ in busids:
+        kernel = FakeRawGadgetKernel()
+        kernel.gadget_name = "dwc3-gadget"
+        rigs.append(
+            NativeRig(
+                device=first_dev,
+                usbipd=usbipd,
+                kernel=kernel,
+                host=UsbHost(kernel, max_speed=host_speed),
+                binary=worker_bin,
+                options=("--psk-file", str(psk)),
+            )
+        )
+    try:
+        for rig, target_busid in zip(rigs, busids, strict=True):
+            rig.start()
+            rig.route(Target(tlsd.address[0], tlsd.address[1], target_busid, None))
+        yield rigs, tlsd, usbipd
+    finally:
+        for rig in rigs:
+            with contextlib.suppress(BaseException):
+                rig.stop()
+        errors: list[BaseException] = []
+        for rig in rigs:
+            try:
+                rig.close()
+            except BaseException as exc:
+                errors.append(exc)
+        try:
+            tlsd.stop()
+        except BaseException as exc:
+            errors.append(exc)
+        if errors:
+            raise errors[0]
+
+
+def test_sharded_2lane_ep_in_saturation_split(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    sysfs = _FakeSysfs(tmp_path / "sysfs")
+    sysfs.add_hub("1-1")
+
+    # 4 devices totaling 10 IN EPs (3 + 3 + 2 + 2 > 7 single-lane limit)
+    # -> Lane 0 packs {1-1.1, 1-1.2} (6 IN), Lane 1 packs {1-1.3, 1-1.4} (4 IN).
+    in_counts = {"1-1.1": 3, "1-1.2": 3, "1-1.3": 2, "1-1.4": 2}
+    devices: dict[str, DeviceModel] = {}
+    for idx, (busid, nin) in enumerate(in_counts.items(), start=1):
+        dev = _make_int_device(vid=0x1209, pid=0x4500 + idx, n_in=nin, n_out=0)
+        devices[busid] = dev
+        sysfs.add_device(busid, bound=True, device=dev, devnum=idx + 1)
+
+    with _multi_lane_rig(
+        devices,
+        ("1-1#0", "1-1#1"),
+        psk=psk,
+        sysfs=sysfs.root,
+        status_file=status_path,
+    ) as (rigs, _tlsd, _usbipd):
+        rig0, rig1 = rigs
+        rig0.wait_state("presenting", "attached", timeout=10.0)
+        rig1.wait_state("presenting", "attached", timeout=10.0)
+
+        rig0.host.attach()
+        seen0 = rig0.host.enumerate("linux")
+        rig0.wait_state("configured", timeout=10.0)
+
+        rig1.host.attach()
+        seen1 = rig1.host.enumerate("linux")
+        rig1.wait_state("configured", timeout=10.0)
+
+        cfg0 = parse_configuration(seen0.configurations[0])
+        cfg1 = parse_configuration(seen1.configurations[0])
+        assert len(cfg0.interfaces) == 2
+        assert len(cfg1.interfaces) == 2
+
+        # Parallel real USB transfers across BOTH lanes simultaneously.
+        ep0_a = cfg0.interfaces[0][0].endpoints[0].address
+        ep0_b = cfg0.interfaces[1][0].endpoints[0].address
+        ep1_a = cfg1.interfaces[0][0].endpoints[0].address
+        ep1_b = cfg1.interfaces[1][0].endpoints[0].address
+
+        p0a, p0b = b"lane0-d1", b"lane0-d2"
+        p1a, p1b = b"lane1-d3", b"lane1-d4"
+        _emit_int(devices["1-1.1"], 0x81, p0a)
+        _emit_int(devices["1-1.2"], 0x81, p0b)
+        _emit_int(devices["1-1.3"], 0x81, p1a)
+        _emit_int(devices["1-1.4"], 0x81, p1b)
+
+        assert rig0.host.transfer_in(ep0_a, 8) == p0a
+        assert rig0.host.transfer_in(ep0_b, 8) == p0b
+        assert rig1.host.transfer_in(ep1_a, 8) == p1a
+        assert rig1.host.transfer_in(ep1_b, 8) == p1b
+
+        # Verify status.json roots and hub-wide shard telemetry.
+        wait_for(
+            lambda: (
+                status_path.is_file()
+                and _read_status(status_path)
+                .get("roots", {})
+                .get("1-1#0", {})
+                .get("active")
+                is True
+                and _read_status(status_path)
+                .get("roots", {})
+                .get("1-1#1", {})
+                .get("active")
+                is True
+            ),
+            timeout=10.0,
+        )
+        doc = _read_status(status_path)
+        r0 = doc["roots"]["1-1#0"]
+        r1 = doc["roots"]["1-1#1"]
+        assert r0["root_busid"] == "1-1" and r0["lane"] == 0
+        assert r0["mode"] == "composite" and r0["devices"] == 2 and r0["omitted"] == 0
+        assert r0["ep_in"] == 6 and r0["err_code"] is None
+        assert r1["root_busid"] == "1-1" and r1["lane"] == 1
+        assert r1["mode"] == "composite" and r1["devices"] == 2 and r1["omitted"] == 0
+        assert r1["ep_in"] == 4 and r1["err_code"] is None
+
+        hub = doc["hubs"]["1-1"]
+        assert hub["lanes_needed"] == 2
+        by_id = {ch["busid"]: ch for ch in hub["children"]}
+        assert by_id["1-1.1"]["lane"] == 0 and by_id["1-1.1"]["err_code"] is None
+        assert by_id["1-1.2"]["lane"] == 0 and by_id["1-1.2"]["err_code"] is None
+        assert by_id["1-1.3"]["lane"] == 1 and by_id["1-1.3"]["err_code"] is None
+        assert by_id["1-1.4"]["lane"] == 1 and by_id["1-1.4"]["err_code"] is None
+
+
+def test_sharded_hs_and_fs_bulk_split_simultaneous(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    sysfs = _FakeSysfs(tmp_path / "sysfs")
+    sysfs.add_hub("1-1")
+    # Deliberately omit sysfs binary descriptors here to exercise one-shot usbipd
+    # probing + coordinator cache fallback end-to-end!
+    sysfs.add_device("1-1.1", bound=True)
+    sysfs.add_device("1-1.2", bound=True)
+    sysfs.add_device("1-1.3", bound=True)
+
+    fs_bulk = FullSpeedOnly()  # FS Bulk at lowest busid -> spills to Lane 1
+    hs_loop = Loopback()  # HS Bulk -> Lane 0
+    mouse = HidMouse()  # FS Interrupt -> Lane 0 (mixes cleanly with HS)
+    devices: dict[str, DeviceModel] = {
+        "1-1.1": fs_bulk,
+        "1-1.2": hs_loop,
+        "1-1.3": mouse,
+    }
+
+    with _multi_lane_rig(
+        devices,
+        ("1-1#0", "1-1#1"),
+        psk=psk,
+        sysfs=sysfs.root,
+        status_file=status_path,
+    ) as (rigs, _tlsd, _usbipd):
+        rig0, rig1 = rigs
+        rig0.wait_state("presenting", "attached", timeout=10.0)
+        rig1.wait_state("presenting", "attached", timeout=10.0)
+
+        rig0.host.attach()
+        seen0 = rig0.host.enumerate("linux")
+        rig0.wait_state("configured", timeout=10.0)
+
+        rig1.host.attach()
+        seen1 = rig1.host.enumerate("linux")
+        rig1.wait_state("configured", timeout=10.0)
+
+        # Lane 0 runs at High Speed (Loopback + HidMouse),
+        # Lane 1 runs at Full Speed (FS Bulk).
+        assert rig0.status().device.get("presented_speed") == "high-speed"
+        assert rig1.status().device.get("presented_speed") == "full-speed"
+
+        cfg0 = parse_configuration(seen0.configurations[0])
+        cfg1 = parse_configuration(seen1.configurations[0])
+        assert len(cfg0.interfaces) == 2
+        assert len(cfg1.interfaces) == 1
+
+        # Verify data transfers on both lanes simultaneously.
+        hs_in = next(e.address for e in cfg0.interfaces[0][0].endpoints if e.is_in)
+        hs_out = next(e.address for e in cfg0.interfaces[0][0].endpoints if not e.is_in)
+        mouse_ep = cfg0.interfaces[1][0].endpoints[0].address
+        rig0.host.transfer_out(hs_out, b"high-speed-lane0")
+        assert rig0.host.transfer_in(hs_in, 512) == b"high-speed-lane0"
+        assert mouse.move(3, -4, buttons=1)
+        assert rig0.host.transfer_in(mouse_ep, 4) == mouse.report
+
+        fs_in = next(e.address for e in cfg1.interfaces[0][0].endpoints if e.is_in)
+        fs_out = next(e.address for e in cfg1.interfaces[0][0].endpoints if not e.is_in)
+        rig1.host.transfer_out(fs_out, b"full-speed-lane1")
+        assert rig1.host.transfer_in(fs_in, 64) == b"full-speed-lane1"
+
+        doc = _read_status(status_path)
+        assert doc["roots"]["1-1#0"]["active"] is True
+        assert doc["roots"]["1-1#0"]["omitted"] == 0
+        assert doc["roots"]["1-1#0"]["speed"] == "high"
+        assert doc["roots"]["1-1#1"]["active"] is True
+        assert doc["roots"]["1-1#1"]["omitted"] == 0
+        assert doc["roots"]["1-1#1"]["speed"] == "full"
+        assert doc["hubs"]["1-1"]["lanes_needed"] == 2
+        by_id = {ch["busid"]: ch for ch in doc["hubs"]["1-1"]["children"]}
+        assert by_id["1-1.1"]["lane"] == 1
+        assert by_id["1-1.2"]["lane"] == 0
+        assert by_id["1-1.3"]["lane"] == 0
+
+
+def test_sharded_empty_standby_overflow_hotplug_and_affinity(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    sysfs = _FakeSysfs(tmp_path / "sysfs")
+    sysfs.add_hub("1-1")
+
+    d1 = _make_int_device(vid=0x1209, pid=0x4601, n_in=3, n_out=0)
+    d2 = _make_int_device(vid=0x1209, pid=0x4602, n_in=3, n_out=0)
+    d3 = _make_int_device(vid=0x1209, pid=0x4603, n_in=3, n_out=0)
+    d4 = _make_int_device(vid=0x1209, pid=0x4604, n_in=3, n_out=0)
+    devices: dict[str, DeviceModel] = {
+        "1-1.1": d1,
+        "1-1.2": d2,
+        "1-1.3": d3,
+        "1-1.4": d4,
+    }
+    # Initially only d1 and d2 are plugged (6 IN EPs -> fit on Lane 0; Lane 1 standby).
+    sysfs.add_device("1-1.1", bound=True, device=d1, devnum=2)
+    sysfs.add_device("1-1.2", bound=True, device=d2, devnum=3)
+
+    with _multi_lane_rig(
+        devices,
+        ("1-1#0", "1-1#1"),
+        psk=psk,
+        sysfs=sysfs.root,
+        status_file=status_path,
+    ) as (rigs, _tlsd, _usbipd):
+        rig0, rig1 = rigs
+        rig0.wait_state("presenting", "attached", timeout=10.0)
+        rig0.host.attach()
+        seen0 = rig0.host.enumerate("linux")
+        rig0.wait_state("configured", timeout=10.0)
+        cfg0 = parse_configuration(seen0.configurations[0])
+        assert len(cfg0.interfaces) == 2
+
+        # Lane 1 must sit in healthy standby connecting state (status 2, no err_code).
+        wait_for(
+            lambda: "is empty" in rig1.status().detail,
+            timeout=10.0,
+            describe=lambda: f"rig1 status={rig1.status()}",
+        )
+        st1 = rig1.status()
+        assert st1.state == "connecting"
+        assert "awaiting devices" in st1.detail
+        assert st1.usb is None or st1.usb.get("err_code") is None
+        wait_for(
+            lambda: (
+                _read_status(status_path).get("roots", {}).get("1-1#1", {}).get("mode")
+                == "empty"
+            ),
+            timeout=5.0,
+        )
+        assert _read_status(status_path)["roots"]["1-1#1"]["err_code"] is None
+
+        # Hot-plug d3 and d4 overflowing to Lane 1; Lane 0 must stay connected.
+        sysfs.add_device("1-1.3", bound=True, device=d3, devnum=4)
+        sysfs.add_device("1-1.4", bound=True, device=d4, devnum=5)
+
+        rig1.wait_state("presenting", "attached", timeout=10.0)
+        rig1.host.attach()
+        seen1 = rig1.host.enumerate("linux")
+        rig1.wait_state("configured", timeout=10.0)
+        cfg1 = parse_configuration(seen1.configurations[0])
+        assert len(cfg1.interfaces) == 2
+
+        # Wait past hub debounce ticks and confirm Lane 0 never disconnected.
+        time.sleep(0.8)
+        assert rig0.status().state == "configured"
+        assert rig0.status().reconnects == 0
+        ep0_a = cfg0.interfaces[0][0].endpoints[0].address
+        _emit_int(d1, 0x81, b"still-up")
+        assert rig0.host.transfer_in(ep0_a, 8) == b"still-up"
+
+        # Unplug d1 from Lane 0 -> Lane 0 downgrades to single d2; Lane 1 stays up.
+        d1.unplug()
+        sysfs.remove_device("1-1.1")
+        wait_for(
+            lambda: (
+                _read_status(status_path).get("roots", {}).get("1-1#0", {}).get("mode")
+                == "single"
+                and _read_status(status_path)
+                .get("roots", {})
+                .get("1-1#0", {})
+                .get("active")
+                is True
+            ),
+            timeout=10.0,
+            describe=lambda: f"status={_read_status(status_path)}",
+        )
+        # Wait past debounce ticks to confirm Lane 1 keeps its pinned children.
+        time.sleep(0.8)
+        assert rig1.status().state == "configured"
+        assert rig1.status().reconnects == 0
+        ep1_a = cfg1.interfaces[0][0].endpoints[0].address
+        ep1_b = cfg1.interfaces[1][0].endpoints[0].address
+        _emit_int(d3, 0x81, b"pin-d3!!")
+        _emit_int(d4, 0x81, b"pin-d4!!")
+        assert rig1.host.transfer_in(ep1_a, 8) == b"pin-d3!!"
+        assert rig1.host.transfer_in(ep1_b, 8) == b"pin-d4!!"
+
+
+def test_sharded_duplicate_concurrent_import_refused(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    sysfs = _FakeSysfs(tmp_path / "sysfs")
+    sysfs.add_hub("1-1")
+    kbd = HidKeyboard()
+    mouse = HidMouse()
+    sysfs.add_device("1-1.1", bound=True, device=kbd, devnum=2)
+    sysfs.add_device("1-1.2", bound=True, device=mouse, devnum=3)
+
+    devices: dict[str, DeviceModel] = {"1-1.1": kbd, "1-1.2": mouse}
+    usbipd = FakeUsbipd(devices)
+    up_addr = usbipd.listen()
+    tlsd = _TlsdProc(
+        up_addr,
+        psk_file=psk,
+        sysfs=sysfs.root,
+        status_file=status_path,
+    )
+    worker_bin = build("sim")
+    k0, k1 = FakeRawGadgetKernel(), FakeRawGadgetKernel()
+    k0.gadget_name = k1.gadget_name = "dwc3-gadget"
+    rig0 = NativeRig(
+        device=kbd,
+        usbipd=usbipd,
+        kernel=k0,
+        host=UsbHost(k0, max_speed=Speed.HIGH),
+        binary=worker_bin,
+        options=("--psk-file", str(psk)),
+    )
+    rig_dup = NativeRig(
+        device=kbd,
+        usbipd=usbipd,
+        kernel=k1,
+        host=UsbHost(k1, max_speed=Speed.HIGH),
+        binary=worker_bin,
+        options=("--psk-file", str(psk)),
+    )
+    try:
+        rig0.start()
+        rig0.route(Target(tlsd.address[0], tlsd.address[1], "1-1#0", None))
+        rig0.wait_state("presenting", "attached", timeout=10.0)
+        rig0.host.attach()
+        seen0 = rig0.host.enumerate("linux")
+        rig0.wait_state("configured", timeout=10.0)
+
+        # Second concurrent worker requesting the SAME shard lane 1-1#0 must be refused.
+        rig_dup.start()
+        rig_dup.route(Target(tlsd.address[0], tlsd.address[1], "1-1#0", None))
+        wait_for(
+            lambda: "refusing duplicate import" in tlsd.output(),
+            timeout=10.0,
+            describe=lambda: tlsd.output()[-1000:],
+        )
+        wait_for(
+            lambda: "refused" in rig_dup.status().detail,
+            timeout=5.0,
+            describe=lambda: f"dup={rig_dup.status()}",
+        )
+        assert rig_dup.status().state == "connecting"
+        assert not rig_dup.kernel.bound
+
+        # Original Lane 0 remains undisturbed and functional.
+        assert rig0.status().state == "configured"
+        assert rig0.status().reconnects == 0
+        cfg0 = parse_configuration(seen0.configurations[0])
+        kbd_ep = cfg0.interfaces[0][0].endpoints[0].address
+        assert kbd.press(0x09)
+        assert rig0.host.transfer_in(kbd_ep, 8) == kbd.report
+    finally:
+        for r in (rig_dup, rig0):
+            with contextlib.suppress(BaseException):
+                r.stop()
+        for r in (rig_dup, rig0):
+            r.close()
+        tlsd.stop()
+
+
+def test_sharded_direct_non_hub_lane0_and_empty_lane1(tmp_path: Path) -> None:
+    psk = _write_psk(tmp_path / "psk", PSK_A)
+    status_path = tmp_path / "status.json"
+    sysfs = _FakeSysfs(tmp_path / "sysfs")
+    kbd = HidKeyboard()
+    sysfs.add_device("1-1", bound=True, cls="00", device=kbd, devnum=2)
+
+    with _multi_lane_rig(
+        {"1-1": kbd},
+        ("1-1#0", "1-1#1"),
+        psk=psk,
+        sysfs=sysfs.root,
+        status_file=status_path,
+    ) as (rigs, _tlsd, _usbipd):
+        rig0, rig1 = rigs
+        rig0.wait_state("presenting", "attached", timeout=10.0)
+        rig0.host.attach()
+        seen0 = rig0.host.enumerate("linux")
+        rig0.wait_state("configured", timeout=10.0)
+
+        # Lane 0 preserves exact direct keyboard identity and transfers reports.
+        dev0 = parse_device(seen0.device)
+        orig = parse_device(kbd.device_descriptor)
+        assert (dev0.vendor, dev0.product) == (orig.vendor, orig.product)
+        hid = HidHost(rig0.host)
+        assert kbd.press(0x0B)
+        assert hid.read_report(8) == kbd.report
+
+        # Lane 1 gets status 2 (empty standby) with no err_code.
+        wait_for(
+            lambda: "is empty" in rig1.status().detail,
+            timeout=10.0,
+            describe=lambda: f"rig1={rig1.status()}",
+        )
+        st1 = rig1.status()
+        assert st1.state == "connecting"
+        assert st1.usb is None or st1.usb.get("err_code") is None
+        assert not rig1.kernel.bound
+
+        wait_for(
+            lambda: (
+                status_path.is_file()
+                and _read_status(status_path)
+                .get("roots", {})
+                .get("1-1#0", {})
+                .get("active")
+                is True
+                and _read_status(status_path)
+                .get("roots", {})
+                .get("1-1#1", {})
+                .get("mode")
+                == "empty"
+            ),
+            timeout=5.0,
+        )
+        doc = _read_status(status_path)
+        r0 = doc["roots"]["1-1#0"]
+        r1 = doc["roots"]["1-1#1"]
+        assert r0["mode"] == "direct" and r0["root_busid"] == "1-1" and r0["lane"] == 0
+        assert r0["devices"] == 1 and r0["devices_max"] == 1 and r0["err_code"] is None
+        assert r1["mode"] == "empty" and r1["root_busid"] == "1-1" and r1["lane"] == 1
+        assert r1["active"] is False and r1["devices"] == 0 and r1["devices_max"] == 8
+        assert r1["err_code"] is None

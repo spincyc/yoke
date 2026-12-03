@@ -773,9 +773,159 @@ def test_adr0036_mdns_hostname_clock_floor_and_persistent_keys(tmp_path: Path) -
             "--name",
             "line1\nline2",
         ],
+        [
+            "device",
+            "--node-id",
+            "ok",
+            "--host",
+            "10.0.0.1",
+            "--busid",
+            "1-1",
+            "--lanes",
+            "9",
+        ],
+        [
+            "device",
+            "--node-id",
+            "ok",
+            "--host",
+            "10.0.0.1",
+            "--busid",
+            "1-1#0",
+            "--lanes",
+            "2",
+        ],
+        [
+            "computer",
+            "--node-id",
+            "ok",
+            "--lane",
+            "0",
+            "--busid",
+            "1-1#0",
+        ],
+        [
+            "computer",
+            "--node-id",
+            "ok",
+            "--lanes",
+            "2",
+        ],
     ],
 )
 def test_provision_rejects_invalid_inputs(tmp_path: Path, args: list[str]) -> None:
     res = _run_provision(tmp_path, *args)
     assert res.returncode == 2
     assert not (tmp_path / "data/etc/yoke/agent.toml").exists()
+
+
+def test_provision_and_coldplug_multi_lane_sharding(tmp_path: Path) -> None:
+    # 1. Device provisioned with --lanes 2 writes valid agent.toml + one udev rule
+    dev_root = tmp_path / "dev-root"
+    dev_root.mkdir()
+    res = _run_provision(
+        dev_root,
+        "device",
+        "--node-id",
+        "room-living",
+        "--host",
+        "10.0.0.50",
+        "--busid",
+        "1-1",
+        "--lanes",
+        "2",
+        "--psk",
+        "a" * 64,
+    )
+    assert res.returncode == 0, res.stderr
+    toml_data = tomllib.loads(
+        (dev_root / "data/etc/yoke/agent.toml").read_text(encoding="utf-8")
+    )
+    assert toml_data["driver"]["busids"] == ["1-1"]
+    assert toml_data["driver"]["lanes"] == 2
+    cfg = AgentConfig(
+        node=NodeConfig("room-living", Role.PRODUCER, Kind.USB, "room-living"),
+        state_file=tmp_path / "dev.state",
+        psk=b"a" * 64,
+        driver=toml_data["driver"],
+    )
+    drv = build_driver(cfg)
+    assert isinstance(drv, UsbipBindDriver)
+    assert drv.describe() == {
+        "host": "10.0.0.50",
+        "port": 3240,
+        "busids": ["1-1#0", "1-1#1"],
+    }
+
+    # 2. Explicit sharded busids deduplicate physical udev rule in provision & coldplug
+    shard_root = tmp_path / "shard-root"
+    shard_root.mkdir()
+    res2 = _run_provision(
+        shard_root,
+        "device",
+        "--node-id",
+        "room-office",
+        "--host",
+        "10.0.0.51",
+        "--busid",
+        "1-1#0",
+        "--busid",
+        "1-1#1",
+        "--psk",
+        "a" * 64,
+    )
+    assert res2.returncode == 0, res2.stderr
+    udev_text = (shard_root / "data/etc/udev/70-yoke-usbip-bind.rules").read_text(
+        encoding="utf-8"
+    )
+    assert udev_text.count('KERNEL=="1-1|1-1.*"') == 1
+    assert "#" not in udev_text.replace("# Managed by", "")
+
+    run_udev = tmp_path / "run-udev"
+    fake_udevadm = tmp_path / "udevadm"
+    fake_udevadm.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_udevadm.chmod(0o755)
+    cp_res = subprocess.run(
+        ["sh", str(SBIN / "yoke-zero3e-usbip-coldplug")],
+        env={
+            **os.environ,
+            "YOKE_AGENT_TOML": str(shard_root / "data/etc/yoke/agent.toml"),
+            "YOKE_UDEV_RUN_DIR": str(run_udev),
+            "YOKE_PYTHON": sys.executable,
+            "YOKE_UDEVADM": str(fake_udevadm),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert cp_res.returncode == 0, cp_res.stderr
+    cp_rules = (run_udev / "70-yoke-usbip-bind.rules").read_text(encoding="utf-8")
+    assert cp_rules.count('KERNEL=="1-1|1-1.*"') == 1
+
+    # 3. Computer provisioned with --lane 1 writes valid agent.toml
+    comp_root = tmp_path / "comp-root"
+    comp_root.mkdir()
+    res3 = _run_provision(
+        comp_root,
+        "computer",
+        "--node-id",
+        "pc-lane-1",
+        "--lane",
+        "1",
+        "--psk",
+        "a" * 64,
+    )
+    assert res3.returncode == 0, res3.stderr
+    comp_data = tomllib.loads(
+        (comp_root / "data/etc/yoke/agent.toml").read_text(encoding="utf-8")
+    )
+    assert comp_data["driver"]["lane"] == 1
+    build_driver(
+        AgentConfig(
+            node=NodeConfig("pc-lane-1", Role.CONSUMER, Kind.USB, "pc-lane-1"),
+            state_file=tmp_path / "comp.state",
+            psk=b"a" * 64,
+            driver=comp_data["driver"],
+        )
+    )

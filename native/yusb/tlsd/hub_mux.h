@@ -14,6 +14,8 @@
 
 #define HMUX_MAX_CHILDREN 8u
 #define HMUX_MAX_DISCOVERED 64u
+#define HMUX_MAX_SHARDS 8u
+#define HMUX_LANE_UNASSIGNED (-1)
 /* Linux raw_gadget EP0 buffer is PAGE_SIZE (4096 B); cap composite config
  * descriptors here so oversized hubs fail explicitly at build time instead
  * of failing silently during enumeration (ADR 0038). */
@@ -104,3 +106,31 @@ bool hmux_get_descriptor(const hmux_composite_t *m, const yusb_setup_t *s,
  * owning child index and rewritten SETUP packet. Returns child index (0..N-1)
  * or -1 if unmapped/invalid. */
 int hmux_route_setup(const hmux_composite_t *m, const yusb_setup_t *in, yusb_setup_t *out);
+
+/* Parse a requested USB/IP busid `<root>` or `<root>#<0..7>` (ADR 0039).
+ * Validates `<root>`, writes NUL-terminated `<root>` to `root_out`, sets
+ * `*sharded` and `*lane` (0 when unsharded). Returns false if malformed. */
+bool hmux_parse_busid(const char *req_busid, char root_out[YUSB_BUSID_SIZE],
+                      bool *sharded, unsigned *lane);
+
+/* Read and parse binary `<sysfs_dir>/<busid>/descriptors`, optional
+ * `bConfigurationValue`, and `speed` without importing from `usbipd`.
+ * Returns false if absent, truncated, oversized (> HMUX_MAX_CONFIG_RAW),
+ * or invalid. */
+bool hmux_read_sysfs_descriptors(const char *sysfs_dir, const char *busid,
+                                 hmux_child_in_t *out,
+                                 uint8_t cfg_buf[HMUX_MAX_CONFIG_RAW]);
+
+typedef struct {
+    int8_t lane[HMUX_MAX_DISCOVERED];    /* 0..max_lanes-1, or HMUX_LANE_UNASSIGNED */
+    char why[HMUX_MAX_DISCOVERED][160];  /* failure reason if unassigned, or first spill reason if lane > 0 */
+    uint8_t lane_count[HMUX_MAX_SHARDS];
+    uint8_t lanes_used;
+} hmux_shard_plan_t;
+
+/* Deterministically partition lexically-sorted ready hub children across
+ * 1..HMUX_MAX_SHARDS lanes using active-owner affinity (Pass 0) followed by
+ * First-Fit bin-packing validated against hmux_build() (Pass 1). */
+void hmux_plan_shards(const hmux_child_in_t *children, const bool *ready,
+                      const int8_t *pinned_lane, size_t count,
+                      unsigned max_lanes, hmux_shard_plan_t *plan);

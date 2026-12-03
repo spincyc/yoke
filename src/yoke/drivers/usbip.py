@@ -37,14 +37,41 @@ from yoke.usb_topology import (
 
 USBIP = "usbip"
 DEFAULT_USBIP_PORT = 3240
+MAX_SHARDS = 8
 _MAX_OUTPUT = 65536
 _MAX_DEVICES = 64
-_BUSID = r"[0-9]+-[0-9]+(?:\.[0-9]+)*"
+_PHYSICAL_BUSID = r"[0-9]+-[0-9]+(?:\.[0-9]+)*"
+_BUSID = rf"{_PHYSICAL_BUSID}(?:#[0-7])?"
+_PHYSICAL_BUSID_RE = re.compile(rf"{_PHYSICAL_BUSID}\Z")
 _BUSID_RE = re.compile(rf"{_BUSID}\Z")
-_EXPORT_RE = re.compile(rf"^\s*({_BUSID}):\s")
+_EXPORT_RE = re.compile(rf"^\s*({_PHYSICAL_BUSID}):\s")
 _PORT_RE = re.compile(r"^Port\s+(\d+):?(?:\s|$)")
 _REMOTE_RE = re.compile(r"usbip://([^\s/]+):(\d+)/([^\s/]+)\Z")
 _HOST_RE = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?\Z")
+
+
+def split_sharded_busid(busid: str) -> tuple[str, int | None]:
+    """Split ``<physical>[#<lane>]`` into ``(physical_busid, lane_or_none)``."""
+    if "#" not in busid:
+        return busid, None
+    root, lane_s = busid.split("#", 1)
+    return root, int(lane_s)
+
+
+def expand_lane_busids(busids: Sequence[str], lanes: int | None) -> list[str]:
+    """Expand physical ``busids`` with optional ``lanes`` (1..8) shorthand."""
+    if lanes is None or lanes == 1:
+        return list(busids)
+    if type(lanes) is not int or not 1 <= lanes <= MAX_SHARDS:
+        raise DriverError(f"usbip lanes must be an integer 1..{MAX_SHARDS}: {lanes!r}")
+    expanded: list[str] = []
+    for busid in busids:
+        if "#" in busid:
+            raise DriverError(
+                f"usbip lanes={lanes} cannot combine with explicit shard {busid!r}"
+            )
+        expanded.extend(f"{busid}#{idx}" for idx in range(lanes))
+    return expanded
 
 
 def _host(value: object) -> str:
@@ -84,6 +111,19 @@ def _busids(value: object) -> list[str]:
         or len(set(value)) != len(value)
     ):
         raise DriverError(f"usbip media: bad busids: {value!r}")
+    bare_roots: set[str] = set()
+    sharded_roots: set[str] = set()
+    for busid in value:
+        root, lane = split_sharded_busid(busid)
+        if lane is None:
+            bare_roots.add(root)
+        else:
+            sharded_roots.add(root)
+    overlap = sorted(bare_roots & sharded_roots)
+    if overlap:
+        raise DriverError(
+            f"usbip media: cannot mix bare and sharded busids for root(s) {overlap}"
+        )
     return value
 
 
@@ -1014,6 +1054,7 @@ class UsbipBindDriver:
         port: int = DEFAULT_USBIP_PORT,
         usbipd_port: int | None = None,
         busids: Sequence[str],
+        lanes: int | None = None,
         timeout: float = 10.0,
         export_status: Callable[[str], int] | None = None,
         sysfs_root: Path = Path("/sys/bus/usb/devices"),
@@ -1025,16 +1066,24 @@ class UsbipBindDriver:
         host_resolver: Callable[[], str] | None = None,
         tlsd_status_path: Path | None = None,
     ) -> None:
+        expanded_busids = expand_lane_busids(list(busids), lanes)
         self._auto_host = isinstance(host, str) and host.strip().lower() == "auto"
         self._host_resolver: Callable[[], str] = host_resolver or detect_local_ipv4
         if self._auto_host:
             self._host = "auto"
             self._port = _port(port)
-            self._busids = _busids(list(busids))
+            self._busids = _busids(expanded_busids)
         else:
             self._host, self._port, self._busids = _validate_media(
-                {"host": host, "port": port, "busids": list(busids)}
+                {"host": host, "port": port, "busids": expanded_busids}
             )
+        physical_busids: list[str] = []
+        for busid in self._busids:
+            root, _ = split_sharded_busid(busid)
+            if root not in physical_busids:
+                physical_busids.append(root)
+        self._physical_busids = physical_busids
+        self._sharded = any("#" in b for b in self._busids)
         self._usbipd_port = (
             _port(usbipd_port) if usbipd_port is not None else self._port
         )
@@ -1082,11 +1131,11 @@ class UsbipBindDriver:
         inspected so unit tests stay independent of the host's USB tree.
         """
         if self._custom_status:
-            return list(self._busids), []
+            return list(self._physical_busids), []
         leaves: list[str] = []
         seen: set[str] = set()
         empty_hubs: list[str] = []
-        for busid in self._busids:
+        for busid in self._physical_busids:
             if self._read_device_class(self._sysfs_root / busid) == "09":
                 prefix = f"{busid}."
                 children: list[str] = []
@@ -1098,7 +1147,7 @@ class UsbipBindDriver:
                     name = entry.name
                     if (
                         not name.startswith(prefix)
-                        or not _BUSID_RE.fullmatch(name)
+                        or not _PHYSICAL_BUSID_RE.fullmatch(name)
                         or not entry.is_dir()
                     ):
                         continue
@@ -1261,19 +1310,21 @@ class UsbipBindDriver:
                         err_code=err_code,
                     )
                 return parsed, err_msg
+        lane_mult = max(1, len(self._busids)) if self._sharded else 1
+        max_dev = DEFAULT_MAX_CHILDREN * lane_mult
         return (
             UsbResourceSummary(
-                devices=min(active_count, DEFAULT_MAX_CHILDREN),
-                devices_max=DEFAULT_MAX_CHILDREN,
-                omitted=max(0, active_count - DEFAULT_MAX_CHILDREN),
+                devices=min(active_count, max_dev),
+                devices_max=max_dev,
+                omitted=max(0, active_count - max_dev),
                 ep_in=0,
-                ep_in_max=DEFAULT_MAX_EP_IN,
+                ep_in_max=DEFAULT_MAX_EP_IN * lane_mult,
                 ep_out=0,
-                ep_out_max=DEFAULT_MAX_EP_OUT,
+                ep_out_max=DEFAULT_MAX_EP_OUT * lane_mult,
                 ifaces=0,
-                ifaces_max=DEFAULT_MAX_IFACES,
+                ifaces_max=DEFAULT_MAX_IFACES * lane_mult,
                 err_code=err_code
-                or ("max_devices" if active_count > DEFAULT_MAX_CHILDREN else None),
+                or ("max_devices" if active_count > max_dev else None),
             ),
             None,
         )
@@ -1338,7 +1389,8 @@ class UsbipBindDriver:
                     err_msg or f"USB hub export failed ({usb.err_code or 'error'})",
                     usb=usb,
                 )
-            hub_expanded = leaf_busids != self._busids
+            hub_expanded = leaf_busids != self._physical_busids
+            lane_note = f" across {len(self._busids)} lanes" if self._sharded else ""
             if hub_expanded:
                 hub_note = (
                     f" via hub ({', '.join(leaf_busids)})"
@@ -1353,11 +1405,10 @@ class UsbipBindDriver:
                 sat_note = f"; {usb.omitted} omitted{code_part}"
             elif usb.err_code is not None:
                 sat_note = f"; usb error: {usb.err_code}"
-            return DriverStatus(
-                NodeState.ACTIVE,
-                f"{len(status)} device(s) exported{hub_note}{sat_note}{note}",
-                usb=usb,
+            detail = (
+                f"{len(status)} device(s) exported{lane_note}{hub_note}{sat_note}{note}"
             )
+            return DriverStatus(NodeState.ACTIVE, detail, usb=usb)
         except DriverError as exc:
             err_text = str(exc)
             usb, _ = self._usb_summary(

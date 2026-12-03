@@ -15,6 +15,7 @@
 #define YUSB_OP_REP_DEVLIST 0x0005u
 #define YUSB_OP_REQ_IMPORT 0x8003u
 #define YUSB_OP_REP_IMPORT 0x0003u
+#define YUSB_IMPORT_EMPTY 2u /* ADR 0039: valid hub or shard lane with 0 assigned devices */
 
 #define YUSB_CMD_SUBMIT 0x00000001u
 #define YUSB_CMD_UNLINK 0x00000002u

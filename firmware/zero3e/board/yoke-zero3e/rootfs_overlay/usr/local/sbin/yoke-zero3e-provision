@@ -3,15 +3,16 @@
 #
 # Usage:
 #   yoke-zero3e-provision computer --node-id ID [--name NAME] [--interface IPV4]
-#       [--busid BUSID] [--psk HEX64 | --psk-file PATH]
+#       [--lane N | --busid BUSID] [--psk HEX64 | --psk-file PATH]
 #   yoke-zero3e-provision device --node-id ID --host IPV4 --busid BUSID [--busid ...]
-#       [--name NAME] [--interface IPV4] [--port 3240] [--psk HEX64 | --psk-file PATH]
+#       [--lanes N] [--name NAME] [--interface IPV4] [--port 3240]
+#       [--psk HEX64 | --psk-file PATH]
 #   yoke-zero3e-provision hostname NAME
 #   yoke-zero3e-provision status
 set -eu
 
 usage() {
-	sed -n '4,10p' "$0" | sed 's/^# \{0,1\}//' >&2
+	sed -n '4,11p' "$0" | sed 's/^# \{0,1\}//' >&2
 	exit 2
 }
 
@@ -88,12 +89,14 @@ host=""
 iface=""
 port=3240
 busids=""
+lanes=""
+lane=""
 psk=""
 psk_file=""
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--node-id | --name | --host | --interface | --port | --busid | --psk | --psk-file)
+	--node-id | --name | --host | --interface | --port | --busid | --lanes | --lane | --psk | --psk-file)
 		[ $# -ge 2 ] || fail "$1 requires a value"
 		case "$1" in
 		--node-id) node_id=$2 ;;
@@ -102,6 +105,8 @@ while [ $# -gt 0 ]; do
 		--interface) iface=$2 ;;
 		--port) port=$2 ;;
 		--busid) busids="$busids $2" ;;
+		--lanes) lanes=$2 ;;
+		--lane) lane=$2 ;;
 		--psk) psk=$2 ;;
 		--psk-file) psk_file=$2 ;;
 		esac
@@ -143,6 +148,10 @@ if [ -n "$psk" ]; then
 fi
 
 if [ "$cmd" = device ]; then
+	[ -z "$lane" ] || fail "--lane applies to the computer role only (use --lanes on device)"
+	if [ -n "$lanes" ]; then
+		matches "$lanes" '^[1-8]$' || fail "--lanes must be an integer 1 through 8"
+	fi
 	[ -n "$host" ] || host="auto"
 	if [ "$host" != "auto" ]; then
 		valid_ipv4 "$host" || fail "--host must be 'auto' or an IPv4 address"
@@ -181,15 +190,27 @@ if [ "$cmd" = device ]; then
 				resolved_busids="$resolved_busids 1-1"
 			fi
 		else
-			matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*$' && [ ${#b} -le 31 ] || fail "invalid --busid: $b"
+			matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*(#[0-7])?$' && [ ${#b} -le 31 ] || fail "invalid --busid: $b"
+			if [ -n "$lanes" ] && [ "$lanes" -gt 1 ]; then
+				case "$b" in
+				*#*) fail "--lanes cannot be combined with explicit shard --busid $b" ;;
+				esac
+			fi
 			resolved_busids="$resolved_busids $b"
 		fi
 	done
 	busids="$resolved_busids"
-elif [ -n "$busids" ]; then
-	for b in $busids; do
-		matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*$' && [ ${#b} -le 31 ] || fail "invalid --busid: $b"
-	done
+else
+	[ -z "$lanes" ] || fail "--lanes applies to the device role only (use --lane on computer)"
+	if [ -n "$lane" ]; then
+		matches "$lane" '^[0-9]{1,2}$' && [ "$lane" -ge 0 ] && [ "$lane" -le 63 ] ||
+			fail "--lane must be an integer 0 through 63"
+		[ -z "$busids" ] || fail "--lane and --busid are mutually exclusive"
+	elif [ -n "$busids" ]; then
+		for b in $busids; do
+			matches "$b" '^[0-9]+-[0-9]+(\.[0-9]+)*(#[0-7])?$' && [ ${#b} -le 31 ] || fail "invalid --busid: $b"
+		done
+	fi
 fi
 
 mkdir -p "$ROOT/data/etc/yoke" "$ROOT/data/etc/udev"
@@ -224,7 +245,9 @@ computer)
 		printf '\n[driver]\n'
 		printf 'type = "usb-gadget"\n'
 		printf 'udc = "fcc00000.usb"\n'
-		if [ -n "$busids" ]; then
+		if [ -n "$lane" ]; then
+			printf 'lane = %s\n' "$lane"
+		elif [ -n "$busids" ]; then
 			first_busid=$(printf '%s' "$busids" | awk '{print $1}')
 			printf 'busid = "%s"\n' "$first_busid"
 		fi
@@ -233,10 +256,18 @@ computer)
 device)
 	device_iface="${iface:-0.0.0.0}"
 	rules=""
+	seen_phys=" "
 	list=""
 	for b in $busids; do
-		rules="${rules}ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", KERNEL==\"$b|$b.*\", ATTR{bDeviceClass}!=\"09\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"yoke-usbip-bind@%k.service\"
+		phys="${b%%#*}"
+		case "$seen_phys" in
+		*" $phys "*) ;;
+		*)
+			seen_phys="${seen_phys}${phys} "
+			rules="${rules}ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", KERNEL==\"$phys|$phys.*\", ATTR{bDeviceClass}!=\"09\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"yoke-usbip-bind@%k.service\"
 "
+			;;
+		esac
 		list="${list:+$list, }\"$b\""
 	done
 	rm -f "$ROOT/data/etc/yoke/role-computer"
@@ -266,6 +297,9 @@ device)
 		printf 'host = "%s"\n' "$host"
 		printf 'port = %s\n' "$port"
 		printf 'busids = [%s]\n' "$list"
+		if [ -n "$lanes" ] && [ "$lanes" -gt 1 ]; then
+			printf 'lanes = %s\n' "$lanes"
+		fi
 		printf 'bindings = "external"\n'
 		printf 'admission = "nftables"\n'
 	} >"$ROOT/data/etc/yoke/agent.toml.tmp"

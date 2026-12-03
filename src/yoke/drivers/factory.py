@@ -22,6 +22,7 @@ from yoke.drivers.stream import StreamDriver, SubprocessSupervisor
 from yoke.drivers.usbip import (
     DEFAULT_ADMISSION_REQUEST,
     DEFAULT_ADMISSION_STATUS,
+    MAX_SHARDS,
     NftablesAdmission,
     UsbipAttachDriver,
     UsbipBindDriver,
@@ -110,6 +111,12 @@ def _build_usbip(cfg: AgentConfig, table: dict[str, object]) -> Driver:
     busids = [b for b in raw_busids if isinstance(b, str) and b]
     if len(busids) != len(raw_busids):
         raise ConfigError("driver.busids: entries must be non-empty strings")
+    lanes: int | None = None
+    if "lanes" in table:
+        raw_lanes = table["lanes"]
+        if type(raw_lanes) is not int or not 1 <= raw_lanes <= MAX_SHARDS:
+            raise ConfigError(f"driver.lanes: expected an integer 1..{MAX_SHARDS}")
+        lanes = raw_lanes
     # ADR 0024: root provisioning may own bindings; admission is opt-in.
     bindings = table.get("bindings", "agent")
     if bindings not in ("agent", "external"):
@@ -133,6 +140,7 @@ def _build_usbip(cfg: AgentConfig, table: dict[str, object]) -> Driver:
             port=port,
             usbipd_port=usbipd_port,
             busids=busids,
+            lanes=lanes,
             bindings=str(bindings),
             admission=NftablesAdmission(
                 port=port,

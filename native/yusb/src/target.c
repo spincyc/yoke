@@ -251,7 +251,7 @@ int yusb_validate_host(const char *text, size_t len, char out[YUSB_HOST_MAX + 1]
 
 int yusb_validate_busid(const char *text, size_t len)
 {
-    /* control._BUSID: [0-9]+-[0-9]+(\.[0-9]+)*, at most 31 characters. */
+    /* control._BUSID: [0-9]+-[0-9]+(\.[0-9]+)*(#[0-7])?, at most 31 characters. */
     if (!text || len > YUSB_TARGET_BUSID_MAX) return YUSB_ERR_RANGE;
     size_t i = 0;
     while (i < len && is_digit(text[i])) ++i;
@@ -261,6 +261,10 @@ int yusb_validate_busid(const char *text, size_t len)
         while (i < len && is_digit(text[i])) ++i;
         if (i == start) return YUSB_ERR_RANGE;
         if (i == len) return YUSB_OK;
+        if (text[i] == '#') {
+            if (i + 2 != len) return YUSB_ERR_RANGE;
+            return text[i + 1] >= '0' && text[i + 1] <= '7' ? YUSB_OK : YUSB_ERR_RANGE;
+        }
         if (text[i] != '.') return YUSB_ERR_RANGE;
     }
 }
